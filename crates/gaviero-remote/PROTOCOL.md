@@ -1,4 +1,4 @@
-# Gaviero Remote Protocol — v1.11 (1.0 frozen; 1.1 through 1.11 additive)
+# Gaviero Remote Protocol — v1.12 (1.0 frozen; 1.1 through 1.12 additive)
 
 Normative wire contract between the gaviero TUI sidecar (server) and the mobile client.
 1.0 was frozen by Plan A V3 unit A0 on 2026-08-05; 1.1 was added by Plan C V1 unit C0 on
@@ -8,7 +8,7 @@ truth); one example fixture per frame lives in [`fixtures/`](fixtures/). Where p
 schema disagree, the schema wins.
 
 ```
-PROTOCOL_VERSION  = { major: 1, minor: 11 }
+PROTOCOL_VERSION  = { major: 1, minor: 12 }
 WebSocket path    = /v1/ws
 Subprotocol       = gaviero.v1
 Instances path    = /v1/instances      (HTTPS GET, 1.1, on every instance)
@@ -233,12 +233,20 @@ ProtocolVersion      { major: u16, minor: u16 }
 MachineInfo          { host, directory_url? }                                   (1.1)
 InstanceInfo         { instance_id, workspace: { id, display_name }, url, port,
                        tui_version, started_at, client_connected,
-                       last_activity_at? }                       (1.1; last_activity_at 1.9)
-  url is wss://<host>:<port>/v1/ws; started_at is RFC 3339; never a path or a token.
+                       last_activity_at?, status? }   (1.1; last_activity_at 1.9; status 1.12)
+  url is wss://<host>:<port>/v1/ws; started_at is RFC 3339; never a path or a token;
+  conversation content only in status.headline (Plan C invariant 14, narrowed in 1.12).
   last_activity_at (RFC 3339) is the instance's latest prompt sent, permission request or
   question, turn review pending, or turn end — whether or not a phone was attached; absent
   until the first one since the instance started. The heartbeat is rewritten at once when it
   moves. Clients order their instance list by it.
+InstanceStatusDigest { working, waiting, review, headline? }                    (1.12)
+  Conversation counts: working (streaming or background agents running), waiting (a
+  permission or question for the user), review (turn reviews pending). headline is one line,
+  at most 80 characters, secret-scanned, absolute paths reduced to their last component: the
+  oldest wait or review with its conversation title, else the user's note for the project,
+  else the agent's latest session thread. Rewritten in the heartbeat when it changes. Older
+  servers omit status; clients show no chip then.
 InstanceDirectory    { protocol_version, host, generated_at, instances: [InstanceInfo] }  (1.1)
   Body of GET /v1/instances. Fixture: fixtures/http/instances.json.
 
@@ -430,7 +438,8 @@ The Flutter chat toolbar opens **Shell sessions**. Tabs select independently of
 the desktop. The screen is read-only output; every command is composed in the
 input box. ↑/↓ recall the tab's shell history into the box (from `history`, or
 from commands sent in this session on servers without `shell_history`), where it
-is edited before Enter sends it with ``. Ctrl+C and Esc are the only keys sent
+is edited before Enter sends it with `
+`. Ctrl+C and Esc are the only keys sent
 straight to the PTY.
 The screen polls at 750 ms while visible in the foreground, with at most one
 request outstanding. It shows the current terminal viewport as plain text

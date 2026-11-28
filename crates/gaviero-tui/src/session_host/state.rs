@@ -38,6 +38,15 @@ pub(crate) struct HostState {
     /// reports without reverting to the automatic label.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub names: BTreeMap<String, String>,
+    /// The Overview's seen marks: item key (`gaviero_core::overview`) → the
+    /// time (ms) up to which the user has seen it. Pruned to the board's
+    /// 7-day window.
+    #[serde(default, rename = "overviewSeen", skip_serializing_if = "BTreeMap::is_empty")]
+    pub overview_seen: BTreeMap<String, i64>,
+    /// When the Overview first ran (ms): anything that finished before is
+    /// seen, so a first start does not list a week of old finishes.
+    #[serde(default, rename = "overviewSince", skip_serializing_if = "Option::is_none")]
+    pub overview_since: Option<i64>,
 }
 
 /// Settings for one SSH host (`sshHosts.<host>` in the state file).

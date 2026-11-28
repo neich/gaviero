@@ -24,14 +24,15 @@ use serde::{Deserialize, Serialize};
 /// Minor 10 is additive: the `swarm_activity` capability and the
 /// `request_swarm` client frame. Minor 11 is additive: the `cli_runs`
 /// capability and the `GET /v1/cli-runs` / `GET /v1/cli-runs/<id>`
-/// resources.
+/// resources. Minor 12 is additive: optional `InstanceInfo.status`
+/// (`InstanceStatusDigest`: counts plus one headline) in `GET /v1/instances`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProtocolVersion {
     pub major: u16,
     pub minor: u16,
 }
 
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 11 };
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 12 };
 
 /// `hello.capabilities` entries this server version advertises (Plan C §4.1).
 pub mod capability {

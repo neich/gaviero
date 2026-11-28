@@ -271,6 +271,36 @@ fn instances_fixture_round_trips() {
             "workspace.id is an opaque hash, never a path"
         );
     }
+    // 1.12: one instance reports its status digest.
+    let status = dir.instances[1].status.as_ref().expect("status digest");
+    assert_eq!((status.working, status.waiting, status.review), (1, 1, 0));
+    assert!(status.headline.as_deref().is_some_and(|h| h.chars().count() <= 80));
+    assert!(dir.instances[0].status.is_none());
+}
+
+/// A directory body from a server older than 1.12 (no `status`) still parses.
+#[test]
+fn old_instance_body_without_status_parses() {
+    let body = serde_json::json!({
+        "protocol_version": { "major": 1, "minor": 11 },
+        "host": "desk.gaviero.example.com",
+        "generated_at": "2026-09-09T12:00:00Z",
+        "instances": [{
+            "instance_id": "a3f9c2e14b7d8650",
+            "workspace": { "id": "4b156f1de41da274", "display_name": "gaviero" },
+            "url": "wss://4b156f1de41da274-desk.gaviero.example.com/v1/ws",
+            "port": 52093,
+            "tui_version": "0.1.0",
+            "started_at": "2026-09-09T11:58:03Z",
+            "client_connected": false,
+            "last_activity_at": "2026-09-09T11:59:00Z"
+        }]
+    });
+    let dir: gaviero_remote::dto::InstanceDirectory = serde_json::from_value(body).unwrap();
+    assert!(dir.instances[0].status.is_none());
+    // And an empty digest serializes without a headline.
+    let digest = gaviero_remote::dto::InstanceStatusDigest::default();
+    assert!(serde_json::to_value(&digest).unwrap().get("headline").is_none());
 }
 
 #[test]

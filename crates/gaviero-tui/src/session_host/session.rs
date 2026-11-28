@@ -576,6 +576,11 @@ impl Session {
         }
     }
 
+    /// The child's process id (the tab's gaviero or shell), when known.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.process_id()
+    }
+
     pub fn kill(&mut self) {
         let _ = self.child.kill();
     }

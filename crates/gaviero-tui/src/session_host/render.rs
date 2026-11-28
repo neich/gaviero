@@ -59,13 +59,14 @@ const SHELL_DONE: Color = BLUE;
 /// its gaviero reports files not saved; a shell tab (its label already
 /// starts with `shell::SHELL_MARK`) is drawn in its own teal, not the host
 /// palette.
+/// The pinned Overview tab comes first (tab-bar index 0,
+/// `overview::bar_index`).
 pub(crate) fn tab_titles(host: &Host) -> Vec<(String, bool, TabKind)> {
-    host.sessions
-        .iter()
-        .map(|s| {
+    std::iter::once((super::overview::LABEL.to_string(), false, TabKind::Overview))
+        .chain(host.sessions.iter().map(|s| {
             let kind = if s.shell.is_some() { TabKind::Shell } else { TabKind::Normal };
             (s.label.clone(), s.unsaved, kind)
-        })
+        }))
         .collect()
 }
 
@@ -101,16 +102,17 @@ pub(crate) fn badges(
     [agent, shell]
 }
 
+/// The Overview's badges are counts (`OverviewTab::badges`), then every
+/// session tab's activity badges.
 pub(crate) fn tab_badges(host: &Host) -> Vec<TabBadges> {
-    host.sessions
-        .iter()
-        .map(|s| {
+    std::iter::once(host.overview.badges())
+        .chain(host.sessions.iter().map(|s| {
             let [agent, shell] = badges(s.activity, s.agent_done_unseen, s.shell_done_unseen);
             [
                 agent.map(|colour| TabBadge { letter: AGENT_LETTER, colour }),
                 shell.map(|colour| TabBadge { letter: SHELL_LETTER, colour }),
             ]
-        })
+        }))
         .collect()
 }
 
@@ -126,7 +128,7 @@ pub(crate) fn tab_bar<'a>(
 ) -> TabBar<'a> {
     TabBar {
         titles,
-        active: host.active,
+        active: super::overview::bar_index(host.place()),
         closable: true,
         badges: Some(badges),
         palette: HOST_PALETTE,
@@ -168,7 +170,9 @@ pub(crate) fn draw(host: &Host, frame: &mut Frame) {
         return;
     }
 
-    if let Some(session) = host.sessions.get(host.active) {
+    if host.on_overview {
+        super::overview::render(&host.overview, &host.remote_tabs(), body, frame.buffer_mut());
+    } else if let Some(session) = host.sessions.get(host.active) {
         let screen = session.parser.screen();
         render_screen(screen, body, frame.buffer_mut());
         if session.shell.is_some() && session.selection.has_selection() {
@@ -203,6 +207,9 @@ pub(crate) fn draw(host: &Host, frame: &mut Frame) {
     }
     if let Some(rename) = &host.rename {
         rename.render(area, frame.buffer_mut());
+    }
+    if let Some((_, note)) = &host.note {
+        note.render(area, frame.buffer_mut());
     }
     if let Some((title, lines)) = host.confirm_popup() {
         draw_confirm(&title, &lines, area, frame.buffer_mut());

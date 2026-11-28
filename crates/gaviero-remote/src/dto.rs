@@ -61,7 +61,9 @@ pub struct Hello {
 // ── Instance directory (1.1, `GET /v1/instances`) ────────────────
 
 /// One running instance as listed by the machine registry. Never carries
-/// an absolute path, a token, or conversation content (Plan C invariant 14).
+/// an absolute path or a token; conversation content only in
+/// `status.headline` (≤ 80 chars, secret-scanned, path-scrubbed) — Plan C
+/// invariant 14 as narrowed in 1.12.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct InstanceInfo {
     pub instance_id: String,
@@ -79,6 +81,31 @@ pub struct InstanceInfo {
     /// turn ending. Absent until the first one since the instance started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_activity_at: Option<String>,
+    /// 1.12: what the instance is doing, for the phone's instance row.
+    /// Absent until the desktop reports it (and from older servers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<InstanceStatusDigest>,
+}
+
+/// 1.12: an instance's state at a glance — conversation counts and one
+/// headline line.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InstanceStatusDigest {
+    /// Conversations working (streaming, or background agents running).
+    #[serde(default)]
+    pub working: u32,
+    /// Conversations waiting for the user: a permission or a question.
+    #[serde(default)]
+    pub waiting: u32,
+    /// Turn reviews pending.
+    #[serde(default)]
+    pub review: u32,
+    /// One line: the oldest wait or review with its conversation title,
+    /// else where the user stands (their note, else the agent's latest
+    /// thread). At most 80 characters, secret-scanned, absolute paths
+    /// reduced to their last component.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headline: Option<String>,
 }
 
 /// Body of `GET /v1/instances`. Only instances with a fresh heartbeat are

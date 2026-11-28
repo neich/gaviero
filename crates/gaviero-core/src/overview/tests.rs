@@ -1,0 +1,468 @@
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use super::*;
+use crate::history::{
+    ChangedFile, FilesChanged, HistoryKind, HistoryRecord, ReviewDecision, TurnEnd, TurnReview,
+    TurnStart,
+};
+use crate::instance_status::{ConvState, ConvStatus, InstanceStatus, Liveness, now_ms};
+use crate::swarm::live_run::LiveRun;
+
+const HOUR: i64 = 60 * 60 * 1000;
+
+fn rfc3339(ms: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+        .unwrap()
+        .to_rfc3339()
+}
+
+fn line(conv: &str, turn: &str, seq: u32, ms: i64, payload: HistoryKind) -> String {
+    let record = HistoryRecord {
+        v: 1,
+        ts: rfc3339(ms),
+        conv_id: Some(conv.into()),
+        turn_id: Some(turn.into()),
+        seq,
+        payload,
+    };
+    let mut s = serde_json::to_string(&record).unwrap();
+    s.push('\n');
+    s
+}
+
+fn start(title: &str, prompt: &str) -> HistoryKind {
+    HistoryKind::TurnStart(TurnStart {
+        provider: "claude".into(),
+        model: "claude:opus".into(),
+        conv_title: Some(title.into()),
+        workspace_root: "/w".into(),
+        prompt: prompt.into(),
+        prompt_bytes: prompt.len(),
+        prompt_truncated: false,
+        input_tokens_est: None,
+        estimator: None,
+    })
+}
+
+fn end(response: &str) -> HistoryKind {
+    let mut e = TurnEnd::new(false, None, 0);
+    e.assistant_excerpt = Some(response.to_string());
+    e.assistant_bytes = response.len();
+    HistoryKind::TurnEnd(e)
+}
+
+fn annotated(body: &str, thread: &str, questions: &[&str]) -> String {
+    let qs: Vec<String> = questions.iter().map(|q| format!("{q:?}")).collect();
+    format!(
+        "{body}\n\n<turn_annotations>\n{{\"v\":1,\"flags\":[],\"session_thread\":{thread:?},\"open_questions\":[{}]}}\n</turn_annotations>",
+        qs.join(",")
+    )
+}
+
+/// A turn: start, end (response), in one string.
+fn turn(conv: &str, turn_id: &str, title: &str, ms: i64, response: &str) -> String {
+    let mut s = line(conv, turn_id, 0, ms, start(title, "do the thing"));
+    s.push_str(&line(conv, turn_id, 1, ms + 1000, end(response)));
+    s
+}
+
+fn history_path(root: &Path) -> PathBuf {
+    root.join(".gaviero").join("history").join("turns.ndjson")
+}
+
+fn write_history(root: &Path, text: &str) {
+    let path = history_path(root);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn append_history(root: &Path, text: &str) {
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(history_path(root))
+        .unwrap();
+    f.write_all(text.as_bytes()).unwrap();
+}
+
+fn beacon(target: &Path, convs: Vec<ConvStatus>) -> (InstanceStatus, Liveness) {
+    let mut s = InstanceStatus::new(
+        target.to_path_buf(),
+        target.to_path_buf(),
+        vec![target.to_path_buf()],
+        target.file_name().unwrap().to_string_lossy().to_string(),
+    );
+    s.conversations = convs;
+    (s, Liveness::Live)
+}
+
+fn conv(id: &str, title: &str, state: ConvState, since: i64, end: Option<i64>) -> ConvStatus {
+    ConvStatus {
+        id: id.into(),
+        title: title.into(),
+        state,
+        state_since_ms: since,
+        last_turn_end_ms: end,
+        background_agents: 0,
+    }
+}
+
+fn cli_run(id: &str, ws: &Path, phase: &str, running: bool, at_ms: i64) -> LiveRun {
+    let mut run = LiveRun::new(id.into(), format!("script-{id}"), "f".into(), Vec::new());
+    run.workspace = Some(ws.to_path_buf());
+    run.root = Some(ws.to_path_buf());
+    run.phase = phase.into();
+    run.running = running;
+    run.started_at = at_ms / 1000;
+    run.updated_at = at_ms / 1000;
+    run.cost_usd = 0.25;
+    run
+}
+
+fn inputs() -> OverviewInputs {
+    OverviewInputs {
+        seen_since_ms: 0,
+        ..OverviewInputs::default()
+    }
+}
+
+fn canon(p: &Path) -> PathBuf {
+    crate::util::fs::simplify_path(&std::fs::canonicalize(p).unwrap())
+}
+
+#[test]
+fn tail_first_read_seeks_and_skips_partial_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = now_ms();
+    // Filler lines (no turn ids) push the file past the tail window.
+    let filler = format!("{{\"v\":1,\"pad\":\"{}\"}}\n", "x".repeat(1000));
+    let mut text = String::new();
+    while (text.len() as u64) < TAIL_BYTES + 10_000 {
+        text.push_str(&filler);
+    }
+    text.push_str(&turn("c1", "t1", "Refactor", now, "done"));
+    write_history(dir.path(), &text);
+    let mut tail = HistoryTail::new(history_path(dir.path()));
+    tail.refresh();
+    assert!(tail.last_read <= TAIL_BYTES, "read {}", tail.last_read);
+    let turns = tail.turns();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].conv_title.as_deref(), Some("Refactor"));
+}
+
+#[test]
+fn tail_reads_only_appended_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = now_ms();
+    write_history(dir.path(), &turn("c1", "t1", "A", now, "one"));
+    let mut tail = HistoryTail::new(history_path(dir.path()));
+    tail.refresh();
+    assert_eq!(tail.turns().len(), 1);
+    tail.refresh();
+    assert_eq!(tail.last_read, 0);
+    let more = turn("c1", "t2", "A", now + 5000, "two");
+    append_history(dir.path(), &more);
+    tail.refresh();
+    assert_eq!(tail.last_read, more.len() as u64);
+    assert_eq!(tail.turns().len(), 2);
+}
+
+#[test]
+fn tail_keeps_torn_last_line_for_next_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = now_ms();
+    let full = turn("c1", "t1", "Torn", now, "body");
+    let (head, rest) = full.split_at(full.len() - 20);
+    write_history(dir.path(), head);
+    let mut tail = HistoryTail::new(history_path(dir.path()));
+    tail.refresh();
+    let t = &tail.turns()[0];
+    assert_eq!(t.ended_ms, None, "the torn turn_end is not applied yet");
+    append_history(dir.path(), rest);
+    tail.refresh();
+    assert!(tail.turns()[0].ended_ms.is_some());
+}
+
+#[test]
+fn tail_restarts_after_rotation() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = now_ms();
+    let mut text = turn("c1", "t1", "Old", now, "one");
+    text.push_str(&turn("c1", "t2", "Old", now + 1, "two"));
+    write_history(dir.path(), &text);
+    let mut tail = HistoryTail::new(history_path(dir.path()));
+    tail.refresh();
+    assert_eq!(tail.turns().len(), 2);
+    // Rotation: the file is renamed away and a shorter one starts.
+    std::fs::rename(history_path(dir.path()), dir.path().join("rotated")).unwrap();
+    write_history(dir.path(), &turn("c2", "t3", "New", now + 2, "three"));
+    tail.refresh();
+    let turns = tail.turns();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].turn_id, "t3");
+}
+
+#[test]
+fn thread_and_questions_come_from_annotations_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = now_ms();
+    let response = annotated("Did it.", "Refactoring the parser", &["Keep the old API?", "Bump version?"]);
+    write_history(dir.path(), &turn("c1", "t1", "Parser", now, &response));
+    let mut tail = HistoryTail::new(history_path(dir.path()));
+    tail.refresh();
+    let t = &tail.turns()[0];
+    assert!(t.annotated);
+    assert_eq!(t.thread.as_deref(), Some("Refactoring the parser"));
+    assert_eq!(t.open_questions, vec!["Keep the old API?", "Bump version?"]);
+}
+
+#[test]
+fn truncated_response_has_no_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = now_ms();
+    let response = annotated("Did it.", "Thread", &[]);
+    // Cut inside the block, as the 256 KiB cap would.
+    let cut = &response[..response.len() - 30];
+    write_history(dir.path(), &turn("c1", "t1", "T", now, cut));
+    let mut tail = HistoryTail::new(history_path(dir.path()));
+    tail.refresh();
+    let t = &tail.turns()[0];
+    assert!(t.thread.is_none());
+    assert!(!t.annotated);
+}
+
+#[test]
+fn cards_cover_live_and_recent_and_drop_old() {
+    let base = tempfile::tempdir().unwrap();
+    let live = base.path().join("live");
+    let recent = base.path().join("recent");
+    let old = base.path().join("old");
+    let quiet = base.path().join("quiet");
+    for d in [&live, &recent, &old, &quiet] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let now = now_ms();
+    write_history(&recent, &turn("c1", "t1", "Recent", now - HOUR, "x"));
+    write_history(&old, &turn("c1", "t1", "Old", now - WINDOW_MS - HOUR, "x"));
+    let mut inp = inputs();
+    inp.beacons = vec![beacon(&live, vec![])];
+    inp.targets = vec![recent.clone(), old.clone(), quiet.clone()];
+    let board = OverviewCache::new().build(&inp, now);
+    let names: Vec<&str> = board.cards.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["live", "recent"], "live first, then by activity");
+    assert!(board.cards[0].live.is_live());
+}
+
+#[test]
+fn one_card_per_workspace_and_cli_run_lands_on_it() {
+    let base = tempfile::tempdir().unwrap();
+    let a = base.path().join("a");
+    let b = base.path().join("b");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let ws = base.path().join("both.gaviero-workspace");
+    std::fs::write(
+        &ws,
+        r#"{"folders":[{"path":"a"},{"path":"b"}]}"#,
+    )
+    .unwrap();
+    let now = now_ms();
+    let mut inp = inputs();
+    inp.targets = vec![ws.clone(), a.clone()];
+    inp.cli_runs = vec![cli_run("r1", &ws, "running", true, now)];
+    let board = OverviewCache::new().build(&inp, now);
+    let ws_card = board
+        .cards
+        .iter()
+        .find(|c| c.key == canon(&ws))
+        .expect("workspace card");
+    assert_eq!(ws_card.roots.len(), 2);
+    assert_eq!(ws_card.state_root, canon(&a));
+    assert_eq!(ws_card.live.runs_running, 1);
+    assert_eq!(ws_card.activity[0].kind, ActivityKind::CliRun);
+    assert_eq!(ws_card.activity[0].folder.as_deref(), Some("f"));
+    // The bare folder `a` has no activity of its own: no card.
+    assert_eq!(board.cards.len(), 1);
+}
+
+#[test]
+fn needs_you_kinds_oldest_first() {
+    let base = tempfile::tempdir().unwrap();
+    let p = base.path().join("p");
+    std::fs::create_dir_all(&p).unwrap();
+    let now = now_ms();
+    let mut inp = inputs();
+    inp.beacons = vec![beacon(
+        &p,
+        vec![
+            conv("c1", "Perm", ConvState::WaitingPermission, now - 3000, None),
+            conv("c2", "Ask", ConvState::WaitingQuestion, now - 5000, None),
+            conv("c3", "Rev", ConvState::Review, now - 1000, Some(now - 1000)),
+            conv("c4", "Busy", ConvState::Working, now - 9000, None),
+        ],
+    )];
+    inp.cli_runs = vec![
+        cli_run("bad", &p, "failed", false, now - 4000),
+        cli_run("ok", &p, "completed", false, now - 2000),
+    ];
+    let board = OverviewCache::new().build(&inp, now);
+    let kinds: Vec<NeedsKind> = board.needs_you.iter().map(|n| n.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            NeedsKind::WaitingQuestion,
+            NeedsKind::RunFailed,
+            NeedsKind::WaitingPermission,
+            NeedsKind::Finished,
+            NeedsKind::Review,
+        ]
+    );
+    assert_eq!(board.needs_you[0].title, "Ask");
+    assert_eq!(board.needs_you[0].conv_id.as_deref(), Some("c2"));
+    let card = &board.cards[0];
+    assert_eq!((card.live.working, card.live.waiting, card.live.review), (1, 2, 1));
+}
+
+#[test]
+fn finished_respects_seen_marks_and_since() {
+    let base = tempfile::tempdir().unwrap();
+    let p = base.path().join("p");
+    std::fs::create_dir_all(&p).unwrap();
+    let now = now_ms();
+    let key = canon(&p);
+    let mut inp = inputs();
+    inp.beacons = vec![beacon(
+        &p,
+        vec![
+            conv("seen", "S", ConvState::Idle, now - 100, Some(now - 5000)),
+            conv("new", "N", ConvState::Idle, now - 100, Some(now - 1000)),
+            conv("before", "B", ConvState::Idle, now - 100, Some(now - 20_000)),
+        ],
+    )];
+    inp.seen = BTreeMap::from([(item_key_conv(&key, "seen"), now - 4000)]);
+    inp.seen_since_ms = now - 10_000;
+    let board = OverviewCache::new().build(&inp, now);
+    let titles: Vec<&str> = board.needs_you.iter().map(|n| n.title.as_str()).collect();
+    assert_eq!(titles, vec!["N"]);
+    assert_eq!(board.needs_you[0].kind, NeedsKind::Finished);
+}
+
+#[test]
+fn pending_reviews_of_closed_projects_are_blockers() {
+    let base = tempfile::tempdir().unwrap();
+    let p = base.path().join("p");
+    std::fs::create_dir_all(&p).unwrap();
+    let now = now_ms();
+    write_history(&p, &turn("c9", "t1", "Closed chat", now - HOUR, "x"));
+    let pending = p.join(".gaviero").join("turns").join("pending");
+    std::fs::create_dir_all(&pending).unwrap();
+    let review = serde_json::json!({
+        "set": {
+            "turn_id": "t1", "conv_id": "c9",
+            "started_at_ms": now - HOUR, "ended_at_ms": now - HOUR + 1000,
+            "outcome": "completed", "files": []
+        }
+    });
+    std::fs::write(pending.join("t1.json"), review.to_string()).unwrap();
+    let mut inp = inputs();
+    inp.targets = vec![p.clone()];
+    let board = OverviewCache::new().build(&inp, now);
+    assert_eq!(board.needs_you.len(), 1);
+    assert_eq!(board.needs_you[0].kind, NeedsKind::Review);
+    assert_eq!(board.needs_you[0].title, "Closed chat");
+    // With a live TUI the beacon reports reviews instead.
+    inp.beacons = vec![beacon(&p, vec![])];
+    let board = OverviewCache::new().build(&inp, now);
+    assert!(board.needs_you.is_empty());
+}
+
+#[test]
+fn note_round_trips_and_empty_removes() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(read_note(dir.path()), None);
+    write_note(dir.path(), "  next: finish the parser  ").unwrap();
+    assert_eq!(read_note(dir.path()).as_deref(), Some("next: finish the parser"));
+    assert!(note_path(dir.path()).ends_with(".gaviero/standing.md"));
+    write_note(dir.path(), "").unwrap();
+    assert!(!note_path(dir.path()).exists());
+    write_note(dir.path(), "").unwrap();
+    // A workspace file's card dir is its folder.
+    let ws = dir.path().join("x.gaviero-workspace");
+    assert_eq!(card_dir_for(&ws), dir.path());
+}
+
+#[test]
+fn today_counts_turns_runs_and_cost() {
+    let base = tempfile::tempdir().unwrap();
+    let p = base.path().join("p");
+    std::fs::create_dir_all(&p).unwrap();
+    let now = now_ms();
+    let mut text = turn("c1", "t1", "A", now - 1000, &annotated("ok", "Latest thread", &["Q1"]));
+    text.push_str(&line(
+        "c1",
+        "t1",
+        2,
+        now - 900,
+        HistoryKind::FilesChanged(FilesChanged {
+            outcome: "completed".into(),
+            files: vec![
+                ChangedFile {
+                    path: "a.rs".into(),
+                    change: "modified".into(),
+                    before_sha256: None,
+                    after_sha256: None,
+                    revertible: true,
+                    overlap_with: vec![],
+                    maybe_from: vec![],
+                },
+                ChangedFile {
+                    path: "b.rs".into(),
+                    change: "added".into(),
+                    before_sha256: None,
+                    after_sha256: None,
+                    revertible: true,
+                    overlap_with: vec![],
+                    maybe_from: vec![],
+                },
+            ],
+            auto_reverted: vec![],
+            between_turns: vec![],
+            warnings: vec![],
+            left_out: vec![],
+        }),
+    ));
+    text.push_str(&line(
+        "c1",
+        "t1",
+        3,
+        now - 800,
+        HistoryKind::TurnReview(TurnReview {
+            decisions: vec![
+                ReviewDecision { path: "a.rs".into(), result: "kept".into(), detail: None },
+                ReviewDecision { path: "b.rs".into(), result: "reverted".into(), detail: None },
+            ],
+        }),
+    ));
+    text.push_str(&turn("c1", "t2", "A", now - 500, "no annotations"));
+    write_history(&p, &text);
+    let mut inp = inputs();
+    inp.targets = vec![p.clone()];
+    inp.cli_runs = vec![cli_run("r1", &p, "completed", false, now - 100)];
+    let board = OverviewCache::new().build(&inp, now);
+    let card = &board.cards[0];
+    assert_eq!(card.today.turns, 2);
+    assert_eq!(card.today.runs, 1);
+    assert!((card.today.cost_usd - 0.25).abs() < 1e-9);
+    let t1 = card
+        .activity
+        .iter()
+        .find(|a| a.summary == "Latest thread")
+        .expect("annotated turn line");
+    assert_eq!((t1.files, t1.kept, t1.reverted), (2, 1, 1));
+    assert_eq!(
+        card.standing.thread.as_ref().map(|t| t.0.as_str()),
+        Some("Latest thread")
+    );
+    assert_eq!(card.standing.open_questions, vec!["Q1".to_string()]);
+}

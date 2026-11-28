@@ -52,6 +52,11 @@ pub(crate) struct RenameDialog {
     pub tab_id: u64,
     pub input: TextInput,
     pub error: Option<String>,
+    /// The box title.
+    pub title: &'static str,
+    /// Enter on an empty field applies `""` (the Overview's note: clears it)
+    /// instead of refusing.
+    pub allow_empty: bool,
 }
 
 impl RenameDialog {
@@ -62,6 +67,18 @@ impl RenameDialog {
             tab_id,
             input,
             error: None,
+            title: " Rename tab ",
+            allow_empty: false,
+        }
+    }
+
+    /// The Overview's one-line "where I stand" note for a project; an empty
+    /// note removes it.
+    pub fn for_note(current: &str) -> Self {
+        Self {
+            title: " Where I stand (empty clears) ",
+            allow_empty: true,
+            ..Self::new(0, current)
         }
     }
 
@@ -81,7 +98,7 @@ impl RenameDialog {
             RenameKey::Esc => return RenameOutcome::Close,
             RenameKey::Enter => {
                 let name = self.input.text.trim();
-                if name.is_empty() {
+                if name.is_empty() && !self.allow_empty {
                     self.error = Some(EMPTY_ERROR.to_string());
                     return RenameOutcome::Stay;
                 }
@@ -152,7 +169,7 @@ impl RenameDialog {
         let base = Style::default().fg(Color::White).bg(Color::Rgb(35, 39, 46));
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(" Rename tab ")
+            .title(self.title)
             .border_style(Style::default().fg(Color::Rgb(229, 192, 123)))
             .style(base);
         let inner = block.inner(rect);

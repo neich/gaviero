@@ -206,6 +206,49 @@ fn dragging_over_a_shell_tab_selects_and_copies_its_text() {
     assert_eq!(code, Some(0), "screen:\n{}", pty.contents());
 }
 
+/// The pinned Overview tab is drawn first; Alt+Home shows it (keys there go
+/// to the Overview, never to the tab) and Alt+Home again goes back.
+#[test]
+fn alt_home_shows_overview_and_returns() {
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("alpha-a");
+    std::fs::create_dir(&a).unwrap();
+    let state = root.path().join("state.json");
+    let status = root.path().join("status");
+    let runs = root.path().join("cli-runs");
+    let mut pty = Pty::spawn_answering(
+        &[OsStr::new("--sessions"), a.as_os_str()],
+        &[
+            ("GAVIERO_INPUT_PROBE", OsStr::new("1")),
+            ("GAVIERO_SESSION_HOST_STATE", state.as_os_str()),
+            ("GAVIERO_STATUS_DIR", status.as_os_str()),
+            ("GAVIERO_CLI_RUNS_DIR", runs.as_os_str()),
+        ],
+        root.path(),
+        Answers::Legacy,
+    );
+    pty.wait_for("the tabs", |_, _| {
+        let bar = pty.row(0);
+        bar.contains("Overview") && bar.contains("alpha-a") && bar.find("Overview") < bar.find("alpha-a")
+    });
+
+    // Alt+Home (xterm: ESC [ 1 ; 3 H): the Overview's board.
+    pty.send("\x1b[1;3H");
+    pty.wait_for("the board", |s, _| s.contains("PROJECTS"));
+    // A plain key there is the Overview's, not the tab's.
+    pty.send("z");
+    // Alt+Home again: back to the tab, which never saw the key.
+    pty.send("\x1b[1;3H");
+    pty.wait_for("back on the tab", |s, _| !s.contains("PROJECTS"));
+    assert!(!pty.contents().contains("KEY Char('z')"), "leaked:\n{}", pty.contents());
+    pty.send("y");
+    pty.wait_text("KEY Char('y')");
+
+    pty.send("\x11");
+    let code = pty.wait_exit(Duration::from_secs(10));
+    assert_eq!(code, Some(0), "screen:\n{}", pty.contents());
+}
+
 #[test]
 fn a_terminal_without_the_protocol_gets_no_flags() {
     let root = tempfile::tempdir().unwrap();

@@ -37,6 +37,8 @@ mod journal;
 mod liveness;
 mod run;
 
+pub(crate) use liveness::pid_alive;
+
 pub use attribution::{JournalSnapshot, Verdict, WriterRecord, proves_change};
 pub use journal::{
     Before, CLAIM_TTL_NS, CLAIMS_DIR_ENV, Claim, ClaimHandle, ClaimJournal, ClaimKeyCache,

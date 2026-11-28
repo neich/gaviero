@@ -5308,7 +5308,17 @@ fn start_live_run(
             model: unit.model.clone(),
         })
         .collect();
-    let run = LiveRun::new(CliRunStore::new_run_id(), script, folder, planned);
+    let mut run = LiveRun::new(CliRunStore::new_run_id(), script, folder, planned);
+    // Machine-local only (the phone bodies never carry paths): lets the
+    // session host's Overview put the run on its workspace's card.
+    let root = run_root
+        .canonicalize()
+        .unwrap_or_else(|_| run_root.to_path_buf());
+    run.workspace = state::discover(&root)
+        .ok()
+        .flatten()
+        .map(|found| found.workspace_file.unwrap_or(found.marker_root));
+    run.root = Some(root);
     Some(LiveRunHandle::start(store, run))
 }
 

@@ -828,9 +828,55 @@ fn spawn_detached(bin: &str, args: &[&str]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The ancestors of process `pid`, nearest first, read from
+/// `/proc/<pid>/stat` (Linux). Empty on other systems: the session host's
+/// Overview then shows a `gaviero-cli` run's details instead of finding the
+/// shell tab that started it.
+pub(crate) fn parent_pids(pid: u32) -> Vec<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut out = Vec::new();
+        let mut current = pid;
+        for _ in 0..64 {
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{current}/stat")) else {
+                break;
+            };
+            // `pid (comm) state ppid …`; comm may itself hold spaces and
+            // parentheses, so read after the last `)`.
+            let Some(ppid) = stat
+                .rfind(')')
+                .and_then(|i| stat[i + 1..].split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                break;
+            };
+            if ppid == 0 || out.contains(&ppid) {
+                break;
+            }
+            out.push(ppid);
+            current = ppid;
+        }
+        out
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parent_pids_finds_this_process_parent() {
+        let chain = parent_pids(std::process::id());
+        assert_eq!(chain.first(), Some(&std::os::unix::process::parent_id()));
+        assert!(!chain.contains(&std::process::id()));
+        assert!(parent_pids(0).is_empty() || parent_pids(0).len() < 64);
+    }
 
     /// The re-assert path (`App::maybe_reassert_vt_mouse`) depends on this
     /// write being the full enable set and nothing else — a disable byte

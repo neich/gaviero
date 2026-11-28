@@ -1,7 +1,8 @@
 //! Machine instance registry (Plan C §2.3): heartbeat files under
 //! `~/.gaviero/remote/instances/<instance_id>.json`, and the reader used by
-//! `GET /v1/instances`. Never carries a token, an absolute path, or
-//! conversation content (invariant 14).
+//! `GET /v1/instances`. Never carries a token or an absolute path;
+//! conversation content only in `status.headline` (invariant 14, narrowed in
+//! 1.12).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -163,6 +164,7 @@ mod tests {
             started_at: "2026-09-09T12:00:00Z".into(),
             client_connected: connected,
             last_activity_at: None,
+            status: None,
         }
     }
 
