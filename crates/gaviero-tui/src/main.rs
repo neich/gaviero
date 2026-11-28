@@ -621,6 +621,9 @@ async fn run(cli: Cli) -> Result<bool> {
     if !editor_only {
         start_agent_services(&mut app, &event_loop, workspace_for_memory, memory_root, embedder_name);
     }
+    // Every TUI, editor-only and outside a session host included, publishes
+    // its status for the session host's Overview tab.
+    app.start_status_beacon(&reported_path);
 
     // Main loop — drain all pending events before each render to reduce latency.
     // Without draining, each event triggers a full redraw; during streaming bursts
@@ -689,6 +692,8 @@ async fn run(cli: Cli) -> Result<bool> {
                 session_status = Some(status);
             }
         }
+        // Handed to the beacon's own thread, and only when it changed.
+        app.publish_status();
 
         // Block until at least one event arrives
         if let Some(event) = event_rx.recv().await {
@@ -737,6 +742,7 @@ async fn run(cli: Cli) -> Result<bool> {
     // Land queued turn-review saves/archives, or a finished review would
     // reopen as pending next launch.
     app.turn_capture.flush();
+    app.end_status_beacon();
     tracing::info!("exit: session state saved");
 
     // The terminal is gone: nothing to restore, and trying would only fail.

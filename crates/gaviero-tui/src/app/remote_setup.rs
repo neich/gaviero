@@ -644,6 +644,8 @@ pub async fn start(
                     started_at: gaviero_remote::server::registry::utc_now_rfc3339(),
                     client_connected: false,
                     last_activity_at: None,
+                    // Sent by the TUI once known (`app/remote_status.rs`).
+                    status: None,
                 },
             }
         });

@@ -44,6 +44,9 @@ pub enum HubInput {
     TokenRotated { new_token: String },
     /// TUI shutdown: close with 4007 and stop the listener.
     Shutdown,
+    /// 1.12: the instance's status digest for `GET /v1/instances`; the
+    /// registry entry is rewritten when it changes.
+    Status(Option<crate::dto::InstanceStatusDigest>),
 }
 
 /// Hub → host.
@@ -81,6 +84,8 @@ pub(crate) struct RemoteHub {
     heartbeat_in_flight: Arc<AtomicBool>,
     /// A write was asked for while one was in flight; retried on the flush tick.
     heartbeat_pending: bool,
+    /// The desktop's latest status digest (1.12), written with each heartbeat.
+    status: Option<crate::dto::InstanceStatusDigest>,
 
     registration_rx: mpsc::Receiver<Registration>,
     inbound_rx: mpsc::Receiver<ConnIn>,
@@ -135,6 +140,7 @@ impl RemoteHub {
             last_activity_at: None,
             heartbeat_in_flight: Arc::new(AtomicBool::new(false)),
             heartbeat_pending: false,
+            status: None,
             registration_rx,
             inbound_rx,
             input_rx,
@@ -207,6 +213,7 @@ impl RemoteHub {
         let mut entry = reg.entry.clone();
         entry.client_connected = self.active.is_some();
         entry.last_activity_at = self.last_activity_at.clone();
+        entry.status = self.status.clone();
         let dir = reg.dir.clone();
         let in_flight = self.heartbeat_in_flight.clone();
         tokio::task::spawn_blocking(move || {
@@ -400,6 +407,13 @@ impl RemoteHub {
             HubInput::Snapshot(snapshot) => {
                 // Latest snapshot wins; emitted on the flush tick (§6.3).
                 self.pending_snapshot = Some(snapshot);
+                false
+            }
+            HubInput::Status(status) => {
+                if self.status != status {
+                    self.status = status;
+                    self.write_heartbeat();
+                }
                 false
             }
             HubInput::TokenRotated { new_token } => {

@@ -19,6 +19,15 @@ pub enum TabKind {
     /// A session-host shell tab: teal on a teal-tinted background, active
     /// or not, so it never reads as a gaviero session.
     Shell,
+    /// The session host's pinned Overview tab: gold, and never a close
+    /// button, even on a closable bar.
+    Overview,
+}
+
+impl TabKind {
+    fn closable_on(self, bar_closable: bool) -> bool {
+        bar_closable && self != TabKind::Overview
+    }
 }
 
 /// One activity badge: `letter` on a cell of `colour`.
@@ -127,6 +136,10 @@ const SHELL_FG: Color = Color::Rgb(120, 200, 190);
 const SHELL_ACTIVE_FG: Color = Color::Rgb(210, 245, 238);
 const SHELL_BG: Color = Color::Rgb(18, 44, 46);
 const SHELL_ACTIVE_BG: Color = Color::Rgb(26, 82, 86);
+/// Gold for the Overview tab.
+const OVERVIEW_FG: Color = Color::Rgb(229, 192, 123);
+const OVERVIEW_ACTIVE_FG: Color = Color::Rgb(255, 238, 205);
+const OVERVIEW_ACTIVE_BG: Color = Color::Rgb(110, 84, 40);
 
 /// The rendered label for a tab and its display width in terminal cells.
 /// Width must be unicode-aware (`'●'` is 3 bytes / 1 cell, CJK chars are
@@ -160,7 +173,8 @@ impl<'a> TabBar<'a> {
         for (i, (title, modified, kind)) in self.titles.iter().enumerate() {
             let is_active = i == self.active;
             let shown = self.badge_count(i);
-            let (label, label_len) = tab_label(title, *modified, self.closable, shown);
+            let closable = kind.closable_on(self.closable);
+            let (label, label_len) = tab_label(title, *modified, closable, shown);
 
             if x + label_len > area.right() {
                 // Show "..." if there are more tabs
@@ -207,6 +221,18 @@ impl<'a> TabBar<'a> {
                 } else {
                     Style::default().fg(SHELL_FG).bg(SHELL_BG)
                 }
+            } else if *kind == TabKind::Overview {
+                if is_active {
+                    Style::default()
+                        .fg(OVERVIEW_ACTIVE_FG)
+                        .bg(OVERVIEW_ACTIVE_BG)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                        .fg(OVERVIEW_FG)
+                        .bg(p.inactive_bg)
+                        .add_modifier(Modifier::BOLD)
+                }
             } else if is_active {
                 Style::default()
                     .fg(p.active_fg)
@@ -224,7 +250,7 @@ impl<'a> TabBar<'a> {
                 height: 1,
             };
             Widget::render(tab, tab_area, buf);
-            if self.closable {
+            if closable {
                 // The close button sits one cell in, after the leading pad.
                 let fg = if is_active { CLOSE_FG } else { p.dim };
                 buf[(x + 1, area.y)]
@@ -267,9 +293,10 @@ impl<'a> TabBar<'a> {
     /// Return the tab index at the given x coordinate, for mouse click handling.
     pub fn tab_at_x(&self, click_x: u16, area_x: u16) -> Option<usize> {
         let mut x = area_x;
-        for (i, (title, modified, _)) in self.titles.iter().enumerate() {
+        for (i, (title, modified, kind)) in self.titles.iter().enumerate() {
+            let closable = kind.closable_on(self.closable);
             let label_len =
-                tab_label(title, *modified, self.closable, self.badge_count(i)).1 + 1; // +1 for separator
+                tab_label(title, *modified, closable, self.badge_count(i)).1 + 1; // +1 for separator
             if click_x >= x && click_x < x + label_len {
                 return Some(i);
             }
@@ -285,11 +312,12 @@ impl<'a> TabBar<'a> {
             return None;
         }
         let mut x = area_x;
-        for (i, (title, modified, _)) in self.titles.iter().enumerate() {
-            if click_x == x + 1 {
+        for (i, (title, modified, kind)) in self.titles.iter().enumerate() {
+            let closable = kind.closable_on(true);
+            if closable && click_x == x + 1 {
                 return Some(i);
             }
-            x += tab_label(title, *modified, true, self.badge_count(i)).1 + 1;
+            x += tab_label(title, *modified, closable, self.badge_count(i)).1 + 1;
         }
         None
     }

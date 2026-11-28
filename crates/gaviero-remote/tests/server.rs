@@ -814,6 +814,7 @@ fn registry_entry(id: &str, name: &str, port: u16) -> InstanceInfo {
         started_at: "2026-09-09T12:00:00Z".into(),
         client_connected: false,
         last_activity_at: None,
+        status: None,
     }
 }
 
@@ -1101,6 +1102,31 @@ async fn activity_frames_stamp_last_activity_without_a_client() {
     .await;
     let stamp = entry.last_activity_at.unwrap();
     assert!(stamp.ends_with('Z') && stamp.contains('T'), "{stamp}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_input_reaches_heartbeat_file() {
+    use gaviero_remote::dto::InstanceStatusDigest;
+    let tls = make_tls();
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = with_registry(test_config(&tls), dir.path(), INSTANCE);
+    // Only the status path may write promptly; the timer stays out of it.
+    config.heartbeat_interval = Duration::from_secs(3600);
+    let server = spawn(config).await.unwrap();
+    let entry = wait_for_entry(dir.path(), "first heartbeat never appeared", |_| true).await;
+    assert_eq!(entry.status, None);
+    let digest = InstanceStatusDigest {
+        working: 1,
+        waiting: 2,
+        review: 0,
+        headline: Some("Waiting: permission · Refactor parser".into()),
+    };
+    server
+        .handle
+        .try_send(HubInput::Status(Some(digest.clone())))
+        .unwrap();
+    let entry = wait_for_entry(dir.path(), "status never reached the entry", |i| i.status.is_some()).await;
+    assert_eq!(entry.status, Some(digest));
 }
 
 #[tokio::test(flavor = "multi_thread")]

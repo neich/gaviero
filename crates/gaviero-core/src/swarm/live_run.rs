@@ -184,6 +184,16 @@ pub struct LiveRun {
     /// followed is still running.
     pub selected: Option<String>,
     pub agents: Vec<LiveAgent>,
+    /// The run root, canonical. Machine-local only: the phone bodies
+    /// ([`CliRunStore::list_json`] / [`CliRunStore::detail_json`]) never
+    /// carry it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<PathBuf>,
+    /// The workspace the TUI would open for the root (its
+    /// `.gaviero-workspace` file, else the marker folder) — the session
+    /// host Overview's card key. Machine-local only, like `root`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PathBuf>,
 }
 
 /// One change to a run, from the pipeline's observers.
@@ -262,6 +272,8 @@ impl LiveRun {
                     agent
                 })
                 .collect(),
+            root: None,
+            workspace: None,
         }
     }
 
@@ -1079,6 +1091,35 @@ mod tests {
         assert_eq!(list["runs"][0]["running"], false);
         let detail = store.detail_json("r1", None, None).unwrap();
         assert_eq!(detail["run"]["message"], "boom");
+    }
+
+    #[test]
+    fn root_and_workspace_never_reach_phone_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CliRunStore::new(dir.path());
+        let mut run = sample_run("r1");
+        run.root = Some(PathBuf::from("/home/someone/secret-proj/sub"));
+        run.workspace = Some(PathBuf::from("/home/someone/secret-proj/ws.gaviero-workspace"));
+        store.save(&run, &[]).unwrap();
+        let back = store.load("r1").unwrap();
+        assert_eq!(back.root, run.root);
+        assert_eq!(back.workspace, run.workspace);
+
+        for body in [
+            store.list_json("desk").to_string(),
+            store.detail_json("r1", None, None).unwrap().to_string(),
+        ] {
+            assert!(!body.contains("\"root\""), "{body}");
+            assert!(!body.contains("\"workspace\""), "{body}");
+            assert!(!body.contains("/home/someone"), "{body}");
+        }
+
+        // A record written before the fields existed still loads.
+        let mut old = serde_json::to_value(sample_run("r2")).unwrap();
+        old.as_object_mut().unwrap().remove("root");
+        old.as_object_mut().unwrap().remove("workspace");
+        let parsed: LiveRun = serde_json::from_value(old).unwrap();
+        assert!(parsed.root.is_none() && parsed.workspace.is_none());
     }
 
     #[test]

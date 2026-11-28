@@ -286,6 +286,17 @@ pub(super) fn handle_event(app: &mut App, event: Event) {
                                 "<turn_annotations> parse failed; stripping block, dropping annotations"
                             );
                         }
+                        // The newest thread feeds the status beacon (Overview,
+                        // phone headline).
+                        if let Some(thread) = parsed
+                            .annotations
+                            .as_ref()
+                            .and_then(|a| a.session_thread.as_deref())
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                        {
+                            app.last_thread = Some(thread.to_string());
+                        }
                         let value = parsed
                             .annotations
                             .as_ref()

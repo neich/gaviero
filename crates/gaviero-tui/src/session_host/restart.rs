@@ -49,6 +49,9 @@ pub(crate) struct RestartRecord {
     pub tabs: Vec<RestartTab>,
     #[serde(default)]
     pub active: usize,
+    /// The pinned Overview tab was current.
+    #[serde(default)]
+    pub overview_current: bool,
 }
 
 /// Write `record` through a temporary file and a rename.
@@ -252,6 +255,7 @@ mod tests {
                 },
             ],
             active: 1,
+            overview_current: false,
         };
         save_record(&path, &record).unwrap();
         assert_eq!(take_record(&path), Some(record));
@@ -271,6 +275,7 @@ mod tests {
         let record = RestartRecord {
             tabs: vec![tab(&a), tab(&dir.path().join("gone")), tab(&c)],
             active: 2,
+            overview_current: false,
         };
         save_record(&path, &record).unwrap();
         let got = take_record(&path).unwrap();
@@ -284,12 +289,17 @@ mod tests {
                 RestartTab { path: Target::Local(a.clone()), launch: None, name: Some("Second".into()) },
             ],
             active: 1,
+            overview_current: false,
         };
         save_record(&path, &dup).unwrap();
         assert_eq!(take_record(&path), Some(dup));
 
         // Nothing left to open: no record.
-        save_record(&path, &RestartRecord { tabs: vec![tab(&dir.path().join("gone"))], active: 0 }).unwrap();
+        save_record(
+            &path,
+            &RestartRecord { tabs: vec![tab(&dir.path().join("gone"))], active: 0, overview_current: false },
+        )
+        .unwrap();
         assert_eq!(take_record(&path), None);
     }
 
@@ -306,6 +316,28 @@ mod tests {
         .unwrap();
         let got = take_record(&path).unwrap();
         assert_eq!(got.tabs[0].name, None);
+    }
+
+    #[test]
+    fn restart_record_keeps_overview_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        std::fs::create_dir(&a).unwrap();
+        let path = dir.path().join("restart.json");
+        let record = RestartRecord {
+            tabs: vec![RestartTab { path: Target::Local(a.clone()), launch: None, name: None }],
+            active: 0,
+            overview_current: true,
+        };
+        save_record(&path, &record).unwrap();
+        assert_eq!(take_record(&path), Some(record));
+        // A record from an older build has no field: not on the Overview.
+        std::fs::write(
+            &path,
+            serde_json::json!({ "tabs": [{ "path": a, "launch": null }], "active": 0 }).to_string(),
+        )
+        .unwrap();
+        assert!(!take_record(&path).unwrap().overview_current);
     }
 
     #[test]

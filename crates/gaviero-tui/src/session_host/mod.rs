@@ -7,6 +7,7 @@ pub(crate) mod encode;
 pub(crate) mod input_term;
 pub(crate) mod keys;
 pub(crate) mod osc7;
+pub(crate) mod overview;
 pub(crate) mod picker;
 #[cfg(windows)]
 pub(crate) mod input_windows;
@@ -67,6 +68,8 @@ pub(crate) enum HostEvent {
     Term(crossterm::event::Event),
     /// Restart a session that asked for it too soon after starting.
     Relaunch { id: u64 },
+    /// A new Overview board from its refresh thread.
+    Overview(Box<gaviero_core::overview::Board>),
 }
 
 /// What `gaviero --sessions` was asked to open.
@@ -150,6 +153,8 @@ pub(crate) enum Chord {
     /// Ctrl+Q: quit the host, keeping every tab for the next start (asks
     /// first). A session never sees Ctrl+Q, so it never quits on its own.
     QuitAll,
+    /// Alt+Home: the pinned Overview tab, or back to the tab left for it.
+    Overview,
 }
 
 /// A question the host asks before it ends work in progress.
@@ -213,6 +218,15 @@ pub(crate) struct Host {
     restart: restart::HostRestart,
     /// Mouse reporting is off while the outer terminal zooms its font.
     zoom: ZoomWindow,
+    /// The pinned Overview tab is current. `active` then still names the
+    /// session tab the user came from (Alt+Home goes back to it).
+    on_overview: bool,
+    /// The Overview tab's board and selection.
+    overview: overview::OverviewTab,
+    /// The Overview's note popup: the card's folder and the dialog.
+    note: Option<(PathBuf, rename::RenameDialog)>,
+    /// Requests to the Overview's refresh thread.
+    overview_tx: Option<std::sync::mpsc::Sender<overview::RefreshRequest>>,
 }
 
 /// The time mouse reporting stays off so the outer terminal can take
@@ -287,7 +301,240 @@ impl Host {
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             restart: restart::HostRestart::new(),
             zoom: ZoomWindow::default(),
+            on_overview: false,
+            overview: overview::OverviewTab::default(),
+            note: None,
+            overview_tx: None,
         }
+    }
+
+    /// Start the Overview's refresh thread and ask for the first board.
+    fn start_overview(&mut self) {
+        if self.state.overview_since.is_none() {
+            self.state.overview_since = Some(gaviero_core::instance_status::now_ms());
+            self.save_state();
+        }
+        self.overview_tx = overview::spawn_refresh(self.tx.clone());
+        self.refresh_overview();
+    }
+
+    /// Ask the refresh thread for a new board with the host's current
+    /// targets (open local tabs, then recents) and seen marks.
+    fn refresh_overview(&mut self) {
+        let Some(tx) = &self.overview_tx else {
+            return;
+        };
+        let mut targets: Vec<PathBuf> = Vec::new();
+        let locals = self
+            .sessions
+            .iter()
+            .map(|s| &s.target)
+            .chain(self.state.recent.iter());
+        for target in locals {
+            if let Target::Local(path) = target
+                && !targets.contains(path)
+            {
+                targets.push(path.clone());
+            }
+        }
+        let now = gaviero_core::instance_status::now_ms();
+        overview::prune_seen(&mut self.state.overview_seen, now);
+        let _ = tx.send(overview::RefreshRequest {
+            targets,
+            seen: self.state.overview_seen.clone(),
+            seen_since_ms: self.state.overview_since.unwrap_or(0),
+        });
+    }
+
+    /// Where the user is on the tab bar.
+    pub(crate) fn place(&self) -> overview::Place {
+        if self.on_overview || self.sessions.is_empty() {
+            overview::Place::Overview
+        } else {
+            overview::Place::Tab(self.active)
+        }
+    }
+
+    fn go_to(&mut self, place: overview::Place) {
+        match place {
+            overview::Place::Overview => self.show_overview(),
+            overview::Place::Tab(i) => self.switch_to(i),
+        }
+    }
+
+    /// Make the Overview current. The session tab left behind has been seen,
+    /// as with any tab switch.
+    fn show_overview(&mut self) {
+        if self.on_overview {
+            return;
+        }
+        if let Some(left) = self.sessions.get_mut(self.active) {
+            left.agent_done_unseen = false;
+            left.shell_done_unseen = false;
+        }
+        self.on_overview = true;
+        self.dirty = true;
+        self.refresh_overview();
+    }
+
+    /// The user is on tab `i`: its project's finished items are seen.
+    fn stamp_overview_seen(&mut self, i: usize) {
+        let Some(Target::Local(path)) = self.sessions.get(i).map(|s| s.target.clone()) else {
+            return;
+        };
+        let key = canonical_target(&path);
+        let now = gaviero_core::instance_status::now_ms();
+        let changed = self
+            .overview
+            .board
+            .as_ref()
+            .is_some_and(|board| overview::stamp_card_seen(&mut self.state.overview_seen, board, &key, now));
+        if changed {
+            self.save_state();
+        }
+        self.refresh_overview();
+    }
+
+    fn overview_key(&mut self, key: overview::OverviewKey) {
+        self.dirty = true;
+        match self.overview.on_key(key) {
+            overview::OverviewAction::None => {}
+            overview::OverviewAction::Jump => self.overview_enter(),
+            overview::OverviewAction::Refresh => self.refresh_overview(),
+            overview::OverviewAction::Dismiss => {
+                let Some(need) = self.overview.selected_need().cloned() else {
+                    return;
+                };
+                if !need.kind.is_dismissable() {
+                    self.notify("answer it in its tab: only finished and failed items are dismissed".to_string());
+                    return;
+                }
+                let now = gaviero_core::instance_status::now_ms();
+                self.state.overview_seen.insert(need.item_key, now);
+                self.save_state();
+                self.refresh_overview();
+            }
+            overview::OverviewAction::Note => {
+                let Some(card) = self.overview.selected_card() else {
+                    return;
+                };
+                let current = card.standing.note.clone().unwrap_or_default();
+                self.note = Some((card.card_dir.clone(), rename::RenameDialog::for_note(&current)));
+            }
+        }
+    }
+
+    /// A key for the open note popup; Enter writes the note.
+    fn note_key(&mut self, key: rename::RenameKey) {
+        let Some((_, dialog)) = self.note.as_mut() else {
+            return;
+        };
+        self.dirty = true;
+        match dialog.on_key(key) {
+            rename::RenameOutcome::Stay => {}
+            rename::RenameOutcome::Close => self.note = None,
+            rename::RenameOutcome::Apply(text) => {
+                let Some((dir, _)) = self.note.take() else {
+                    return;
+                };
+                if let Err(e) = gaviero_core::overview::write_note(&dir, &text) {
+                    self.notify(format!("could not save the note: {e}"));
+                }
+                self.refresh_overview();
+            }
+        }
+    }
+
+    /// Enter on the Overview: go where the selected item or card lives.
+    fn overview_enter(&mut self) {
+        let tabs: Vec<overview::TabInfo> = self
+            .sessions
+            .iter()
+            .map(|s| overview::TabInfo {
+                pid: s.pid(),
+                local: match &s.target {
+                    Target::Local(p) => Some(canonical_target(p)),
+                    _ => None,
+                },
+                shell: s.shell.is_some(),
+            })
+            .collect();
+        let project = self
+            .overview
+            .selected_card()
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+        let jump = match self.overview.selected_row() {
+            Some(overview::Row::Need(_)) => match self.overview.selected_need() {
+                Some(need) => overview::jump_for_need(
+                    need,
+                    self.overview.selected_card(),
+                    &tabs,
+                    crate::platform::parent_pids,
+                ),
+                None => overview::Jump::Nothing,
+            },
+            Some(overview::Row::Card(_)) => self
+                .overview
+                .selected_card()
+                .map_or(overview::Jump::Nothing, |c| overview::jump_for_card(c, &tabs)),
+            None => overview::Jump::Nothing,
+        };
+        match jump {
+            overview::Jump::Tab { index, conv } => {
+                self.switch_to(index);
+                if let Some(conv) = conv
+                    && let Some(s) = self.sessions.get(index)
+                    && matches!(s.target, Target::Local(_))
+                    && let Err(e) = std::fs::write(&s.control, format!("focus {conv}"))
+                {
+                    tracing::warn!(id = s.id, "could not ask the session to focus a conversation: {e}");
+                }
+            }
+            overview::Jump::Open(path) => {
+                let target = Target::Local(path);
+                if let Err(e) = self.open(target.clone()) {
+                    tracing::error!(target = %target.display(), "opening the session failed: {e:#}");
+                    self.notify(format!("could not open {}: {e}", target.display()));
+                }
+            }
+            overview::Jump::Elsewhere(pid) => {
+                self.notify(format!("{project} runs in another terminal (pid {pid})"));
+            }
+            overview::Jump::Details(run_id) => {
+                let line = self.overview.board.as_ref().and_then(|b| {
+                    b.cards
+                        .iter()
+                        .flat_map(|c| c.activity.iter())
+                        .find(|a| a.run_id.as_deref() == Some(run_id.as_str()))
+                        .map(|a| format!("'{}' · {} · {}", a.title, a.outcome, a.summary))
+                });
+                self.notify(line.unwrap_or_else(|| format!("run {run_id}")));
+            }
+            overview::Jump::Nothing => {}
+        }
+    }
+
+    /// An SSH tab as the Overview lists it.
+    pub(crate) fn remote_tabs(&self) -> Vec<overview::RemoteTab> {
+        self.sessions
+            .iter()
+            .filter(|s| s.target.is_ssh())
+            .map(|s| overview::RemoteTab {
+                label: s.label.clone(),
+                state: if s.disconnected {
+                    "disconnected"
+                } else if s.activity.waiting {
+                    "agent waiting"
+                } else if s.activity.agent {
+                    "agent running"
+                } else if s.activity.review {
+                    "review pending"
+                } else {
+                    "idle"
+                },
+            })
+            .collect()
     }
 
     /// A Ctrl+wheel reached the host: mouse reporting is on, so the outer
@@ -312,7 +559,7 @@ impl Host {
 
     /// A question, the rename popup or the picker owns the keyboard.
     fn modal_open(&self) -> bool {
-        self.confirm.is_some() || self.rename.is_some() || self.picker.is_some()
+        self.confirm.is_some() || self.rename.is_some() || self.picker.is_some() || self.note.is_some()
     }
 
     fn open_rename(&mut self) {
@@ -505,15 +752,19 @@ impl Host {
         if i >= self.sessions.len() {
             return;
         }
+        // Coming from the Overview, the previous tab was not in view.
         if i != self.active
+            && !self.on_overview
             && let Some(left) = self.sessions.get_mut(self.active)
         {
             left.agent_done_unseen = false;
             left.shell_done_unseen = false;
         }
         self.active = i;
+        self.on_overview = false;
         self.sessions[i].shell_done_unseen = false;
         self.dirty = true;
+        self.stamp_overview_seen(i);
     }
 
     fn notify(&mut self, text: String) {
@@ -651,6 +902,10 @@ impl Host {
                     self.relaunch(i);
                 }
             }
+            HostEvent::Overview(board) => {
+                self.overview.set_board(*board);
+                self.dirty = true;
+            }
         }
         self.sync_focus();
     }
@@ -659,7 +914,8 @@ impl Host {
     /// close, a new tab, a reorder, a relaunch): the shown tab has focus,
     /// every other one has not (`Session::sync_focus`).
     fn sync_focus(&mut self) {
-        let active = self.active;
+        // On the Overview no session is shown: none has focus.
+        let active = if self.on_overview { usize::MAX } else { self.active };
         for (i, s) in self.sessions.iter_mut().enumerate() {
             s.sync_focus(i == active);
         }
@@ -682,7 +938,7 @@ impl Host {
             self.follow_shell_cwd(i, dir);
         }
         self.note_activity(i, before);
-        if i == self.active {
+        if i == self.active && !self.on_overview {
             self.dirty = true;
         }
     }
@@ -692,7 +948,7 @@ impl Host {
     /// the tab current and left it again; any change in the current tab,
     /// which is in view, means its earlier finish has been seen.
     fn note_activity(&mut self, i: usize, before: session::Activity) {
-        let active = i == self.active;
+        let active = i == self.active && !self.on_overview;
         let s = &mut self.sessions[i];
         if s.activity == before {
             return;
@@ -1002,6 +1258,7 @@ impl Host {
             tracing::warn!(id = old.id, "could not ask the session to exit: {e}");
         }
         self.notify(format!("closed {}", old.label));
+        self.refresh_overview();
         self.ending.retain(|h| !h.is_finished());
         let grace = close_grace(&old.target);
         if let Some(handle) = end_session(old, grace) {
@@ -1062,6 +1319,7 @@ impl Host {
                 })
                 .collect(),
             active: self.active,
+            overview_current: self.on_overview,
         };
         if let Err(e) = restart::save_record(&path, &record) {
             tracing::error!("could not record the tabs for a restart: {e}");
@@ -1121,10 +1379,21 @@ impl Host {
 
     fn run_chord(&mut self, chord: Chord) {
         let n = self.sessions.len();
+        if self.on_overview && overview::blocked_on_overview(chord) {
+            if chord == Chord::Close {
+                self.notify("Overview can't be closed".to_string());
+            }
+            return;
+        }
         match chord {
-            Chord::Prev if n > 1 => self.switch_to((self.active + n - 1) % n),
-            Chord::Next if n > 1 => self.switch_to((self.active + 1) % n),
-            Chord::Prev | Chord::Next => {}
+            // The pinned Overview sits before the first tab and after the
+            // last, so these wrap through it.
+            Chord::Prev | Chord::Next => {
+                let to = overview::step(self.place(), n, chord == Chord::Next);
+                self.go_to(to);
+            }
+            Chord::Overview if self.on_overview && n > 0 => self.switch_to(self.active.min(n - 1)),
+            Chord::Overview => self.show_overview(),
             Chord::MoveLeft => self.move_active(-1),
             Chord::MoveRight => self.move_active(1),
             Chord::New if !self.quitting() => self.open_picker(),
@@ -1160,10 +1429,10 @@ impl Host {
     /// A left click on the tab bar: the close button closes its tab,
     /// anywhere else on a tab switches to it.
     fn click_tab_bar(&mut self, col: u16) {
-        if let Some(i) = self.close_at(col) {
+        if let Some(overview::Place::Tab(i)) = self.close_at(col).map(overview::place_at) {
             self.request_close(i);
-        } else if let Some(i) = self.tab_at(col) {
-            self.switch_to(i);
+        } else if let Some(place) = self.tab_at(col).map(overview::place_at) {
+            self.go_to(place);
         }
     }
 
@@ -1214,11 +1483,12 @@ impl Host {
     fn key_view(&self, key: &keys::HostKey) -> keys::HostView {
         keys::HostView {
             confirm_open: self.confirm.is_some(),
-            rename_open: self.rename.is_some(),
+            rename_open: self.rename.is_some() || self.note.is_some(),
             picker_open: self.picker.is_some(),
-            active_disconnected: self.active_disconnected(),
-            active_ssh: self.active_session().is_some_and(|s| s.target.is_ssh()),
+            active_disconnected: !self.on_overview && self.active_disconnected(),
+            active_ssh: !self.on_overview && self.active_session().is_some_and(|s| s.target.is_ssh()),
             keyup_swallowed: !key.down && key.vk != 0 && self.swallow_keyups.contains(&key.vk),
+            overview_current: self.on_overview,
         }
     }
 
@@ -1236,7 +1506,9 @@ impl Host {
             HostRoute::Drop => {}
             HostRoute::SwallowKeyUp => self.swallow_keyups.retain(|vk| *vk != key.vk),
             HostRoute::Confirm(yes) => self.answer_confirm(yes),
+            HostRoute::Rename(k) if self.note.is_some() => self.note_key(k),
             HostRoute::Rename(k) => self.rename_key(k),
+            HostRoute::Overview(k) => self.overview_key(k),
             HostRoute::Picker(k) => self.picker_key(k),
             HostRoute::Chord(chord) => self.run_chord(chord),
             HostRoute::Reconnect => self.reconnect(self.active),
@@ -1269,12 +1541,15 @@ impl Host {
         if self.modal_open() {
             return;
         }
-        let selecting = self.shell_selecting();
+        let selecting = self.shell_selecting() && !self.on_overview;
         if m.row == 0 && !selecting {
             let press = m.flags == 0 && m.buttons & 1 != 0;
             if press {
                 self.click_tab_bar(m.col);
             }
+            return;
+        }
+        if self.on_overview {
             return;
         }
         if self.active_disconnected() {
@@ -1292,7 +1567,7 @@ impl Host {
         }
     }
 
-    /// The tab under column `col` of the tab bar.
+    /// The tab-bar index under column `col` (0 is the Overview).
     fn tab_at(&self, col: u16) -> Option<usize> {
         let titles = render::tab_titles(self);
         let badges = render::tab_badges(self);
@@ -1333,6 +1608,16 @@ impl Host {
                 {
                     rename.paste(&text);
                     self.dirty = true;
+                    return;
+                }
+                if self.confirm.is_none()
+                    && let Some((_, note)) = &mut self.note
+                {
+                    note.paste(&text);
+                    self.dirty = true;
+                    return;
+                }
+                if self.on_overview {
                     return;
                 }
                 let view = keys::HostView {
@@ -1384,9 +1669,18 @@ impl Host {
         if self.modal_open() {
             return;
         }
-        if m.row == 0 && !self.shell_selecting() {
+        if m.row == 0 && (self.on_overview || !self.shell_selecting()) {
             if m.kind == MouseEventKind::Down(MouseButton::Left) {
                 self.click_tab_bar(m.column);
+            }
+            return;
+        }
+        if self.on_overview {
+            // The wheel moves the selection; nothing reaches a session.
+            match m.kind {
+                MouseEventKind::ScrollUp => self.overview_key(overview::OverviewKey::Up),
+                MouseEventKind::ScrollDown => self.overview_key(overview::OverviewKey::Down),
+                _ => {}
             }
             return;
         }
@@ -1485,6 +1779,14 @@ fn record_pointer(m: &encode::MouseRecord, left_held: bool) -> shell::Pointer {
         (true, false) => shell::Pointer::Release,
         _ => shell::Pointer::Other,
     }
+}
+
+/// A local target as the Overview keys it: canonical, verbatim prefix
+/// stripped (`gaviero_core::overview`).
+fn canonical_target(path: &std::path::Path) -> PathBuf {
+    std::fs::canonicalize(path)
+        .map(|p| gaviero_core::util::fs::simplify_path(&p))
+        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Keyboard and mouse events: the user is working in the host.
@@ -1690,6 +1992,7 @@ pub(crate) fn run(launch: HostLaunch) -> i32 {
                     })
                     .collect(),
                 active: usize::MAX,
+                overview_current: false,
             },
             Err(msg) => {
                 eprintln!("gaviero: {msg}");
@@ -1773,6 +2076,7 @@ async fn host_loop(
     spawn_input_reader(tx.clone());
     let (cols, rows) = crossterm::terminal::size().context("reading the terminal size")?;
     let mut host = Host::new(rows, cols, state_dir, tx, saved, state_path);
+    host.start_overview();
     let mut last_error = None;
     let restarted = initial.active != usize::MAX;
     for tab in initial.tabs {
@@ -1787,6 +2091,9 @@ async fn host_loop(
     }
     if restarted {
         host.switch_to(initial.active.min(host.sessions.len() - 1));
+        if initial.overview_current {
+            host.show_overview();
+        }
         if last_error.is_none() {
             host.notify("restarted onto a new build".to_string());
         }

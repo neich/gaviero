@@ -159,6 +159,9 @@ pub(crate) struct HostView {
     pub active_ssh: bool,
     /// This key-up belongs to a key-down the host took.
     pub keyup_swallowed: bool,
+    /// The pinned Overview tab is current: no session is shown, so keys
+    /// that are not host chords drive the Overview and are never forwarded.
+    pub overview_current: bool,
 }
 
 impl HostView {
@@ -181,6 +184,8 @@ pub(crate) enum HostRoute {
     Chord(Chord),
     Reconnect,
     PasteLocalClipboard,
+    /// A key for the Overview tab.
+    Overview(super::overview::OverviewKey),
     /// On to the active session.
     Forward,
 }
@@ -201,7 +206,7 @@ pub(crate) fn route(view: &HostView, key: &HostKey) -> HostRoute {
     if !key.down {
         return if view.keyup_swallowed {
             HostRoute::SwallowKeyUp
-        } else if view.modal_open() || view.active_disconnected {
+        } else if view.modal_open() || view.active_disconnected || view.overview_current {
             HostRoute::Drop
         } else {
             HostRoute::Forward
@@ -222,6 +227,9 @@ pub(crate) fn route(view: &HostView, key: &HostKey) -> HostRoute {
     }
     if let Some(chord) = chord(key) {
         return HostRoute::Chord(chord);
+    }
+    if view.overview_current {
+        return overview_key(key).map_or(HostRoute::Drop, HostRoute::Overview);
     }
     if view.active_disconnected {
         let plain = !key.ctrl() && !key.alt() && !key.shift();
@@ -284,8 +292,32 @@ pub(crate) fn chord(key: &HostKey) -> Option<Chord> {
         KeyCode::Char('n') if !shift => Some(Chord::New),
         KeyCode::Char('t') if !shift => Some(Chord::NewShell),
         KeyCode::Char('q') => Some(Chord::Close),
+        // gaviero's own Home ignores modifiers, so Alt+Home costs it nothing.
+        KeyCode::Home if !shift => Some(Chord::Overview),
         _ => None,
     }
+}
+
+/// The Overview key a key-down is (no Ctrl or Alt), if any.
+pub(crate) fn overview_key(key: &HostKey) -> Option<super::overview::OverviewKey> {
+    use super::overview::OverviewKey;
+    if !key.down || key.ctrl() || key.alt() {
+        return None;
+    }
+    Some(match key.code {
+        KeyCode::Up | KeyCode::Char('k') => OverviewKey::Up,
+        KeyCode::Down | KeyCode::Char('j') => OverviewKey::Down,
+        KeyCode::PageUp => OverviewKey::PageUp,
+        KeyCode::PageDown => OverviewKey::PageDown,
+        KeyCode::Home => OverviewKey::Top,
+        KeyCode::End => OverviewKey::Bottom,
+        KeyCode::Enter => OverviewKey::Enter,
+        KeyCode::Char(' ') => OverviewKey::Expand,
+        KeyCode::Char('d') => OverviewKey::Dismiss,
+        KeyCode::Char('n') => OverviewKey::Note,
+        KeyCode::Char('r') => OverviewKey::Refresh,
+        _ => return None,
+    })
 }
 
 /// The rename-popup key a key-down is, if the popup understands it.
@@ -380,7 +412,59 @@ mod tests {
         active_disconnected: false,
         active_ssh: false,
         keyup_swallowed: false,
+        overview_current: false,
     };
+
+    #[test]
+    fn alt_home_is_the_overview_chord() {
+        // VK_HOME = 0x24.
+        assert_eq!(chord(&rec(0x24, 0, LEFT_ALT)), Some(Chord::Overview));
+        assert_eq!(chord(&ev(KeyCode::Home, KeyModifiers::ALT)), Some(Chord::Overview));
+        // Plain Home, Ctrl+Home, Alt+Shift+Home and Ctrl+Alt+Home stay the session's.
+        assert_eq!(chord(&ev(KeyCode::Home, KeyModifiers::NONE)), None);
+        assert_eq!(chord(&ev(KeyCode::Home, KeyModifiers::CONTROL)), None);
+        assert_eq!(chord(&ev(KeyCode::Home, KeyModifiers::ALT | KeyModifiers::SHIFT)), None);
+        assert_eq!(chord(&ev(KeyCode::Home, KeyModifiers::ALT | KeyModifiers::CONTROL)), None);
+        let on = same_route(IDLE, rec(0x24, 0, LEFT_ALT), ev(KeyCode::Home, KeyModifiers::ALT));
+        assert_eq!(on, HostRoute::Chord(Chord::Overview));
+    }
+
+    #[test]
+    fn overview_keys_are_not_forwarded() {
+        use super::super::overview::OverviewKey;
+        let view = HostView { overview_current: true, ..IDLE };
+        let none = KeyModifiers::NONE;
+        assert_eq!(
+            same_route(view, rec(0x28, 0, 0), ev(KeyCode::Down, none)),
+            HostRoute::Overview(OverviewKey::Down)
+        );
+        assert_eq!(
+            same_route(view, rec(0x0D, 0x0D, 0), ev(KeyCode::Enter, none)),
+            HostRoute::Overview(OverviewKey::Enter)
+        );
+        assert_eq!(
+            route(&view, &ev(KeyCode::Char('n'), none)),
+            HostRoute::Overview(OverviewKey::Note)
+        );
+        // Anything else is dropped, never forwarded: no session is shown.
+        assert_eq!(route(&view, &ev(KeyCode::Char('z'), none)), HostRoute::Drop);
+        assert_eq!(route(&view, &ev(KeyCode::Char('c'), KeyModifiers::CONTROL)), HostRoute::Drop);
+        assert_eq!(route(&view, &up(ev(KeyCode::Char('x'), none))), HostRoute::Drop);
+        // Host chords still win.
+        assert_eq!(
+            route(&view, &ev(KeyCode::Right, KeyModifiers::ALT)),
+            HostRoute::Chord(Chord::Next)
+        );
+        assert_eq!(
+            route(&view, &ev(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+            HostRoute::Chord(Chord::QuitAll)
+        );
+        // A dialog over the Overview still owns the keyboard.
+        let renaming = HostView { rename_open: true, ..view };
+        assert!(matches!(route(&renaming, &ev(KeyCode::Char('n'), none)), HostRoute::Rename(_)));
+        // Off the Overview, the same keys reach the session.
+        assert_eq!(route(&IDLE, &ev(KeyCode::Down, none)), HostRoute::Forward);
+    }
 
     /// The same physical key, from both input paths, routes the same way.
     fn same_route(view: HostView, win: HostKey, unix: HostKey) -> HostRoute {

@@ -36,6 +36,7 @@ mod controller;
 mod editing;
 pub(crate) mod egress;
 mod file_paste;
+mod instance_status;
 pub(crate) mod key_route;
 mod layout;
 mod left_panel;
@@ -46,6 +47,7 @@ pub(crate) mod remote;
 pub(crate) mod remote_files;
 pub(crate) mod remote_names;
 pub(crate) mod remote_setup;
+mod remote_status;
 mod render;
 mod restart;
 mod review;
@@ -394,6 +396,19 @@ pub struct App {
     /// host writes `quit` into for "quit all", and when it was last checked.
     /// `None` unless `GAVIERO_SESSION_CONTROL` is set.
     pub(crate) session_control: Option<(std::path::PathBuf, std::time::Instant)>,
+    /// This TUI's machine-wide status beacon (`app/instance_status.rs`);
+    /// `None` in unit tests and until `main` starts it.
+    pub(crate) status_beacon: Option<gaviero_core::instance_status::StatusBeacon>,
+    /// The last status published (identity fields included).
+    pub(crate) status_template: Option<gaviero_core::instance_status::InstanceStatus>,
+    /// Stamps conversation state changes and turn ends for the beacon.
+    pub(crate) conv_clock: gaviero_core::instance_status::ConvStateClock,
+    /// The newest `session_thread` an agent reported in its annotations.
+    pub(crate) last_thread: Option<String>,
+    /// The status digest last sent to the remote hub (protocol 1.12).
+    pub(crate) last_digest: Option<gaviero_remote::dto::InstanceStatusDigest>,
+    /// The project note for the remote headline, and when it was read.
+    pub(crate) note_cache: Option<(std::time::Instant, Option<String>)>,
 }
 
 impl App {
@@ -642,6 +657,12 @@ impl App {
             editor_only: false,
             session_control: std::env::var_os("GAVIERO_SESSION_CONTROL")
                 .map(|path| (std::path::PathBuf::from(path), std::time::Instant::now())),
+            status_beacon: None,
+            status_template: None,
+            conv_clock: gaviero_core::instance_status::ConvStateClock::new(),
+            last_thread: None,
+            last_digest: None,
+            note_cache: None,
         };
         emit_extra_root_skill_warnings(&mut app, &skill_load_warnings);
         turn_review::restore_on_startup(&mut app);
@@ -1413,8 +1434,34 @@ impl App {
                 let _ = std::fs::remove_file(&*path);
                 self.should_quit = true;
             }
-            _ => {}
+            // The host's Overview jumped here for one conversation.
+            other => {
+                if let Some(conv_id) = other.strip_prefix("focus ") {
+                    let _ = std::fs::remove_file(&*path);
+                    self.focus_conversation(conv_id.trim());
+                }
+            }
         }
+    }
+
+    /// Show conversation `conv_id` in the chat and focus it. Unknown ids and
+    /// editor-only sessions change nothing.
+    pub(crate) fn focus_conversation(&mut self, conv_id: &str) {
+        if self.editor_only {
+            return;
+        }
+        let Some(idx) = self
+            .chat_state
+            .conversations
+            .iter()
+            .position(|c| c.id == conv_id)
+        else {
+            return;
+        };
+        self.chat_state.switch_conversation(idx);
+        self.panel_visible.side_panel = true;
+        self.side_panel = SidePanelMode::AgentChat;
+        self.focus = Focus::SidePanel;
     }
 
     fn spawn_active_terminal(&mut self) {
@@ -1961,6 +2008,37 @@ mod session_host_tests {
 
         assert!(app.should_quit && !app.quit_confirm);
         assert!(!control.exists(), "the request is consumed");
+        cleanup_session(dir.path());
+    }
+
+    #[test]
+    fn focus_control_switches_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = host_app(dir.path());
+        app.chat_state.new_conversation();
+        let first = app.chat_state.conversations[0].id.clone();
+        app.chat_state.active_conv = 1;
+        app.focus = Focus::Editor;
+        let control = dir.path().join("1.ctl");
+        let long_ago = || {
+            Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now)
+        };
+        std::fs::write(&control, format!("focus {first}")).unwrap();
+        app.session_control = Some((control.clone(), long_ago()));
+        app.handle_event(Event::Tick);
+        assert_eq!(app.chat_state.active_conv, 0);
+        assert_eq!(app.focus, Focus::SidePanel);
+        assert!(!control.exists(), "the request is consumed");
+        assert!(!app.should_quit);
+
+        // An unknown id changes nothing.
+        app.chat_state.active_conv = 1;
+        std::fs::write(&control, "focus nope").unwrap();
+        app.session_control = Some((control.clone(), long_ago()));
+        app.handle_event(Event::Tick);
+        assert_eq!(app.chat_state.active_conv, 1);
         cleanup_session(dir.path());
     }
 
