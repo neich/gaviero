@@ -43,6 +43,7 @@ fn start(title: &str, prompt: &str) -> HistoryKind {
         prompt_truncated: false,
         input_tokens_est: None,
         estimator: None,
+        after_reset: false,
     })
 }
 
@@ -465,4 +466,297 @@ fn today_counts_turns_runs_and_cost() {
         Some("Latest thread")
     );
     assert_eq!(card.standing.open_questions, vec!["Q1".to_string()]);
+}
+
+// ── Recap ───────────────────────────────────────────────────────
+
+/// A whole chat turn: start (with its prompt and reset mark) and end.
+fn chat_turn(conv: &str, turn_id: &str, ms: i64, prompt: &str, response: &str, after_reset: bool) -> String {
+    let HistoryKind::TurnStart(mut s) = start(&format!("title {conv}"), prompt) else {
+        unreachable!()
+    };
+    s.after_reset = after_reset;
+    let mut out = line(conv, turn_id, 0, ms, HistoryKind::TurnStart(s));
+    out.push_str(&line(conv, turn_id, 1, ms + 1000, end(response)));
+    out
+}
+
+fn flagged(body: &str, thread: &str, flags: &[(&str, &str)], questions: &[&str]) -> String {
+    let flags: Vec<String> = flags
+        .iter()
+        .map(|(kind, text)| format!("{{\"type\":{kind:?},\"importance\":0.8,\"scope\":\"repo\",\"text\":{text:?}}}"))
+        .collect();
+    let qs: Vec<String> = questions.iter().map(|q| format!("{q:?}")).collect();
+    format!(
+        "{body}\n\n<turn_annotations>\n{{\"v\":1,\"flags\":[{}],\"session_thread\":{thread:?},\"open_questions\":[{}]}}\n</turn_annotations>",
+        flags.join(","),
+        qs.join(",")
+    )
+}
+
+fn files_changed(conv: &str, turn_id: &str, ms: i64, n: usize) -> String {
+    let files = (0..n)
+        .map(|i| ChangedFile {
+            path: format!("f{i}.rs"),
+            change: "modified".into(),
+            before_sha256: None,
+            after_sha256: None,
+            revertible: true,
+            overlap_with: vec![],
+            maybe_from: vec![],
+        })
+        .collect();
+    line(
+        conv,
+        turn_id,
+        2,
+        ms,
+        HistoryKind::FilesChanged(FilesChanged {
+            outcome: "completed".into(),
+            files,
+            auto_reverted: vec![],
+            between_turns: vec![],
+            warnings: vec![],
+            left_out: vec![],
+        }),
+    )
+}
+
+fn recap_of(root: &Path, now: i64) -> Recap {
+    build_recap(root, "proj", root, now)
+}
+
+fn prompts(c: &ConvRecap) -> Vec<&str> {
+    c.turns.iter().map(|t| t.prompt.as_str()).collect()
+}
+
+#[test]
+fn recap_starts_at_the_last_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = now_ms();
+    let mut text = String::new();
+    for (i, (prompt, reset)) in [
+        ("old work", false),
+        ("first reset", true),
+        ("between", false),
+        ("second reset", true),
+        ("latest", false),
+    ]
+    .iter()
+    .enumerate()
+    {
+        text.push_str(&chat_turn("c1", &format!("t{i}"), now - 50_000 + i as i64 * 5_000, prompt, "ok", *reset));
+    }
+    write_history(dir.path(), &text);
+    let recap = recap_of(dir.path(), now);
+    assert_eq!(recap.conversations.len(), 1);
+    let c = &recap.conversations[0];
+    // Two resets: the segment starts at the second.
+    assert_eq!(prompts(c), vec!["second reset", "latest"]);
+    assert_eq!(c.reset_at_ms, Some(now - 50_000 + 3 * 5_000));
+    assert_eq!(c.omitted, 0);
+    assert_eq!(c.title, "title c1");
+    assert_eq!(c.model, "claude:opus");
+}
+
+#[test]
+fn recap_without_reset_keeps_newest_turns_and_counts_omitted() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = now_ms();
+    let mut text = String::new();
+    for i in 0..15 {
+        text.push_str(&chat_turn("c1", &format!("t{i}"), now - 100_000 + i * 5_000, &format!("p{i}"), "ok", false));
+    }
+    write_history(dir.path(), &text);
+    let c = &recap_of(dir.path(), now).conversations[0];
+    assert_eq!(c.reset_at_ms, None);
+    assert_eq!(c.turns.len(), RECAP_MAX_TURNS);
+    assert_eq!(c.omitted, 3);
+    assert_eq!(c.turns.first().map(|t| t.prompt.as_str()), Some("p3"));
+    assert_eq!(c.turns.last().map(|t| t.prompt.as_str()), Some("p14"));
+}
+
+#[test]
+fn recap_orders_conversations_newest_first_and_caps() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = now_ms();
+    let mut text = chat_turn("old", "o1", now - WINDOW_MS - HOUR, "too old", "ok", false);
+    for i in 0..5 {
+        text.push_str(&chat_turn(&format!("c{i}"), &format!("t{i}"), now - 60_000 + i * 1_000, "p", "ok", false));
+    }
+    write_history(dir.path(), &text);
+    let recap = recap_of(dir.path(), now);
+    let ids: Vec<&str> = recap.conversations.iter().map(|c| c.conv_id.as_str()).collect();
+    assert_eq!(ids, vec!["c4", "c3", "c2", "c1"]);
+    assert_eq!(recap.name, "proj");
+    // A project without HISTORY has nothing to recap.
+    let empty = tempfile::tempdir().unwrap();
+    assert!(recap_of(empty.path(), now).conversations.is_empty());
+}
+
+#[test]
+fn recap_splits_decisions_from_notes_and_takes_latest_questions() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = now_ms();
+    let mut text = chat_turn(
+        "c1",
+        "t0",
+        now - 30_000,
+        "before",
+        &flagged("x", "pre-reset", &[("decision", "forgotten")], &["Q-pre"]),
+        false,
+    );
+    text.push_str(&chat_turn(
+        "c1",
+        "t1",
+        now - 20_000,
+        "one",
+        &flagged("x", "Parsing the config", &[("decision", "use X"), ("gotcha", "beware Y")], &["Q-old"]),
+        true,
+    ));
+    text.push_str(&chat_turn(
+        "c1",
+        "t2",
+        now - 10_000,
+        "two",
+        &flagged("x", "Wiring it in", &[("decision", "use Z"), ("decision", "use X")], &["Q-new"]),
+        false,
+    ));
+    text.push_str(&chat_turn("c1", "t3", now - 5_000, "three", "no annotations here", false));
+    write_history(dir.path(), &text);
+    let c = &recap_of(dir.path(), now).conversations[0];
+    assert_eq!(c.decisions, vec!["use Z".to_string(), "use X".to_string()]);
+    assert_eq!(c.notes, vec![("gotcha".to_string(), "beware Y".to_string())]);
+    assert_eq!(c.open_questions, vec!["Q-new".to_string()]);
+    let threads: Vec<Option<&str>> = c.turns.iter().map(|t| t.thread.as_deref()).collect();
+    assert_eq!(threads, vec![Some("Parsing the config"), Some("Wiring it in"), None]);
+}
+
+#[test]
+fn recap_reads_the_rotated_file_when_the_current_one_is_short() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = now_ms();
+    let path = history_path(dir.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut rotated = chat_turn("c1", "t1", now - 30_000, "reset here", "ok", true);
+    rotated.push_str(&chat_turn("c1", "t2", now - 20_000, "middle", "ok", false));
+    std::fs::write(crate::history::rotated_path(&path), rotated).unwrap();
+    write_history(dir.path(), &chat_turn("c1", "t3", now - 10_000, "after rotation", "ok", false));
+    let c = &recap_of(dir.path(), now).conversations[0];
+    assert_eq!(prompts(c), vec!["reset here", "middle", "after rotation"]);
+    assert_eq!(c.reset_at_ms, Some(now - 30_000));
+}
+
+#[test]
+fn response_digest_finds_next_steps_commands_and_status() {
+    let body = "Done with the parser.\n\n\
+        ## Next steps\n\
+        1. Run the Windows build.\n\
+        2. **Update** the docs.\n\
+        \n\
+        That wraps it up.\n\
+        \n\
+        Run these commands:\n\
+        ```bash\n\
+        $ cargo test -p core\n\
+        # a comment\n\
+        cargo build\n\
+        ```\n\
+        \n\
+        Status: Blocked at step 4 until the API key arrives.\n\
+        - TODO: rename the flag\n\
+        - The cache is fine.";
+    let d = response_digest(&flagged(body, "next: not a step", &[("decision", "## Next steps")], &[]));
+    assert_eq!(
+        d.next,
+        vec![
+            "Run the Windows build.".to_string(),
+            "Update the docs.".to_string(),
+            "rename the flag".to_string(),
+        ]
+    );
+    assert_eq!(d.commands, vec!["cargo test -p core".to_string(), "cargo build".to_string()]);
+    assert_eq!(d.status, vec!["Status: Blocked at step 4 until the API key arrives.".to_string()]);
+    assert_eq!(
+        d.closing,
+        vec![
+            "Status: Blocked at step 4 until the API key arrives.".to_string(),
+            "TODO: rename the flag".to_string(),
+            "The cache is fine.".to_string(),
+        ]
+    );
+    assert!(!d.is_empty());
+}
+
+#[test]
+fn response_digest_leaves_plain_prose_and_code_alone() {
+    let body = "I looked at the lexer and changed how tokens are split. The details are in the diff.\n\n\
+        ```rust\n\
+        // TODO: handle tabs\n\
+        ## Next\n\
+        fn main() {}\n\
+        ```\n\
+        \n\
+        ```\n\
+        cargo run\n\
+        ```\n\
+        ```text\n\
+        ~~~\n\
+        ## Next steps\n\
+        - not a step: the other marker does not close a fence\n\
+        ```\n\
+        Everything compiles.";
+    let d = response_digest(body);
+    assert!(d.next.is_empty(), "{:?}", d.next);
+    assert!(d.commands.is_empty(), "{:?}", d.commands);
+    assert!(d.status.is_empty(), "{:?}", d.status);
+    assert!(d.is_empty());
+    assert_eq!(
+        d.closing,
+        vec![
+            "I looked at the lexer and changed how tokens are split. The details are in the diff.".to_string(),
+            "Everything compiles.".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn recap_follow_up_reasons() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = now_ms();
+    // Questions, next steps, a command, and changes nobody reviewed.
+    let busy = flagged("## Next steps\n- a\n- b\n\n```sh\nmake\n```", "t", &[], &["Q"]);
+    let mut text = chat_turn("busy", "b1", now - 30_000, "p", &busy, true);
+    text.push_str(&files_changed("busy", "b1", now - 29_000, 2));
+    // Reviewed, nothing left.
+    text.push_str(&chat_turn("done", "d1", now - 20_000, "p", "All done.", false));
+    text.push_str(&files_changed("done", "d1", now - 19_000, 1));
+    text.push_str(&line(
+        "done",
+        "d1",
+        3,
+        now - 18_000,
+        HistoryKind::TurnReview(TurnReview {
+            decisions: vec![ReviewDecision { path: "f0.rs".into(), result: "kept".into(), detail: None }],
+        }),
+    ));
+    // A failed turn.
+    text.push_str(&line("failed", "f1", 0, now - 10_000, start("title failed", "p")));
+    text.push_str(&line(
+        "failed",
+        "f1",
+        1,
+        now - 9_000,
+        HistoryKind::TurnEnd(TurnEnd::new(false, Some("boom".into()), 0)),
+    ));
+    write_history(dir.path(), &text);
+    let recap = recap_of(dir.path(), now);
+    let conv = |id: &str| recap.conversations.iter().find(|c| c.conv_id == id).unwrap();
+    assert_eq!(
+        conv("busy").follow_up,
+        vec!["1 open question", "2 next steps", "1 command", "changes not reviewed yet"]
+    );
+    assert!(conv("done").follow_up.is_empty(), "{:?}", conv("done").follow_up);
+    assert_eq!(conv("done").turns[0].kept, 1);
+    assert_eq!(conv("failed").follow_up, vec!["last turn failed"]);
 }

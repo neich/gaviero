@@ -316,6 +316,8 @@ pub(crate) fn overview_key(key: &HostKey) -> Option<super::overview::OverviewKey
         KeyCode::Char('d') => OverviewKey::Dismiss,
         KeyCode::Char('n') => OverviewKey::Note,
         KeyCode::Char('r') => OverviewKey::Refresh,
+        KeyCode::Char('s') => OverviewKey::Recap,
+        KeyCode::Esc => OverviewKey::Back,
         _ => return None,
     })
 }
@@ -464,6 +466,27 @@ mod tests {
         assert!(matches!(route(&renaming, &ev(KeyCode::Char('n'), none)), HostRoute::Rename(_)));
         // Off the Overview, the same keys reach the session.
         assert_eq!(route(&IDLE, &ev(KeyCode::Down, none)), HostRoute::Forward);
+    }
+
+    #[test]
+    fn recap_key_routes_on_overview() {
+        use super::super::overview::OverviewKey;
+        let view = HostView { overview_current: true, ..IDLE };
+        let none = KeyModifiers::NONE;
+        assert_eq!(
+            same_route(view, rec(0x53, 's' as u16, 0), ev(KeyCode::Char('s'), none)),
+            HostRoute::Overview(OverviewKey::Recap)
+        );
+        assert_eq!(
+            same_route(view, rec(0x1B, 0x1B, 0), ev(KeyCode::Esc, none)),
+            HostRoute::Overview(OverviewKey::Back)
+        );
+        // Off the Overview both still reach the session.
+        assert_eq!(route(&IDLE, &ev(KeyCode::Char('s'), none)), HostRoute::Forward);
+        assert_eq!(route(&IDLE, &ev(KeyCode::Esc, none)), HostRoute::Forward);
+        // A dialog over the Overview keeps its own Esc.
+        let renaming = HostView { rename_open: true, ..view };
+        assert_eq!(route(&renaming, &ev(KeyCode::Esc, none)), HostRoute::Rename(RenameKey::Esc));
     }
 
     /// The same physical key, from both input paths, routes the same way.
