@@ -672,7 +672,7 @@ fn lines(tab: &OverviewTab, remote: &[RemoteTab]) -> Vec<DrawLine> {
             plain(" Overview", Style::default().fg(HEAD).add_modifier(Modifier::BOLD)),
             plain(
                 format!(
-                    " · {} project{} · updated {} · ↑↓ select · Enter go · Space expand · s recap · d dismiss · n note · r refresh",
+                    " · {} project{} · updated {}",
                     board.cards.len(),
                     if board.cards.len() == 1 { "" } else { "s" },
                     clock(now)
@@ -848,10 +848,7 @@ fn recap_lines(view: &RecapView) -> Vec<RecapLine> {
     out.push(rl(
         1,
         "",
-        format!(
-            "built {} · turns since each chat's last /reset · ↑↓ scroll · Esc back · Enter go · r rebuild",
-            clock(recap.built_ms)
-        ),
+        format!("built {} · the turns since each chat's last /reset", clock(recap.built_ms)),
         Style::default().fg(DIM),
     ));
     out.push(rl(0, "", "", Style::default()));
@@ -933,13 +930,14 @@ fn recap_rows(view: &RecapView, width: usize) -> Vec<(String, Style)> {
 
 impl OverviewTab {
     /// Keep the recap view's scroll within what a `width` × `height` body
-    /// draws, so ↑ after End moves at once.
+    /// draws (less the key footer), so ↑ after End moves at once.
     pub(crate) fn clamp_recap_scroll(&mut self, width: u16, height: u16) {
+        let footer = footer_height(self, width as usize, height as usize);
         let Some(view) = self.recap.as_mut() else {
             return;
         };
         let rows = recap_rows(view, width as usize).len();
-        view.scroll = view.scroll.min(rows.saturating_sub(height as usize));
+        view.scroll = view.scroll.min(rows.saturating_sub(height as usize - footer));
     }
 }
 
@@ -952,14 +950,124 @@ fn render_recap(view: &RecapView, area: Rect, buf: &mut Buffer) {
     }
 }
 
-/// Draw the Overview into `area` (the body under the tab bar). The selected
-/// row is highlighted and kept in view. An open recap view is drawn instead
-/// of the board.
+// ── Key footer ──────────────────────────────────────────────────
+
+/// The board's keys, in the footer's order.
+const BOARD_KEYS: &[(&str, &str)] = &[
+    ("↑↓/jk", "select"),
+    ("PgUp/PgDn", "page"),
+    ("Home/End", "first/last"),
+    ("Enter", "go to it"),
+    ("Space", "expand"),
+    ("s", "recap"),
+    ("d", "dismiss"),
+    ("n", "note"),
+    ("r", "refresh"),
+    ("Alt+←→", "tabs"),
+    ("Alt+Home", "last tab"),
+];
+
+/// The recap view's keys.
+const RECAP_KEYS: &[(&str, &str)] = &[
+    ("↑↓/jk", "scroll"),
+    ("PgUp/PgDn", "page"),
+    ("Home/End", "top/bottom"),
+    ("Enter", "go to it"),
+    ("r", "rebuild"),
+    ("Esc/s", "back"),
+    ("Alt+←→", "tabs"),
+    ("Alt+Home", "last tab"),
+];
+
+const FOOTER_BG: Color = Color::Rgb(40, 44, 52);
+/// The footer wraps onto at most this many rows; keys past them are left out
+/// (at 60 columns every key still fits in three).
+const MAX_FOOTER_ROWS: usize = 3;
+/// Rows the content keeps: a body that cannot spare the footer as well has
+/// none.
+const MIN_CONTENT_ROWS: usize = 4;
+
+fn footer_keys(tab: &OverviewTab) -> &'static [(&'static str, &'static str)] {
+    if tab.recap.is_some() { RECAP_KEYS } else { BOARD_KEYS }
+}
+
+/// The footer at `width`: `key label` pairs two spaces apart, wrapped onto
+/// at most [`MAX_FOOTER_ROWS`] rows.
+fn footer_rows(keys: &[(&str, &str)], width: usize) -> Vec<Vec<Segment>> {
+    use unicode_width::UnicodeWidthStr;
+    let key_style = Style::default().fg(HEAD).bg(FOOTER_BG).add_modifier(Modifier::BOLD);
+    let label_style = Style::default().fg(DIM).bg(FOOTER_BG);
+    let mut rows: Vec<Vec<Segment>> = Vec::new();
+    let mut cur: Vec<Segment> = Vec::new();
+    let mut used = 0;
+    for (key, label) in keys {
+        let w = key.width() + 1 + label.width();
+        if !cur.is_empty() && used + 2 + w > width {
+            rows.push(std::mem::take(&mut cur));
+            used = 0;
+            if rows.len() == MAX_FOOTER_ROWS {
+                return rows;
+            }
+        }
+        let gap = if cur.is_empty() { 1 } else { 2 };
+        cur.push(plain(" ".repeat(gap), label_style));
+        cur.push(plain(*key, key_style));
+        cur.push(plain(format!(" {label}"), label_style));
+        used += gap + w;
+    }
+    if !cur.is_empty() {
+        rows.push(cur);
+    }
+    rows
+}
+
+/// Rows the footer takes in a `width` × `height` body: none unless
+/// [`MIN_CONTENT_ROWS`] are left above it.
+fn footer_height(tab: &OverviewTab, width: usize, height: usize) -> usize {
+    let rows = footer_rows(footer_keys(tab), width).len();
+    if height < rows + MIN_CONTENT_ROWS { 0 } else { rows }
+}
+
+fn draw_footer(rows: &[Vec<Segment>], area: Rect, buf: &mut Buffer) {
+    use unicode_width::UnicodeWidthStr;
+    for (i, segments) in rows.iter().enumerate().take(area.height as usize) {
+        let y = area.y + i as u16;
+        for x in area.x..area.right() {
+            buf[(x, y)].set_style(Style::default().bg(FOOTER_BG));
+        }
+        let mut x = area.x;
+        for (text, style) in segments {
+            if x >= area.right() {
+                break;
+            }
+            buf.set_stringn(x, y, text, (area.right() - x) as usize, *style);
+            x = x.saturating_add(text.as_str().width() as u16);
+        }
+    }
+}
+
+/// Draw the Overview into `area` (the body under the tab bar): the board, or
+/// an open recap view instead, above a footer of the keys that work there.
+/// The board's selected row is highlighted and kept in view.
 pub(crate) fn render(tab: &OverviewTab, remote: &[RemoteTab], area: Rect, buf: &mut Buffer) {
     use unicode_width::UnicodeWidthStr;
     if area.width == 0 || area.height == 0 {
         return;
     }
+    let footer = footer_height(tab, area.width as usize, area.height as usize) as u16;
+    if footer > 0 {
+        let rows = footer_rows(footer_keys(tab), area.width as usize);
+        let at = Rect {
+            y: area.bottom() - footer,
+            height: footer,
+            ..area
+        };
+        draw_footer(&rows, at, buf);
+    }
+    let area = Rect {
+        height: area.height - footer,
+        ..area
+    };
     if let Some(view) = &tab.recap {
         render_recap(view, area, buf);
         return;
@@ -1335,6 +1443,58 @@ mod tests {
         let mut buf = Buffer::empty(area);
         render(&tab, &[], area, &mut buf);
         assert!(screen(&buf).contains("No chat turns in this project's HISTORY"));
+    }
+
+    #[test]
+    fn footer_lists_the_keys_at_the_bottom() {
+        use unicode_width::UnicodeWidthStr;
+        let rows_of = |tab: &OverviewTab, area: Rect| -> Vec<String> {
+            let mut buf = Buffer::empty(area);
+            render(tab, &[], area, &mut buf);
+            screen(&buf).lines().map(|l| l.trim_end().to_string()).collect()
+        };
+        let mut tab = OverviewTab::default();
+        tab.set_board(board(vec![], vec![card("/alpha", &[1]), card("/beta", &[])]));
+
+        // Wide: one footer row, on the last line; the header has no hints.
+        let rows = rows_of(&tab, Rect::new(0, 0, 200, 30));
+        let last = rows.last().unwrap();
+        for key in ["↑↓/jk select", "Enter go to it", "Space expand", "s recap", "d dismiss", "n note", "r refresh", "Alt+Home last tab"] {
+            assert!(last.contains(key), "{key:?} missing in footer {last:?}");
+        }
+        assert!(!rows[28].contains("Enter go to it"), "one row is enough at 200 columns");
+        assert!(rows[0].contains("Overview · 2 projects · updated") && !rows[0].contains("select"), "{:?}", rows[0]);
+
+        // The recap view has its own keys.
+        tab.on_key(OverviewKey::Recap);
+        tab.set_recap(recap_for("/alpha", 2));
+        let last = rows_of(&tab, Rect::new(0, 0, 200, 30)).pop().unwrap();
+        for key in ["↑↓/jk scroll", "Home/End top/bottom", "r rebuild", "Esc/s back"] {
+            assert!(last.contains(key), "{key:?} missing in recap footer {last:?}");
+        }
+        assert!(!last.contains("dismiss"), "{last:?}");
+        tab.on_key(OverviewKey::Back);
+
+        // Narrow: every key still listed, on three rows no wider than the body.
+        let rows = rows_of(&tab, Rect::new(0, 0, 60, 20));
+        let footer = rows[17..].join("\n");
+        for (key, label) in BOARD_KEYS {
+            assert!(footer.contains(&format!("{key} {label}")), "{key:?} missing in {footer}");
+        }
+        assert!(!rows[16].contains("select"), "the footer is 3 rows: {:?}", &rows[16..]);
+        assert!(rows[17..].iter().all(|r| r.width() <= 60));
+
+        // Too short to spare the rows: the content only.
+        let rows = rows_of(&tab, Rect::new(0, 0, 200, 4));
+        assert!(rows.iter().all(|r| !r.contains("go to it")), "{rows:?}");
+
+        // The selected card stays in view above the footer.
+        let cards: Vec<ProjectCard> = (0..8).map(|i| card(&format!("/p{i}"), &[])).collect();
+        tab.set_board(board(vec![], cards));
+        tab.on_key(OverviewKey::Bottom);
+        let rows = rows_of(&tab, Rect::new(0, 0, 60, 12));
+        let at = rows.iter().position(|r| r.contains("▸ p7")).expect("selected card drawn");
+        assert!(at < 9, "card at row {at} is under the footer: {rows:?}");
     }
 
     #[test]
