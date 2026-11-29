@@ -244,6 +244,12 @@ pub struct TurnStart {
     pub input_tokens_est: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimator: Option<Estimator>,
+    /// The first turn after `/reset`, `/clear` or `/handoff` in this
+    /// conversation: where "since the last reset" starts (the Overview
+    /// recap). The conversation id survives a reset, so this is the only
+    /// trace of one in the log.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub after_reset: bool,
 }
 
 /// One tool call: arguments and result, or an explicit summary-only marker.
@@ -401,6 +407,7 @@ mod tests {
                 prompt_truncated: false,
                 input_tokens_est: Some(3),
                 estimator: Some(Estimator::WordsX13),
+                after_reset: false,
             }),
         };
         let line = serde_json::to_string(&rec).unwrap();
@@ -409,6 +416,45 @@ mod tests {
         assert!(line.contains("\"prompt\":\"do the thing\""));
         let back: HistoryRecord = serde_json::from_str(&line).unwrap();
         assert_eq!(back, rec);
+    }
+
+    #[test]
+    fn turn_start_after_reset_round_trips_and_defaults_false() {
+        let mut start = TurnStart {
+            provider: "claude".into(),
+            model: "claude:opus".into(),
+            conv_title: None,
+            workspace_root: "/w".into(),
+            prompt: "p".into(),
+            prompt_bytes: 1,
+            prompt_truncated: false,
+            input_tokens_est: None,
+            estimator: None,
+            after_reset: true,
+        };
+        let rec = |start: TurnStart| HistoryRecord {
+            v: SCHEMA_VERSION,
+            ts: "2026-11-29T10:00:00Z".into(),
+            conv_id: Some("c".into()),
+            turn_id: Some("c-1".into()),
+            seq: 0,
+            payload: HistoryKind::TurnStart(start),
+        };
+        let line = serde_json::to_string(&rec(start.clone())).unwrap();
+        assert!(line.contains("\"after_reset\":true"), "{line}");
+        let back: HistoryRecord = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, rec(start.clone()));
+        // `false` is left out, and a line without the key (every line
+        // written before the field existed) reads as `false`.
+        start.after_reset = false;
+        let line = serde_json::to_string(&rec(start)).unwrap();
+        assert!(!line.contains("after_reset"), "{line}");
+        let old = r#"{"v":1,"ts":"t","conv_id":"c","turn_id":"c-1","seq":0,"kind":"turn_start",
+            "provider":"claude","model":"m","workspace_root":"/w","prompt":"p","prompt_bytes":1}"#;
+        let HistoryKind::TurnStart(parsed) = serde_json::from_str::<HistoryRecord>(old).unwrap().payload else {
+            panic!("not a turn start");
+        };
+        assert!(!parsed.after_reset);
     }
 
     #[test]

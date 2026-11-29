@@ -70,6 +70,8 @@ pub(crate) enum HostEvent {
     Relaunch { id: u64 },
     /// A new Overview board from its refresh thread.
     Overview(Box<gaviero_core::overview::Board>),
+    /// A project recap the Overview asked for (`s`).
+    OverviewRecap(Box<gaviero_core::overview::Recap>),
 }
 
 /// What `gaviero --sessions` was asked to open.
@@ -226,7 +228,7 @@ pub(crate) struct Host {
     /// The Overview's note popup: the card's folder and the dialog.
     note: Option<(PathBuf, rename::RenameDialog)>,
     /// Requests to the Overview's refresh thread.
-    overview_tx: Option<std::sync::mpsc::Sender<overview::RefreshRequest>>,
+    overview_tx: Option<std::sync::mpsc::Sender<overview::OverviewRequest>>,
 }
 
 /// The time mouse reporting stays off so the outer terminal can take
@@ -339,10 +341,22 @@ impl Host {
         }
         let now = gaviero_core::instance_status::now_ms();
         overview::prune_seen(&mut self.state.overview_seen, now);
-        let _ = tx.send(overview::RefreshRequest {
+        let _ = tx.send(overview::OverviewRequest::Board(overview::RefreshRequest {
             targets,
             seen: self.state.overview_seen.clone(),
             seen_since_ms: self.state.overview_since.unwrap_or(0),
+        }));
+    }
+
+    /// Ask the refresh thread for the open recap view's project recap.
+    fn request_recap(&mut self) {
+        let (Some(tx), Some(view)) = (&self.overview_tx, &self.overview.recap) else {
+            return;
+        };
+        let _ = tx.send(overview::OverviewRequest::Recap {
+            key: view.key.clone(),
+            name: view.name.clone(),
+            state_root: view.state_root.clone(),
         });
     }
 
@@ -397,10 +411,17 @@ impl Host {
 
     fn overview_key(&mut self, key: overview::OverviewKey) {
         self.dirty = true;
-        match self.overview.on_key(key) {
+        // The recap view scrolls in drawn rows, which depend on the size: a
+        // resize since the last key may have moved the bottom.
+        let (cols, rows) = (self.cols, self.session_rows());
+        self.overview.clamp_recap_scroll(cols, rows);
+        let action = self.overview.on_key(key);
+        self.overview.clamp_recap_scroll(cols, rows);
+        match action {
             overview::OverviewAction::None => {}
             overview::OverviewAction::Jump => self.overview_enter(),
             overview::OverviewAction::Refresh => self.refresh_overview(),
+            overview::OverviewAction::Recap => self.request_recap(),
             overview::OverviewAction::Dismiss => {
                 let Some(need) = self.overview.selected_need().cloned() else {
                     return;
@@ -459,12 +480,20 @@ impl Host {
                 shell: s.shell.is_some(),
             })
             .collect();
-        let project = self
-            .overview
-            .selected_card()
-            .map(|c| c.name.clone())
-            .unwrap_or_default();
-        let jump = match self.overview.selected_row() {
+        let project = match &self.overview.recap {
+            Some(view) => view.name.clone(),
+            None => self
+                .overview
+                .selected_card()
+                .map(|c| c.name.clone())
+                .unwrap_or_default(),
+        };
+        // The recap view goes to the project it shows, whatever the board's
+        // selection has become under it.
+        let jump = if let Some(jump) = self.overview.jump_for_recap(&tabs) {
+            jump
+        } else {
+            match self.overview.selected_row() {
             Some(overview::Row::Need(_)) => match self.overview.selected_need() {
                 Some(need) => overview::jump_for_need(
                     need,
@@ -479,6 +508,7 @@ impl Host {
                 .selected_card()
                 .map_or(overview::Jump::Nothing, |c| overview::jump_for_card(c, &tabs)),
             None => overview::Jump::Nothing,
+            }
         };
         match jump {
             overview::Jump::Tab { index, conv } => {
@@ -904,6 +934,11 @@ impl Host {
             }
             HostEvent::Overview(board) => {
                 self.overview.set_board(*board);
+                self.dirty = true;
+            }
+            HostEvent::OverviewRecap(recap) => {
+                self.overview.set_recap(*recap);
+                self.overview.clamp_recap_scroll(self.cols, self.session_rows());
                 self.dirty = true;
             }
         }

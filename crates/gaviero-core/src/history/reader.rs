@@ -341,6 +341,7 @@ mod tests {
             prompt_truncated: false,
             input_tokens_est: Some(3),
             estimator: Some(Estimator::WordsX13),
+            after_reset: false,
         })
     }
 
@@ -526,6 +527,7 @@ mod tests {
             prompt_truncated: false,
             input_tokens_est: None,
             estimator: None,
+            after_reset: false,
         };
         r.begin_turn("c1", "c1-1", start("first"), false);
         r.begin_turn("c1", "c1-2", start("second"), false);

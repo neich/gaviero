@@ -9,6 +9,11 @@
 //! [`REFRESH_EVERY`] and on request, and arrives as `HostEvent::Overview`;
 //! drawing ([`render`]) only reads it. Navigation, jumps and seen marks are
 //! pure functions here so the host's glue stays thin.
+//!
+//! `s` opens the recap view of the selected row's project: core's
+//! `overview::Recap` (the turns since each conversation's last `/reset`,
+//! decisions, open questions, next steps), built once by the same thread
+//! when asked and delivered as `HostEvent::OverviewRecap`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,9 +21,10 @@ use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 
 use chrono::TimeZone;
+use gaviero_core::history::TurnStatus;
 use gaviero_core::overview::{
-    ActivityKind, ActivityLine, Board, NeedsKind, NeedsYou, OverviewCache, OverviewInputs,
-    ProjectCard, WINDOW_MS,
+    ActivityKind, ActivityLine, Board, ConvRecap, NeedsKind, NeedsYou, OverviewCache,
+    OverviewInputs, ProjectCard, Recap, WINDOW_MS,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -105,6 +111,10 @@ pub(crate) enum OverviewKey {
     Dismiss,
     Note,
     Refresh,
+    /// `s`: open (or close) the recap view.
+    Recap,
+    /// Esc: leave the recap view.
+    Back,
 }
 
 /// What the host does after an Overview key.
@@ -115,6 +125,23 @@ pub(crate) enum OverviewAction {
     Dismiss,
     Note,
     Refresh,
+    /// Ask the refresh thread for the open recap view's recap.
+    Recap,
+}
+
+/// Lines a page key scrolls the recap view by.
+const RECAP_PAGE: usize = 10;
+
+/// The recap of one project, while its view is open.
+#[derive(Debug)]
+pub(crate) struct RecapView {
+    pub key: PathBuf,
+    pub name: String,
+    pub state_root: PathBuf,
+    /// `None` until the refresh thread delivers it.
+    pub recap: Option<Recap>,
+    /// First drawn line; clamped when drawn.
+    pub scroll: usize,
 }
 
 /// One selectable row.
@@ -138,9 +165,53 @@ pub(crate) struct OverviewTab {
     pub selected: usize,
     /// Expanded cards, by key.
     pub expanded: Vec<PathBuf>,
+    /// The recap view, while open: drawn instead of the board.
+    pub recap: Option<RecapView>,
 }
 
 impl OverviewTab {
+    /// A recap for the open view's project; any other is stale and dropped.
+    pub(crate) fn set_recap(&mut self, recap: Recap) {
+        if let Some(view) = self.recap.as_mut().filter(|v| v.key == recap.card_key) {
+            view.recap = Some(recap);
+        }
+    }
+
+    /// Enter while the recap view is open: the project it shows — its card
+    /// on the current board, else open its target. `None` when no recap
+    /// view is open.
+    pub(crate) fn jump_for_recap(&self, tabs: &[TabInfo]) -> Option<Jump> {
+        let view = self.recap.as_ref()?;
+        let card = self
+            .board
+            .as_ref()
+            .and_then(|b| b.cards.iter().find(|c| c.key == view.key));
+        Some(match card {
+            Some(card) => jump_for_card(card, tabs),
+            None => Jump::Open(view.key.clone()),
+        })
+    }
+
+    /// Keys while the recap view is open: scroll, leave, rebuild, jump.
+    fn on_recap_key(&mut self, key: OverviewKey) -> OverviewAction {
+        let Some(view) = self.recap.as_mut() else {
+            return OverviewAction::None;
+        };
+        match key {
+            OverviewKey::Up => view.scroll = view.scroll.saturating_sub(1),
+            OverviewKey::Down => view.scroll = view.scroll.saturating_add(1),
+            OverviewKey::PageUp => view.scroll = view.scroll.saturating_sub(RECAP_PAGE),
+            OverviewKey::PageDown => view.scroll = view.scroll.saturating_add(RECAP_PAGE),
+            OverviewKey::Top => view.scroll = 0,
+            OverviewKey::Bottom => view.scroll = usize::MAX,
+            OverviewKey::Back | OverviewKey::Recap => self.recap = None,
+            OverviewKey::Refresh => return OverviewAction::Recap,
+            OverviewKey::Enter => return OverviewAction::Jump,
+            OverviewKey::Expand | OverviewKey::Dismiss | OverviewKey::Note => {}
+        }
+        OverviewAction::None
+    }
+
     pub(crate) fn rows(&self) -> Vec<Row> {
         let Some(board) = &self.board else {
             return Vec::new();
@@ -205,6 +276,9 @@ impl OverviewTab {
     }
 
     pub(crate) fn on_key(&mut self, key: OverviewKey) -> OverviewAction {
+        if self.recap.is_some() {
+            return self.on_recap_key(key);
+        }
         let n = self.rows().len();
         let last = n.saturating_sub(1);
         match key {
@@ -227,6 +301,20 @@ impl OverviewTab {
             OverviewKey::Dismiss => return OverviewAction::Dismiss,
             OverviewKey::Note => return OverviewAction::Note,
             OverviewKey::Refresh => return OverviewAction::Refresh,
+            OverviewKey::Recap => {
+                let Some(card) = self.selected_card() else {
+                    return OverviewAction::None;
+                };
+                self.recap = Some(RecapView {
+                    key: card.key.clone(),
+                    name: card.name.clone(),
+                    state_root: card.state_root.clone(),
+                    recap: None,
+                    scroll: 0,
+                });
+                return OverviewAction::Recap;
+            }
+            OverviewKey::Back => {}
         }
         OverviewAction::None
     }
@@ -371,13 +459,27 @@ pub(crate) struct RefreshRequest {
     pub seen_since_ms: i64,
 }
 
-/// The board-building thread: rebuilds on every request and every
+/// What the host asks the refresh thread for.
+#[derive(Clone, Debug)]
+pub(crate) enum OverviewRequest {
+    /// Rebuild the board with these inputs (kept for the periodic rebuilds).
+    Board(RefreshRequest),
+    /// Build one project's recap (core `overview::build_recap`).
+    Recap {
+        key: PathBuf,
+        name: String,
+        state_root: PathBuf,
+    },
+}
+
+/// The board-building thread: rebuilds on every board request and every
 /// [`REFRESH_EVERY`], with the last request's inputs, and sends each board
-/// to the host loop. Stops when the host drops its sender.
+/// to the host loop; builds a recap on each recap request, without a board.
+/// Stops when the host drops its sender.
 pub(crate) fn spawn_refresh(
     tx: UnboundedSender<super::HostEvent>,
-) -> Option<std_mpsc::Sender<RefreshRequest>> {
-    let (req_tx, req_rx) = std_mpsc::channel::<RefreshRequest>();
+) -> Option<std_mpsc::Sender<OverviewRequest>> {
+    let (req_tx, req_rx) = std_mpsc::channel::<OverviewRequest>();
     std::thread::Builder::new()
         .name("gaviero-overview".into())
         .spawn(move || {
@@ -386,13 +488,37 @@ pub(crate) fn spawn_refresh(
             let status_dir = gaviero_core::instance_status::StatusDir::machine_default();
             let runs = gaviero_core::swarm::live_run::CliRunStore::machine_default();
             loop {
+                let mut recaps: Vec<(PathBuf, String, PathBuf)> = Vec::new();
+                let mut board = true;
                 match req_rx.recv_timeout(REFRESH_EVERY) {
-                    Ok(req) => last = req,
+                    Ok(OverviewRequest::Board(req)) => last = req,
+                    Ok(OverviewRequest::Recap { key, name, state_root }) => {
+                        recaps.push((key, name, state_root));
+                        board = false;
+                    }
                     Err(std_mpsc::RecvTimeoutError::Timeout) => {}
                     Err(std_mpsc::RecvTimeoutError::Disconnected) => return,
                 }
                 while let Ok(req) = req_rx.try_recv() {
-                    last = req;
+                    match req {
+                        OverviewRequest::Board(req) => {
+                            last = req;
+                            board = true;
+                        }
+                        OverviewRequest::Recap { key, name, state_root } => {
+                            recaps.push((key, name, state_root));
+                        }
+                    }
+                }
+                for (key, name, state_root) in recaps {
+                    let now = gaviero_core::instance_status::now_ms();
+                    let recap = gaviero_core::overview::build_recap(&key, &name, &state_root, now);
+                    if tx.send(super::HostEvent::OverviewRecap(Box::new(recap))).is_err() {
+                        return;
+                    }
+                }
+                if !board {
+                    continue;
                 }
                 let now = gaviero_core::instance_status::now_ms();
                 let inputs = OverviewInputs {
@@ -546,7 +672,7 @@ fn lines(tab: &OverviewTab, remote: &[RemoteTab]) -> Vec<DrawLine> {
             plain(" Overview", Style::default().fg(HEAD).add_modifier(Modifier::BOLD)),
             plain(
                 format!(
-                    " · {} project{} · updated {} · ↑↓ select · Enter go · Space expand · d dismiss · n note · r refresh",
+                    " · {} project{} · updated {} · ↑↓ select · Enter go · Space expand · s recap · d dismiss · n note · r refresh",
                     board.cards.len(),
                     if board.cards.len() == 1 { "" } else { "s" },
                     clock(now)
@@ -602,11 +728,240 @@ fn lines(tab: &OverviewTab, remote: &[RemoteTab]) -> Vec<DrawLine> {
     out
 }
 
+// ── Recap view ──────────────────────────────────────────────────
+
+/// One logical recap line: drawn at `indent`, `marker` first, `text`
+/// word-wrapped under itself (hanging indent).
+struct RecapLine {
+    indent: usize,
+    marker: String,
+    text: String,
+    style: Style,
+}
+
+fn rl(indent: usize, marker: &str, text: impl Into<String>, style: Style) -> RecapLine {
+    RecapLine {
+        indent,
+        marker: marker.to_string(),
+        text: text.into(),
+        style,
+    }
+}
+
+fn plural(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+fn files_text(files: usize, kept: usize, reverted: usize) -> Option<String> {
+    if files == 0 {
+        return None;
+    }
+    let mut out = plural(files, "file");
+    if kept + reverted > 0 {
+        out.push_str(&format!(" ({kept} kept, {reverted} reverted)"));
+    } else {
+        out.push_str(" (not reviewed)");
+    }
+    Some(out)
+}
+
+fn conv_recap_lines(c: &ConvRecap, now_ms: i64, out: &mut Vec<RecapLine>) {
+    let text = Style::default().fg(TEXT);
+    let dim = Style::default().fg(DIM);
+    let head = Style::default().fg(HEAD);
+    let n = c.turns.len();
+    let span = match c.reset_at_ms {
+        Some(at) => format!("{} since /reset at {}", plural(n + c.omitted, "turn"), clock(at)),
+        None => format!("no /reset recorded · last {}", plural(n + c.omitted, "turn")),
+    };
+    let mut title = format!("{} · ", c.title);
+    if !c.model.is_empty() {
+        title.push_str(&format!("{} · ", c.model));
+    }
+    let when = match age(now_ms, c.last_ms) {
+        a if a == "now" => "just now".to_string(),
+        a => format!("{a} ago"),
+    };
+    title.push_str(&format!("{span} · {when}"));
+    out.push(rl(1, "▸ ", title, text.add_modifier(Modifier::BOLD)));
+    if c.follow_up.is_empty() {
+        out.push(rl(3, "✓ ", "no follow-up described", Style::default().fg(GREEN)));
+    } else {
+        out.push(rl(3, "◆ ", format!("more work described: {}", c.follow_up.join(" · ")), Style::default().fg(AMBER)));
+    }
+
+    out.push(rl(3, "", "Done", head));
+    if c.omitted > 0 {
+        out.push(rl(5, "", format!("… {} earlier", plural(c.omitted, "turn")), dim));
+    }
+    for t in &c.turns {
+        let prompt = if t.prompt.is_empty() { "(no prompt)" } else { t.prompt.as_str() };
+        out.push(rl(5, &format!("{} › ", clock(t.at_ms)), prompt, text));
+        let mut detail: Vec<String> = Vec::new();
+        if let Some(thread) = &t.thread {
+            detail.push(thread.clone());
+        }
+        if let Some(files) = files_text(t.files, t.kept, t.reverted) {
+            detail.push(files);
+        }
+        if t.status != TurnStatus::Complete {
+            detail.push(t.status.label().to_string());
+        }
+        if !detail.is_empty() {
+            out.push(rl(11, "= ", detail.join(" · "), dim));
+        }
+    }
+
+    let mut section = |label: &str, marker: &str, items: Vec<String>, style: Style| {
+        if items.is_empty() {
+            return;
+        }
+        out.push(rl(3, "", label, head));
+        for item in items {
+            out.push(rl(5, marker, item, style));
+        }
+    };
+    section("Decisions", "• ", c.decisions.clone(), text);
+    section(
+        "Notes",
+        "• ",
+        c.notes.iter().map(|(kind, t)| format!("[{kind}] {t}")).collect(),
+        dim,
+    );
+    section("Open questions", "? ", c.open_questions.clone(), text);
+    if let Some(d) = &c.latest {
+        section("Next / actions", "→ ", d.next.clone(), text);
+        section("Commands", "$ ", d.commands.clone(), text);
+        section("Status", "! ", d.status.clone(), Style::default().fg(AMBER));
+        section("Last response ends", "", d.closing.clone(), dim);
+    }
+}
+
+fn recap_lines(view: &RecapView) -> Vec<RecapLine> {
+    let mut out = vec![
+        rl(1, "", format!("Recap · {}", view.name), Style::default().fg(HEAD).add_modifier(Modifier::BOLD)),
+    ];
+    let Some(recap) = &view.recap else {
+        out.push(rl(1, "", "Reading HISTORY…", Style::default().fg(DIM)));
+        return out;
+    };
+    out.push(rl(
+        1,
+        "",
+        format!(
+            "built {} · turns since each chat's last /reset · ↑↓ scroll · Esc back · Enter go · r rebuild",
+            clock(recap.built_ms)
+        ),
+        Style::default().fg(DIM),
+    ));
+    out.push(rl(0, "", "", Style::default()));
+    if recap.conversations.is_empty() {
+        out.push(rl(
+            2,
+            "",
+            "No chat turns in this project's HISTORY in the last 7 days.",
+            Style::default().fg(DIM),
+        ));
+    }
+    for c in &recap.conversations {
+        conv_recap_lines(c, recap.built_ms, &mut out);
+        out.push(rl(0, "", "", Style::default()));
+    }
+    out
+}
+
+/// The longest prefix of `s` that fits in `room` columns (at least one
+/// char, so a too-narrow column still advances), and the rest.
+fn split_at_width(s: &str, room: usize) -> (&str, &str) {
+    use unicode_width::UnicodeWidthChar;
+    let mut width = 0;
+    for (i, ch) in s.char_indices() {
+        width += ch.width().unwrap_or(0);
+        if width > room && i > 0 {
+            return s.split_at(i);
+        }
+    }
+    (s, "")
+}
+
+/// `line` as drawn rows `width` columns wide.
+fn wrap_recap_line(line: &RecapLine, width: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthStr;
+    let lead = format!("{}{}", " ".repeat(line.indent), line.marker);
+    let hang = " ".repeat(lead.width());
+    let room = width.saturating_sub(hang.width()).max(1);
+    let mut rows: Vec<String> = Vec::new();
+    let mut prefix = lead.clone();
+    let mut cur = String::new();
+    for word in line.text.split(' ').filter(|w| !w.is_empty()) {
+        let mut word = word;
+        if !cur.is_empty() && cur.width() + 1 + word.width() > room {
+            rows.push(format!("{prefix}{cur}"));
+            prefix = hang.clone();
+            cur.clear();
+        }
+        while cur.is_empty() && word.width() > room {
+            let (head, rest) = split_at_width(word, room);
+            rows.push(format!("{prefix}{head}"));
+            prefix = hang.clone();
+            word = rest;
+        }
+        if word.is_empty() {
+            continue;
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(word);
+    }
+    if !cur.is_empty() || rows.is_empty() {
+        rows.push(format!("{prefix}{cur}"));
+    }
+    rows
+}
+
+fn recap_rows(view: &RecapView, width: usize) -> Vec<(String, Style)> {
+    recap_lines(view)
+        .iter()
+        .flat_map(|l| {
+            wrap_recap_line(l, width)
+                .into_iter()
+                .map(move |row| (row, l.style))
+        })
+        .collect()
+}
+
+impl OverviewTab {
+    /// Keep the recap view's scroll within what a `width` × `height` body
+    /// draws, so ↑ after End moves at once.
+    pub(crate) fn clamp_recap_scroll(&mut self, width: u16, height: u16) {
+        let Some(view) = self.recap.as_mut() else {
+            return;
+        };
+        let rows = recap_rows(view, width as usize).len();
+        view.scroll = view.scroll.min(rows.saturating_sub(height as usize));
+    }
+}
+
+fn render_recap(view: &RecapView, area: Rect, buf: &mut Buffer) {
+    let rows = recap_rows(view, area.width as usize);
+    let height = area.height as usize;
+    let start = view.scroll.min(rows.len().saturating_sub(height));
+    for (y, (text, style)) in rows.iter().skip(start).take(height).enumerate() {
+        buf.set_stringn(area.x, area.y + y as u16, text, area.width as usize, *style);
+    }
+}
+
 /// Draw the Overview into `area` (the body under the tab bar). The selected
-/// row is highlighted and kept in view.
+/// row is highlighted and kept in view. An open recap view is drawn instead
+/// of the board.
 pub(crate) fn render(tab: &OverviewTab, remote: &[RemoteTab], area: Rect, buf: &mut Buffer) {
     use unicode_width::UnicodeWidthStr;
     if area.width == 0 || area.height == 0 {
+        return;
+    }
+    if let Some(view) = &tab.recap {
+        render_recap(view, area, buf);
         return;
     }
     let all = lines(tab, remote);
@@ -828,6 +1183,158 @@ mod tests {
         let mut buf = Buffer::empty(area);
         render(&empty, &[], area, &mut buf);
         assert!(screen(&buf).contains("Reading projects"));
+    }
+
+    fn recap_for(key: &str, turns: usize) -> Recap {
+        let turn = |i: usize| gaviero_core::overview::TurnRecap {
+            at_ms: 90_000 + i as i64,
+            status: if i == 0 { TurnStatus::Cancelled } else { TurnStatus::Complete },
+            prompt: format!("refactor the lexer {i}"),
+            thread: (i > 0).then(|| "Refactoring the lexer".to_string()),
+            files: if i > 0 { 3 } else { 0 },
+            kept: if i > 0 { 2 } else { 0 },
+            reverted: if i > 0 { 1 } else { 0 },
+        };
+        Recap {
+            card_key: PathBuf::from(key),
+            name: key.trim_start_matches('/').to_string(),
+            built_ms: 100_000,
+            conversations: vec![ConvRecap {
+                conv_id: "c1".into(),
+                title: "Parser".into(),
+                model: "claude:opus".into(),
+                reset_at_ms: Some(80_000),
+                omitted: 0,
+                turns: (0..turns).map(turn).collect(),
+                decisions: vec![
+                    "use logos".into(),
+                    "keep the token enum flat so that the parser can match on it without boxing".into(),
+                ],
+                notes: vec![("gotcha".into(), "tabs are 4 wide".into())],
+                open_questions: vec!["Keep the old API?".into()],
+                latest: Some(gaviero_core::overview::ResponseDigest {
+                    next: vec!["run the Windows build".into()],
+                    commands: vec!["cargo test".into()],
+                    status: vec!["Blocked at step 4".into()],
+                    closing: vec!["That is all for now.".into()],
+                }),
+                follow_up: vec!["1 open question".into(), "1 next step".into()],
+                last_ms: 95_000,
+            }],
+        }
+    }
+
+    #[test]
+    fn recap_view_opens_scrolls_and_closes() {
+        let mut tab = OverviewTab::default();
+        tab.set_board(board(vec![], vec![card("/alpha", &[1]), card("/beta", &[])]));
+        tab.selected = 1;
+        assert_eq!(tab.on_key(OverviewKey::Recap), OverviewAction::Recap);
+        let view = tab.recap.as_ref().expect("open");
+        assert_eq!(view.key, PathBuf::from("/beta"));
+        assert_eq!(view.state_root, PathBuf::from("/beta"));
+        assert!(view.recap.is_none());
+        // Another project's recap is stale; this one's lands.
+        tab.set_recap(recap_for("/alpha", 2));
+        assert!(tab.recap.as_ref().unwrap().recap.is_none());
+        tab.set_recap(recap_for("/beta", 12));
+        assert!(tab.recap.as_ref().unwrap().recap.is_some());
+        // Scrolling stays within what an 80 × 10 body draws.
+        let scroll = |tab: &OverviewTab| tab.recap.as_ref().unwrap().scroll;
+        tab.on_key(OverviewKey::Bottom);
+        tab.clamp_recap_scroll(80, 10);
+        let bottom = scroll(&tab);
+        assert!(bottom > 10, "{bottom}");
+        tab.on_key(OverviewKey::Up);
+        tab.clamp_recap_scroll(80, 10);
+        assert_eq!(scroll(&tab), bottom - 1);
+        tab.on_key(OverviewKey::PageUp);
+        assert_eq!(scroll(&tab), bottom - 1 - RECAP_PAGE);
+        tab.on_key(OverviewKey::Top);
+        assert_eq!(scroll(&tab), 0);
+        // Board keys do nothing; r rebuilds, Enter jumps, the selection stays.
+        assert_eq!(tab.on_key(OverviewKey::Expand), OverviewAction::None);
+        assert!(tab.expanded.is_empty());
+        assert_eq!(tab.on_key(OverviewKey::Dismiss), OverviewAction::None);
+        assert_eq!(tab.on_key(OverviewKey::Refresh), OverviewAction::Recap);
+        assert_eq!(tab.on_key(OverviewKey::Enter), OverviewAction::Jump);
+        assert_eq!(tab.selected, 1);
+        // Enter goes to the project shown, even when the board under it
+        // changed (here /beta's row moved and /alpha sits at index 1).
+        let tabs = vec![TabInfo { pid: Some(7), local: Some(PathBuf::from("/beta")), shell: false }];
+        tab.set_board(board(vec![], vec![card("/gamma", &[]), card("/alpha", &[]), card("/beta", &[])]));
+        tab.selected = 1;
+        assert_eq!(tab.jump_for_recap(&tabs), Some(Jump::Tab { index: 0, conv: None }));
+        // Gone from the board: open it.
+        tab.set_board(board(vec![], vec![card("/alpha", &[])]));
+        assert_eq!(tab.jump_for_recap(&tabs), Some(Jump::Open(PathBuf::from("/beta"))));
+        // Esc, or s again, goes back to the board.
+        assert_eq!(tab.on_key(OverviewKey::Back), OverviewAction::None);
+        assert!(tab.recap.is_none());
+        assert_eq!(tab.jump_for_recap(&tabs), None);
+        tab.on_key(OverviewKey::Recap);
+        tab.on_key(OverviewKey::Recap);
+        assert!(tab.recap.is_none());
+        // On the board Esc does nothing, and with no card there is no recap.
+        assert_eq!(tab.on_key(OverviewKey::Back), OverviewAction::None);
+        let mut empty = OverviewTab::default();
+        assert_eq!(empty.on_key(OverviewKey::Recap), OverviewAction::None);
+        assert!(empty.recap.is_none());
+    }
+
+    #[test]
+    fn recap_view_renders_sections() {
+        let mut tab = OverviewTab::default();
+        tab.set_board(board(vec![], vec![card("/beta", &[])]));
+        tab.on_key(OverviewKey::Recap);
+        let area = Rect::new(0, 0, 100, 40);
+        let mut buf = Buffer::empty(area);
+        render(&tab, &[], area, &mut buf);
+        assert!(screen(&buf).contains("Reading HISTORY…"));
+
+        tab.set_recap(recap_for("/beta", 2));
+        let mut buf = Buffer::empty(area);
+        render(&tab, &[], area, &mut buf);
+        let text = screen(&buf);
+        for needle in [
+            "Recap · beta",
+            "▸ Parser · claude:opus · 2 turns since /reset at",
+            "◆ more work described: 1 open question · 1 next step",
+            "Done",
+            "› refactor the lexer 0",
+            "= cancelled",
+            "= Refactoring the lexer · 3 files (2 kept, 1 reverted)",
+            "Decisions",
+            "• use logos",
+            "• [gotcha] tabs are 4 wide",
+            "? Keep the old API?",
+            "→ run the Windows build",
+            "$ cargo test",
+            "! Blocked at step 4",
+            "Last response ends",
+            "That is all for now.",
+        ] {
+            assert!(text.contains(needle), "{needle:?} missing in\n{text}");
+        }
+        // The board is not drawn under it.
+        assert!(!text.contains("PROJECTS"), "{text}");
+
+        // Narrow: a long item wraps under its own text (hanging indent).
+        let narrow = Rect::new(0, 0, 40, 60);
+        let mut buf = Buffer::empty(narrow);
+        render(&tab, &[], narrow, &mut buf);
+        let rows: Vec<String> = screen(&buf).lines().map(str::to_string).collect();
+        let at = rows
+            .iter()
+            .position(|r| r.contains("• keep the token enum"))
+            .expect("wrapped decision");
+        assert!(rows[at + 1].starts_with("       ") && !rows[at + 1].trim().is_empty(), "{:?}", &rows[at..at + 2]);
+
+        // Nothing to recap.
+        tab.set_recap(Recap { card_key: PathBuf::from("/beta"), name: "beta".into(), built_ms: 1, conversations: vec![] });
+        let mut buf = Buffer::empty(area);
+        render(&tab, &[], area, &mut buf);
+        assert!(screen(&buf).contains("No chat turns in this project's HISTORY"));
     }
 
     #[test]

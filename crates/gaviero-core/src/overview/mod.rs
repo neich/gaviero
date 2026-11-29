@@ -20,9 +20,14 @@
 //! **Needs you.** Permission and question waits, pending turn reviews,
 //! failed or interrupted runs, and turns or runs that finished after the
 //! host's seen mark for the item; oldest first.
+//!
+//! **Recap** ([`build_recap`]), on demand for one card: per conversation,
+//! the turns since its last `/reset`, with decisions, notes, open questions
+//! and what the newest response says is left.
 
 mod build;
 mod history_tail;
+mod recap;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -31,6 +36,10 @@ use anyhow::{Context, Result};
 
 pub use build::OverviewCache;
 pub use history_tail::{HistoryTail, TAIL_BYTES, TurnDigest};
+pub use recap::{
+    ConvRecap, RECAP_MAX_CONVS, RECAP_MAX_ITEMS, RECAP_MAX_TURNS, RECAP_TAIL_BYTES, Recap,
+    ResponseDigest, TurnRecap, build_recap, response_digest,
+};
 
 use crate::instance_status::{InstanceStatus, Liveness, SwarmStatus};
 use crate::swarm::live_run::LiveRun;

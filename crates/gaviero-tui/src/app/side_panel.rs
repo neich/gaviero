@@ -2514,6 +2514,7 @@ pub(crate) fn dispatch_prompt_core(
             prompt_truncated: false,
             input_tokens_est: None,
             estimator: None,
+            after_reset: app.chat_state.conversations[conv_idx].take_reset_mark(),
         },
         false,
     );

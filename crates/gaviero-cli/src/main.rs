@@ -5700,6 +5700,7 @@ mod tests {
                     prompt_truncated: false,
                     input_tokens_est: None,
                     estimator: None,
+                    after_reset: false,
                 },
                 false,
             );
