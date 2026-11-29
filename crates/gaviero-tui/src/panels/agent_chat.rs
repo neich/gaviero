@@ -634,9 +634,19 @@ pub struct Conversation {
     /// conversation; kept across `/reset`, `/clear` and `/handoff`, removed
     /// only by `/remove-dir`.
     pub session_read_folders: Vec<std::path::PathBuf>,
+    /// `/reset` (also `/clear`, `/handoff`) happened since the last turn
+    /// started: the next turn's HISTORY `turn_start` carries `after_reset`,
+    /// where the Overview recap's "since the last reset" begins. One-shot,
+    /// taken by [`Self::take_reset_mark`]; not persisted.
+    pub reset_mark: bool,
 }
 
 impl Conversation {
+    /// Whether a reset happened since the last turn started; clears it.
+    pub fn take_reset_mark(&mut self) -> bool {
+        std::mem::take(&mut self.reset_mark)
+    }
+
     /// Fresh conversation with a caller-supplied id and title.
     ///
     /// The single construction path for conversations that do not come from
@@ -682,6 +692,7 @@ impl Conversation {
             last_memory_injection_tokens: 0,
             carried_context: None,
             session_read_folders: Vec::new(),
+            reset_mark: false,
         }
     }
 
@@ -1190,6 +1201,7 @@ impl AgentChatState {
             last_memory_injection_tokens: 0,
             carried_context: None,
             session_read_folders: Vec::new(),
+            reset_mark: false,
         };
         Self {
             conversations: vec![conv],
@@ -3159,6 +3171,8 @@ impl AgentChatState {
         // post-reset `MessageComplete`. Pre-reset turns stay excluded from
         // replay via `replay_from_seq` either way.
         conv.transcript_inline_mode = TranscriptInlineMode::Suppress;
+        // HISTORY marks the next turn as the first after a reset.
+        conv.reset_mark = true;
         conv.bump_revision();
         if idx == self.active_conv {
             self.text_input.text.clear();
@@ -4596,6 +4610,7 @@ impl AgentChatState {
                     last_memory_injection_tokens: 0,
                     carried_context: stored.carried_context,
                     session_read_folders: stored.session_read_folders,
+                    reset_mark: false,
                 });
             }
         }
@@ -6872,6 +6887,20 @@ mod tests {
 
         assert!(handled);
         assert!(state.conversations[state.active_conv].lite_next);
+    }
+
+    #[test]
+    fn reset_marks_only_the_next_turn() {
+        let mut state = AgentChatState::new();
+        let idx = state.active_conv;
+        assert!(!state.conversations[idx].take_reset_mark(), "a fresh conversation has no mark");
+        for command in ["/reset", "/clear"] {
+            state.text_input.text = command.to_string();
+            assert!(state.process_slash_command());
+            // The next turn start takes it; the one after does not.
+            assert!(state.conversations[idx].take_reset_mark(), "{command}");
+            assert!(!state.conversations[idx].take_reset_mark(), "{command}");
+        }
     }
 
     #[test]
