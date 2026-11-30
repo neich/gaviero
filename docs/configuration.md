@@ -24,6 +24,8 @@ Built-in defaults apply to keys no layer sets. Objects merge key by key; any oth
 
 Language-specific overrides use bracket syntax: `"[rust]": { "editor.tabSize": 4 }`.
 
+**Overview summaries** — the session host's Overview tab (`gaviero --sessions`) has a model summarise each project's recent work in plain language: the latest stretch since a `/reset` and up to four earlier ones from the 48 h before it. Each project's own settings decide, under `overview.summary`: `enabled` (default `true`; `false` sends nothing from that project's history to any model, and its card keeps the literal activity lines) and `model` (default `claude:sonnet`, any `provider:model`). The calls run only while the Overview is on screen, once per stretch of work; secrets are redacted from the prompt, and the model runs outside the project, in the summary cache folder, with read-only tools.
+
 **Multi-folder workspaces** — create a `.gaviero-workspace` file:
 
 ```json

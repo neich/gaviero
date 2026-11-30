@@ -526,12 +526,12 @@ fn recap_of(root: &Path, now: i64) -> Recap {
     build_recap(root, "proj", root, now)
 }
 
-fn prompts(c: &ConvRecap) -> Vec<&str> {
+fn prompts(c: &SegmentRecap) -> Vec<&str> {
     c.turns.iter().map(|t| t.prompt.as_str()).collect()
 }
 
 #[test]
-fn recap_starts_at_the_last_reset() {
+fn recap_splits_a_conversation_at_each_reset() {
     let dir = tempfile::tempdir().unwrap();
     let now = now_ms();
     let mut text = String::new();
@@ -549,14 +549,20 @@ fn recap_starts_at_the_last_reset() {
     }
     write_history(dir.path(), &text);
     let recap = recap_of(dir.path(), now);
-    assert_eq!(recap.conversations.len(), 1);
-    let c = &recap.conversations[0];
-    // Two resets: the segment starts at the second.
-    assert_eq!(prompts(c), vec!["second reset", "latest"]);
+    // Newest first: since the second reset, since the first, before both.
+    let segs: Vec<Vec<&str>> = recap.segments.iter().map(prompts).collect();
+    assert_eq!(segs, vec![vec!["second reset", "latest"], vec!["first reset", "between"], vec!["old work"]]);
+    let c = &recap.segments[0];
+    assert_eq!(c.id, "c1/t3");
     assert_eq!(c.reset_at_ms, Some(now - 50_000 + 3 * 5_000));
+    assert_eq!(c.start_ms, now - 50_000 + 3 * 5_000);
     assert_eq!(c.omitted, 0);
     assert_eq!(c.title, "title c1");
     assert_eq!(c.model, "claude:opus");
+    assert_eq!(recap.segments[1].id, "c1/t1");
+    // The conversation's first segment has no recorded reset.
+    assert_eq!(recap.segments[2].reset_at_ms, None);
+    assert_eq!(recap.segments[2].id, "c1/t0");
 }
 
 #[test]
@@ -568,7 +574,9 @@ fn recap_without_reset_keeps_newest_turns_and_counts_omitted() {
         text.push_str(&chat_turn("c1", &format!("t{i}"), now - 100_000 + i * 5_000, &format!("p{i}"), "ok", false));
     }
     write_history(dir.path(), &text);
-    let c = &recap_of(dir.path(), now).conversations[0];
+    let recap = recap_of(dir.path(), now);
+    assert_eq!(recap.segments.len(), 1);
+    let c = &recap.segments[0];
     assert_eq!(c.reset_at_ms, None);
     assert_eq!(c.turns.len(), RECAP_MAX_TURNS);
     assert_eq!(c.omitted, 3);
@@ -577,21 +585,61 @@ fn recap_without_reset_keeps_newest_turns_and_counts_omitted() {
 }
 
 #[test]
-fn recap_orders_conversations_newest_first_and_caps() {
+fn recap_orders_segments_newest_first_and_caps_at_five() {
     let dir = tempfile::tempdir().unwrap();
     let now = now_ms();
     let mut text = chat_turn("old", "o1", now - WINDOW_MS - HOUR, "too old", "ok", false);
-    for i in 0..5 {
+    for i in 0..6 {
         text.push_str(&chat_turn(&format!("c{i}"), &format!("t{i}"), now - 60_000 + i * 1_000, "p", "ok", false));
     }
     write_history(dir.path(), &text);
     let recap = recap_of(dir.path(), now);
-    let ids: Vec<&str> = recap.conversations.iter().map(|c| c.conv_id.as_str()).collect();
-    assert_eq!(ids, vec!["c4", "c3", "c2", "c1"]);
+    let ids: Vec<&str> = recap.segments.iter().map(|c| c.conv_id.as_str()).collect();
+    assert_eq!(ids, vec!["c5", "c4", "c3", "c2", "c1"]);
+    assert_eq!(RECAP_MAX_SEGMENTS, 5);
     assert_eq!(recap.name, "proj");
     // A project without HISTORY has nothing to recap.
     let empty = tempfile::tempdir().unwrap();
-    assert!(recap_of(empty.path(), now).conversations.is_empty());
+    assert!(recap_of(empty.path(), now).segments.is_empty());
+}
+
+#[test]
+fn recap_keeps_earlier_segments_only_within_48h_before_the_latest_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = now_ms();
+    let day = 24 * HOUR;
+    // c1: worked 4 days ago, reset 3 days ago, worked until 50 h before the
+    // latest reset; reset again, worked until 30 h before it.
+    let latest_reset = now - 2 * HOUR;
+    let mut text = chat_turn("c1", "a0", now - 4 * day, "very old", "ok", false);
+    text.push_str(&chat_turn("c1", "a1", now - 3 * day, "too far back", "ok", true));
+    text.push_str(&chat_turn("c1", "a2", latest_reset - 50 * HOUR, "too far back 2", "ok", false));
+    text.push_str(&chat_turn("c1", "a3", latest_reset - 40 * HOUR, "inside", "ok", true));
+    text.push_str(&chat_turn("c1", "a4", latest_reset - 30 * HOUR, "inside 2", "ok", false));
+    // c2: one long segment that started 5 days ago and was active 10 h
+    // before the latest reset — active in the window, so it counts.
+    text.push_str(&chat_turn("c2", "b0", now - 5 * day, "long running", "ok", false));
+    text.push_str(&chat_turn("c2", "b1", latest_reset - 10 * HOUR, "long running 2", "ok", false));
+    // c3: the latest reset.
+    text.push_str(&chat_turn("c3", "c0", latest_reset, "fresh", "ok", true));
+    text.push_str(&chat_turn("c3", "c1", now - HOUR, "fresh 2", "ok", false));
+    write_history(dir.path(), &text);
+    let ids: Vec<String> = recap_of(dir.path(), now).segments.into_iter().map(|s| s.id).collect();
+    assert_eq!(ids, vec!["c3/c0", "c2/b0", "c1/a3"]);
+}
+
+#[test]
+fn recap_always_keeps_the_latest_segment_even_when_it_is_old() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = now_ms();
+    // The only work: a reset three days ago, active until two days ago.
+    let mut text = chat_turn("c1", "a0", now - 6 * 24 * HOUR, "before", "ok", false);
+    text.push_str(&chat_turn("c1", "a1", now - 3 * 24 * HOUR, "reset", "ok", true));
+    text.push_str(&chat_turn("c1", "a2", now - 2 * 24 * HOUR, "after", "ok", false));
+    write_history(dir.path(), &text);
+    let ids: Vec<String> = recap_of(dir.path(), now).segments.into_iter().map(|s| s.id).collect();
+    // The earlier segment ended three days before the reset: out.
+    assert_eq!(ids, vec!["c1/a1"]);
 }
 
 #[test]
@@ -624,7 +672,7 @@ fn recap_splits_decisions_from_notes_and_takes_latest_questions() {
     ));
     text.push_str(&chat_turn("c1", "t3", now - 5_000, "three", "no annotations here", false));
     write_history(dir.path(), &text);
-    let c = &recap_of(dir.path(), now).conversations[0];
+    let c = &recap_of(dir.path(), now).segments[0];
     assert_eq!(c.decisions, vec!["use Z".to_string(), "use X".to_string()]);
     assert_eq!(c.notes, vec![("gotcha".to_string(), "beware Y".to_string())]);
     assert_eq!(c.open_questions, vec!["Q-new".to_string()]);
@@ -642,7 +690,7 @@ fn recap_reads_the_rotated_file_when_the_current_one_is_short() {
     rotated.push_str(&chat_turn("c1", "t2", now - 20_000, "middle", "ok", false));
     std::fs::write(crate::history::rotated_path(&path), rotated).unwrap();
     write_history(dir.path(), &chat_turn("c1", "t3", now - 10_000, "after rotation", "ok", false));
-    let c = &recap_of(dir.path(), now).conversations[0];
+    let c = &recap_of(dir.path(), now).segments[0];
     assert_eq!(prompts(c), vec!["reset here", "middle", "after rotation"]);
     assert_eq!(c.reset_at_ms, Some(now - 30_000));
 }
@@ -751,7 +799,7 @@ fn recap_follow_up_reasons() {
     ));
     write_history(dir.path(), &text);
     let recap = recap_of(dir.path(), now);
-    let conv = |id: &str| recap.conversations.iter().find(|c| c.conv_id == id).unwrap();
+    let conv = |id: &str| recap.segments.iter().find(|c| c.conv_id == id).unwrap();
     assert_eq!(
         conv("busy").follow_up,
         vec!["1 open question", "2 next steps", "1 command", "changes not reviewed yet"]
@@ -759,4 +807,287 @@ fn recap_follow_up_reasons() {
     assert!(conv("done").follow_up.is_empty(), "{:?}", conv("done").follow_up);
     assert_eq!(conv("done").turns[0].kept, 1);
     assert_eq!(conv("failed").follow_up, vec!["last turn failed"]);
+}
+
+// ── Summary ─────────────────────────────────────────────────────
+
+mod summaries {
+    use super::*;
+    use crate::overview::summary::{
+        SummaryConfig, SummaryState, SummaryStore, parse_summary, plan_summary, record_summary,
+        summarize_with,
+    };
+    use crate::swarm::backend::mock::MockBackend;
+    use crate::swarm::backend::{StopReason, UnifiedStreamEvent};
+
+    fn on() -> SummaryConfig {
+        SummaryConfig {
+            enabled: true,
+            model: "claude:sonnet".into(),
+        }
+    }
+
+    /// Two conversations: c1 reset once (two segments), c2 one segment.
+    fn project(now: i64) -> String {
+        let mut text = chat_turn("c1", "a0", now - 50 * 60_000, "set up the parser", "ok", false);
+        text.push_str(&chat_turn(
+            "c1",
+            "a1",
+            now - 40 * 60_000,
+            "add the lexer",
+            &flagged("Done.", "Lexer added", &[("decision", "use logos")], &["Keep tabs?"]),
+            true,
+        ));
+        text.push_str(&chat_turn("c2", "b0", now - 30 * 60_000, "fix the docs", "Docs fixed.", false));
+        text
+    }
+
+    fn plan(store: &SummaryStore, root: &Path, now: i64, force: bool) -> (crate::overview::ProjectSummary, Vec<crate::overview::SummaryJob>) {
+        plan_summary(store, root, "proj", root, &on(), now, force)
+    }
+
+    #[test]
+    fn plans_one_job_per_segment_newest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let store = SummaryStore::at(cache.path().to_path_buf());
+        let now = now_ms();
+        write_history(dir.path(), &project(now));
+        let (summary, jobs) = plan(&store, dir.path(), now, false);
+        let ids: Vec<&str> = summary.items.iter().map(|i| i.id.as_str()).collect();
+        // Same ids and order as the recap's segments.
+        let recap_ids: Vec<String> = recap_of(dir.path(), now).segments.into_iter().map(|s| s.id).collect();
+        assert_eq!(ids, recap_ids);
+        assert_eq!(ids, vec!["c2/b0", "c1/a1", "c1/a0"]);
+        assert!(summary.items.iter().all(|i| i.state == SummaryState::Pending));
+        assert_eq!(summary.pending(), 3);
+        assert_eq!(summary.items[0].title, "title c2");
+        assert_eq!(summary.items[1].fallback, "Lexer added");
+        assert_eq!(summary.items[0].fallback, "fix the docs");
+        assert!(summary.items[1].reset && !summary.items[2].reset);
+        assert_eq!(summary.since_ms(), Some(now - 50 * 60_000));
+        let job_ids: Vec<&str> = jobs.iter().map(|j| j.id.as_str()).collect();
+        assert_eq!(job_ids, vec!["c2/b0", "c1/a1", "c1/a0"]);
+        assert_eq!(jobs[1].content_key, "1:a1");
+        assert_eq!(jobs[1].model, "claude:sonnet");
+        let p = &jobs[1].prompt;
+        for needle in [
+            "Project: proj",
+            "Conversation: \"title c1\"",
+            "fresh context (/reset)",
+            "User: add the lexer",
+            "Agent's note: Lexer added",
+            "Agent: Done.",
+            "Decisions: use logos",
+            "Still open: Keep tabs?",
+            "{\"headline\": \"...\", \"summary\": \"...\"}",
+        ] {
+            assert!(p.contains(needle), "missing {needle:?} in\n{p}");
+        }
+        // The annotation block itself never reaches the prompt.
+        assert!(!p.contains("turn_annotations"), "{p}");
+        // Nothing was written yet.
+        assert_eq!(std::fs::read_dir(cache.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_recorded_summary_is_ready_until_the_segment_grows() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let store = SummaryStore::at(cache.path().to_path_buf());
+        let now = now_ms();
+        write_history(dir.path(), &project(now));
+        let (_, jobs) = plan(&store, dir.path(), now, false);
+        for job in &jobs {
+            record_summary(&store, job, Ok((format!("did {}", job.id), "In short.".into())), now).unwrap();
+        }
+        let (summary, jobs) = plan(&store, dir.path(), now, false);
+        assert!(jobs.is_empty(), "{jobs:?}");
+        match &summary.items[0].state {
+            SummaryState::Ready(s) => {
+                assert_eq!(s.headline, "did c2/b0");
+                assert_eq!(s.model, "claude:sonnet");
+            }
+            other => panic!("{other:?}"),
+        }
+        // A new finished turn in c2: only that segment is due again, and its
+        // old summary stays on show meanwhile.
+        append_history(dir.path(), &chat_turn("c2", "b1", now - 10 * 60_000, "and the README", "ok", false));
+        let (summary, jobs) = plan(&store, dir.path(), now, false);
+        let job_ids: Vec<&str> = jobs.iter().map(|j| j.id.as_str()).collect();
+        assert_eq!(job_ids, vec!["c2/b0"]);
+        assert_eq!(jobs[0].content_key, "2:b1");
+        assert!(matches!(&summary.items[0].state, SummaryState::Outdated(s) if s.headline == "did c2/b0"));
+        assert!(matches!(summary.items[1].state, SummaryState::Ready(_)));
+        // A turn that is still running is not summarised.
+        append_history(dir.path(), &line("c2", "b2", 0, now - 60_000, start("title c2", "still going")));
+        let (_, again) = plan(&store, dir.path(), now, false);
+        assert_eq!(again[0].content_key, "2:b1");
+    }
+
+    #[test]
+    fn a_failure_waits_unless_forced_and_off_sends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let store = SummaryStore::at(cache.path().to_path_buf());
+        let now = now_ms();
+        write_history(dir.path(), &project(now));
+        let (_, jobs) = plan(&store, dir.path(), now, false);
+        record_summary(&store, &jobs[0], Err("not signed in".into()), now).unwrap();
+        let (summary, jobs_after) = plan(&store, dir.path(), now + 1_000, false);
+        assert_eq!(summary.items[0].state, SummaryState::Failed("not signed in".into()));
+        assert_eq!(summary.items[0].error.as_deref(), Some("not signed in"));
+        assert!(!jobs_after.iter().any(|j| j.id == "c2/b0"));
+        // Forced, or once the retry delay is over, it is tried again.
+        let (_, forced) = plan(&store, dir.path(), now + 1_000, true);
+        assert!(forced.iter().any(|j| j.id == "c2/b0"));
+        let later = now + crate::overview::summary::RETRY_AFTER_MS + 1;
+        let (_, retried) = plan(&store, dir.path(), later, false);
+        assert!(retried.iter().any(|j| j.id == "c2/b0"));
+        // Another model is not held back by this model's failure.
+        let other = SummaryConfig { enabled: true, model: "codex:gpt-6.1-sol".into() };
+        let (_, other_jobs) = plan_summary(&store, dir.path(), "proj", dir.path(), &other, now + 1_000, false);
+        assert!(other_jobs.iter().any(|j| j.id == "c2/b0"));
+        // Off: no model call, every segment says so.
+        let off = SummaryConfig { enabled: false, model: "claude:sonnet".into() };
+        let (summary, jobs) = plan_summary(&store, dir.path(), "proj", dir.path(), &off, now, true);
+        assert!(jobs.is_empty());
+        assert!(!summary.enabled);
+        assert!(summary.items.iter().all(|i| i.state == SummaryState::Off && i.error.is_none()));
+    }
+
+    #[test]
+    fn segments_no_longer_covered_leave_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let store = SummaryStore::at(cache.path().to_path_buf());
+        let now = now_ms();
+        write_history(dir.path(), &project(now));
+        let (_, jobs) = plan(&store, dir.path(), now, false);
+        for job in &jobs {
+            record_summary(&store, job, Ok(("h".into(), "s".into())), now).unwrap();
+        }
+        let file = std::fs::read_dir(cache.path()).unwrap().next().unwrap().unwrap().path();
+        assert!(std::fs::read_to_string(&file).unwrap().contains("c1/a0"));
+        // Five newer segments push the three out of the selection.
+        let mut text = String::new();
+        for i in 0..5 {
+            text.push_str(&chat_turn(&format!("n{i}"), &format!("n{i}"), now - 5 * 60_000 + i * 1_000, "p", "ok", false));
+        }
+        append_history(dir.path(), &text);
+        let (summary, _) = plan(&store, dir.path(), now, false);
+        assert_eq!(summary.items.len(), 5);
+        let body = std::fs::read_to_string(&file).unwrap();
+        assert!(!body.contains("c1/a0") && !body.contains("c2/b0"), "{body}");
+        // A cache written for another card is never read for this one.
+        let other = tempfile::tempdir().unwrap();
+        write_history(other.path(), &project(now));
+        let (summary, _) = plan(&store, other.path(), now, false);
+        assert!(summary.items.iter().all(|i| i.state == SummaryState::Pending));
+    }
+
+    #[test]
+    fn the_prompt_redacts_secrets_and_shortens_old_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let store = SummaryStore::at(cache.path().to_path_buf());
+        let now = now_ms();
+        let secret = format!("{}{}", "sk-ant-api03-", "Xq7Lm2Pz9Rt4Vw8Ky3Nb6Hc1Jd5Fg0Sa"); // pragma: allowlist secret
+        let long = "x".repeat(5_000);
+        let mut text = String::new();
+        for i in 0..35 {
+            let prompt = if i == 0 { format!("use key {secret} please {long}") } else { format!("step {i}") };
+            text.push_str(&chat_turn("c1", &format!("t{i:02}"), now - 100 * 60_000 + i * 60_000, &prompt, &format!("reply {i} {long}"), false));
+        }
+        write_history(dir.path(), &text);
+        let (_, jobs) = plan(&store, dir.path(), now, false);
+        let p = &jobs[0].prompt;
+        assert!(!p.contains("Xq7Lm2Pz9Rt4"), "secret leaked");
+        assert!(p.contains("[REDACTED:anthropic-api-key]"));
+        // Turns 1–5 are older than the newest 30: no reply excerpt.
+        assert!(!p.contains("reply 0 "), "old turn kept its reply");
+        assert!(p.contains("## Turn 1 ·") && p.contains("## Turn 35 ·"));
+        assert!(p.contains("Agent: reply 34 "));
+        // Long replies keep their start and end only.
+        assert!(p.len() < 35 * 2_500, "prompt is {} bytes", p.len());
+    }
+
+    #[test]
+    fn replies_parse_as_json_or_plain_text() {
+        let (h, s) = parse_summary("```json\n{\"headline\": \"Added the lexer\", \"summary\": \"It works.\\nTabs open.\"}\n```").unwrap();
+        assert_eq!((h.as_str(), s.as_str()), ("Added the lexer", "It works. Tabs open."));
+        let (h, s) = parse_summary("## Fixed the docs\nThe README is current.\nNothing left.").unwrap();
+        assert_eq!((h.as_str(), s.as_str()), ("Fixed the docs", "The README is current. Nothing left."));
+        // No headline: the summary's first sentence.
+        let (h, _) = parse_summary("{\"summary\": \"Split the parser. Then tests.\"}").unwrap();
+        assert_eq!(h, "Split the parser.");
+        let (h, _) = parse_summary(&format!("{{\"headline\": \"{}\", \"summary\": \"x\"}}", "w".repeat(300))).unwrap();
+        assert_eq!(h.chars().count(), crate::overview::summary::HEADLINE_CHARS + 1);
+        assert!(parse_summary("   \n").is_err());
+    }
+
+    #[tokio::test]
+    async fn summarize_with_asks_the_backend_and_parses() {
+        let cache = tempfile::tempdir().unwrap();
+        let backend = MockBackend::new(
+            "mock",
+            vec![
+                UnifiedStreamEvent::TextDelta("{\"headline\": \"Added the lexer\",".into()),
+                UnifiedStreamEvent::TextDelta(" \"summary\": \"Done.\"}".into()),
+                UnifiedStreamEvent::Done(StopReason::EndTurn),
+            ],
+        );
+        let job = crate::overview::SummaryJob {
+            card_key: PathBuf::from("/p"),
+            id: "c1/t1".into(),
+            content_key: "1:t1".into(),
+            model: "claude:sonnet".into(),
+            end_ms: 0,
+            prompt: "summarise".into(),
+        };
+        let cwd = cache.path().join("overview");
+        let out = summarize_with(&backend, &job, &cwd).await.unwrap();
+        assert_eq!(out, ("Added the lexer".to_string(), "Done.".to_string()));
+        assert!(cwd.is_dir());
+    }
+
+    /// Live: one real call to the default model through its CLI, on a
+    /// synthetic segment. `cargo test -p gaviero-core --lib live_default_model -- --ignored`.
+    #[tokio::test]
+    #[ignore = "calls the real claude:sonnet through the Claude CLI"]
+    async fn live_default_model_writes_a_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let store = SummaryStore::at(cache.path().to_path_buf());
+        let now = now_ms();
+        write_history(dir.path(), &project(now));
+        let (_, jobs) = plan(&store, dir.path(), now, false);
+        let job = jobs.iter().find(|j| j.id == "c1/a1").unwrap();
+        let (headline, summary) = crate::overview::summary::summarize(job, store.dir()).await.unwrap();
+        eprintln!("headline: {headline}\nsummary: {summary}");
+        assert!(!headline.is_empty() && headline.chars().count() <= crate::overview::summary::HEADLINE_CHARS + 1);
+        assert!(!summary.is_empty());
+        // Nothing but the model's own scratch lands in the cache folder.
+        let names: Vec<String> = std::fs::read_dir(cache.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(names.iter().all(|n| n == ".gaviero"), "{names:?}");
+    }
+
+    #[test]
+    fn config_comes_from_the_project_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let gav = dir.path().join(".gaviero");
+        std::fs::create_dir_all(&gav).unwrap();
+        std::fs::write(
+            gav.join("settings.json"),
+            r#"{"overview": {"summary": {"enabled": false, "model": "codex:gpt-6.1-sol"}}}"#,
+        )
+        .unwrap();
+        let config = SummaryConfig::for_project(dir.path());
+        assert_eq!(config, SummaryConfig { enabled: false, model: "codex:gpt-6.1-sol".into() });
+        assert_eq!(SummaryConfig::default().model, "claude:sonnet");
+    }
 }

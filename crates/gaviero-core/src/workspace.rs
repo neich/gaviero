@@ -38,6 +38,13 @@ pub mod settings {
     /// ([`crate::write_claims`]). Default `true`; `false` = every change in
     /// every review, as before. Writers publish claims either way.
     pub const TURN_REVIEW_ATTRIBUTION: &str = "turnReview.attribution";
+    /// Let a model write the session host Overview's plain-language
+    /// summaries of a project's recent work ([`crate::overview::summary`]).
+    /// Default `true`; `false` = the cards keep the literal activity lines
+    /// and nothing from the project's HISTORY is sent to a model.
+    pub const OVERVIEW_SUMMARY_ENABLED: &str = "overview.summary.enabled";
+    /// `provider:model` that writes those summaries. Default `claude:sonnet`.
+    pub const OVERVIEW_SUMMARY_MODEL: &str = "overview.summary.model";
 
     // Agent / Claude settings
     pub const AGENT_MODEL: &str = "agent.model";
@@ -1648,6 +1655,10 @@ fn hardcoded_default(key: &str) -> serde_json::Value {
         settings::FILES_EXCLUDE => serde_json::json!({}),
         settings::TURN_REVIEW_INCLUDE_IGNORED => serde_json::json!([]),
         settings::TURN_REVIEW_ATTRIBUTION => serde_json::json!(true),
+        settings::OVERVIEW_SUMMARY_ENABLED => serde_json::json!(true),
+        settings::OVERVIEW_SUMMARY_MODEL => {
+            serde_json::json!(crate::overview::DEFAULT_SUMMARY_MODEL)
+        }
         settings::FILE_TREE_WIDTH => serde_json::json!(30),
         settings::SIDE_PANEL_WIDTH => serde_json::json!(40),
         settings::TERMINAL_SPLIT_PERCENT => serde_json::json!(30),
