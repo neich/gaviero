@@ -423,13 +423,33 @@ fn sync_editor<'a>(app: &mut App, paths: impl IntoIterator<Item = &'a std::path:
     );
 }
 
+/// Keep file `idx` and bring an open buffer of it up to the agent's version.
 fn accept_file(app: &mut App, idx: usize) {
-    if let Some(key) = active_review(app)
-        .and_then(|r| r.set.files.get(idx))
-        .map(FileChange::key)
-    {
-        record_decision(app, key, FileDecision::Keep);
+    if let Some(path) = keep_one(app, idx) {
+        sync_accepted(app, std::iter::once(path.as_path()));
     }
+}
+
+/// Record a keep for file `idx`. Returns its path; the caller syncs the
+/// editor (once, for a bulk accept).
+fn keep_one(app: &mut App, idx: usize) -> Option<std::path::PathBuf> {
+    let (key, path) = active_review(app)
+        .and_then(|r| r.set.files.get(idx))
+        .map(|c| (c.key(), c.path.clone()))?;
+    record_decision(app, key, FileDecision::Keep);
+    Some(path)
+}
+
+/// An accepted file is already on disk, and the file watcher has usually put
+/// an open buffer in step with it. The review does not count on that: it knows
+/// exactly which files the turn changed, so accepting syncs them itself (a
+/// buffer with unsaved edits gets the DISK CONFLICT question).
+fn sync_accepted<'a>(app: &mut App, paths: impl IntoIterator<Item = &'a std::path::Path>) {
+    super::agent_writes::reconcile_agent_writes(
+        app,
+        paths,
+        super::agent_writes::WriteOrigin::AcceptedTurn,
+    );
 }
 
 /// A decision is final once taken: a reject is already on disk, so flipping
@@ -500,9 +520,11 @@ fn decide_rest(app: &mut App, reject: bool, interactive: bool) -> Result<(), Str
         .map(|(i, _)| i)
         .collect();
     if !reject {
-        for idx in undecided {
-            accept_file(app, idx);
-        }
+        let kept: Vec<std::path::PathBuf> = undecided
+            .into_iter()
+            .filter_map(|idx| keep_one(app, idx))
+            .collect();
+        sync_accepted(app, kept.iter().map(std::path::PathBuf::as_path));
         advance_or_finish(app);
         return Ok(());
     }
@@ -1569,6 +1591,73 @@ mod tests {
         f.app.turn_capture.flush();
         let archived = f.app.turn_capture.recent_reviewed();
         assert_eq!(archived[0].resolved.len(), 2);
+    }
+
+    /// The text of the editable (non-diff) tab of `path`.
+    fn buffer_text(app: &App, path: &std::path::Path) -> Option<String> {
+        app.buffers
+            .iter()
+            .find(|b| {
+                b.diff_view.is_none()
+                    && b.path
+                        .as_deref()
+                        .is_some_and(|p| Buffer::paths_refer_to_same_file(p, path))
+            })
+            .map(|b| b.text.to_string())
+    }
+
+    /// Accepting brings an open buffer up to the agent's version. No watcher
+    /// runs here, so only the review can do it: for `a`, for `A`, and for the
+    /// file's editable tab even when the file's diff tab comes first in the
+    /// tab list.
+    #[test]
+    fn accepting_reloads_open_buffers_with_the_agents_version() {
+        let mut f = Fixture::new();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            f.write(name, &format!("{name} before\n"));
+        }
+        let [a, b, c] = ["a.txt", "b.txt", "c.txt"].map(|n| f.root().join(n));
+        for path in [&a, &b, &c] {
+            f.app.open_file(path);
+        }
+        f.turn("t1", |f| {
+            for name in ["a.txt", "b.txt", "c.txt"] {
+                f.write(name, &format!("{name} after\n"));
+            }
+        });
+        assert_eq!(
+            buffer_text(&f.app, &a).as_deref(),
+            Some("a.txt before\n"),
+            "nothing synced the buffer during the turn"
+        );
+        // b.txt's diff tab, moved ahead of its editable tab (as when the diff
+        // was opened before the file).
+        f.select("b.txt");
+        handle_turn_review_action(&mut f.app, &Action::Enter);
+        let diff = f.app.buffers.pop().expect("diff tab");
+        assert!(diff.diff_view.is_some());
+        let diff_text = diff.text.to_string();
+        f.app.buffers.insert(0, diff);
+
+        f.select("a.txt");
+        f.key('a');
+        assert_eq!(buffer_text(&f.app, &a).as_deref(), Some("a.txt after\n"));
+        assert!(conv_has_pending_review(&f.app, &f.conv()));
+
+        f.key('A');
+        assert!(!conv_has_pending_review(&f.app, &f.conv()));
+        assert_eq!(buffer_text(&f.app, &b).as_deref(), Some("b.txt after\n"));
+        assert_eq!(buffer_text(&f.app, &c).as_deref(), Some("c.txt after\n"));
+        assert!(
+            f.app.buffers.iter().all(|buf| !buf.modified),
+            "a reload leaves the buffer clean"
+        );
+        assert!(f.app.buffers[0].diff_view.is_some());
+        assert_eq!(
+            f.app.buffers[0].text.to_string(),
+            diff_text,
+            "the diff tab keeps its diff"
+        );
     }
 
     #[test]

@@ -196,14 +196,10 @@ pub struct Buffer {
     /// gutter, the scroll bounds — reaches it through `&self` on the render
     /// path, and the TUI is single-threaded by construction.
     fold_cache: RefCell<Option<FoldMap>>,
-    /// Last known on-disk content for this buffer (after open, save, or reload).
-    /// Used to ignore file-watcher noise from the editor's own writes.
+    /// The disk version this buffer is based on: what it last loaded or saved,
+    /// or a version the user chose to keep their unsaved edits over. A disk
+    /// report of these bytes is nothing new (`app/agent_writes.rs`).
     disk_snapshot: Option<String>,
-    /// Set after a successful save; suppresses spurious watcher events while
-    /// the kernel / sync layer finishes flushing the write.
-    last_self_write: Option<std::time::Instant>,
-    /// When this buffer last loaded content from disk (open or reload).
-    opened_at: std::time::Instant,
 }
 
 impl Buffer {
@@ -244,8 +240,6 @@ impl Buffer {
             folded: BTreeSet::new(),
             fold_cache: RefCell::new(None),
             disk_snapshot: None,
-            last_self_write: None,
-            opened_at: std::time::Instant::now(),
         }
     }
 
@@ -269,41 +263,18 @@ impl Buffer {
         gaviero_core::util::fs::canonicalize_simplified(path).unwrap_or_else(|_| path.to_path_buf())
     }
 
-    /// Record that the buffer now matches what is on disk.
+    /// Record `content` as the disk version this buffer is based on: the
+    /// buffer holds it, or the user chose to keep their unsaved edits over it.
     pub fn note_disk_sync(&mut self, content: impl Into<String>) {
         self.disk_snapshot = Some(content.into());
-        self.last_self_write = None;
     }
 
-    /// Record a successful save so we can ignore the watcher echo.
-    pub fn note_self_save(&mut self, content: impl Into<String>) {
-        self.disk_snapshot = Some(content.into());
-        self.last_self_write = Some(std::time::Instant::now());
-    }
-
-    /// Whether a file-watcher event should be ignored for this buffer.
-    pub fn should_ignore_external_change(&self, disk_content: &str) -> bool {
-        if self
-            .disk_snapshot
+    /// Whether `disk_content` is the disk version this buffer is based on —
+    /// the file has not changed since, whatever the watcher says.
+    pub fn disk_matches_snapshot(&self, disk_content: &str) -> bool {
+        self.disk_snapshot
             .as_deref()
             .is_some_and(|snap| snap == disk_content)
-        {
-            return true;
-        }
-        if self.text == disk_content {
-            return true;
-        }
-        if let Some(wrote_at) = self.last_self_write
-            && wrote_at.elapsed() < std::time::Duration::from_secs(2)
-        {
-            return true;
-        }
-        false
-    }
-
-    /// Ignore watcher noise immediately after a buffer was opened/reloaded.
-    pub fn should_suppress_post_open_watch(&self) -> bool {
-        self.opened_at.elapsed() < std::time::Duration::from_secs(3)
     }
 
     /// Open a file from disk.
@@ -365,8 +336,6 @@ impl Buffer {
             folded: BTreeSet::new(),
             fold_cache: RefCell::new(None),
             disk_snapshot: Some(content.clone()),
-            last_self_write: None,
-            opened_at: std::time::Instant::now(),
         })
     }
 
@@ -447,8 +416,6 @@ impl Buffer {
             folded: BTreeSet::new(),
             fold_cache: RefCell::new(None),
             disk_snapshot: None,
-            last_self_write: None,
-            opened_at: std::time::Instant::now(),
         })
     }
 
@@ -1547,7 +1514,6 @@ impl Buffer {
         self.text = Rope::from_str(&content);
         self.modified = false;
         self.note_disk_sync(&content);
-        self.opened_at = std::time::Instant::now();
         self.undo_stack.clear();
         self.redo_stack.clear();
         // Full reparse from scratch (not incremental) since the content was replaced entirely
@@ -1584,7 +1550,7 @@ impl Buffer {
             );
         }
         self.modified = false;
-        self.note_self_save(&on_disk);
+        self.note_disk_sync(on_disk);
         Ok(())
     }
 
@@ -3971,34 +3937,25 @@ mod tests {
     }
 
     #[test]
-    fn should_ignore_external_change_when_disk_matches_snapshot() {
-        let mut buf = Buffer::empty();
-        buf.text = Rope::from_str("hello\n");
-        buf.note_disk_sync("hello\n");
-        assert!(buf.should_ignore_external_change("hello\n"));
-    }
+    fn the_disk_snapshot_follows_open_save_and_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snap.txt");
+        std::fs::write(&path, "v1\n").unwrap();
 
-    #[test]
-    fn should_ignore_external_change_when_buffer_matches_disk() {
-        let mut buf = Buffer::empty();
-        buf.text = Rope::from_str("hello\n");
-        assert!(buf.should_ignore_external_change("hello\n"));
-    }
+        let mut buf = Buffer::open(&path).unwrap();
+        assert!(buf.disk_matches_snapshot("v1\n"), "open");
+        assert!(!buf.disk_matches_snapshot("v2\n"));
 
-    #[test]
-    fn should_ignore_external_change_immediately_after_self_save() {
-        let mut buf = Buffer::empty();
-        buf.text = Rope::from_str("hello\n");
-        buf.note_self_save("hello\n");
-        assert!(buf.should_ignore_external_change("other\n"));
-    }
+        buf.text = Rope::from_str("v2\n");
+        buf.modified = true;
+        assert!(buf.disk_matches_snapshot("v1\n"), "unsaved edits do not move it");
+        buf.save().unwrap();
+        assert!(buf.disk_matches_snapshot("v2\n"), "save");
 
-    #[test]
-    fn should_not_ignore_external_change_when_disk_differs() {
-        let mut buf = Buffer::empty();
-        buf.text = Rope::from_str("hello\n");
-        buf.note_disk_sync("hello\n");
-        assert!(!buf.should_ignore_external_change("world\n"));
+        std::fs::write(&path, "v3\n").unwrap();
+        buf.reload().unwrap();
+        assert!(buf.disk_matches_snapshot("v3\n"), "reload");
+        assert!(!Buffer::empty().disk_matches_snapshot(""), "no file, no snapshot");
     }
 
     #[test]
@@ -4037,15 +3994,6 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o7777, 0o755);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "#!/bin/sh\necho hi\n");
-    }
-
-    #[test]
-    fn should_suppress_post_open_watch_immediately_after_open() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fresh.txt");
-        std::fs::write(&path, "hi\n").unwrap();
-        let buf = Buffer::open(&path).unwrap();
-        assert!(buf.should_suppress_post_open_watch());
     }
 
     #[test]

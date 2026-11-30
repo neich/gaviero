@@ -235,6 +235,18 @@ pub(crate) struct SyntaxErrorDialog {
     pub errors: Vec<gaviero_core::tree_sitter::SyntaxError>,
 }
 
+/// DISK CONFLICT: open buffers whose file changed on disk while they held
+/// unsaved edits, each waiting for the user to pick the version the buffer
+/// keeps (`app/agent_writes.rs`). Open while `paths` is non-empty.
+#[derive(Debug, Clone)]
+pub(crate) struct DiskConflictDialog {
+    /// The buffers' own paths, in arrival order; the first is the one asked.
+    pub paths: Vec<PathBuf>,
+    /// When the dialog appeared. It is not asked for, so it can land while
+    /// the user types: keys are ignored until `agent_writes::SETTLE` passes.
+    pub opened_at: std::time::Instant,
+}
+
 #[derive(Debug, Clone)]
 pub enum TreeDialogKind {
     NewFile,
