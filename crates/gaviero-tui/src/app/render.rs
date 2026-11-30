@@ -41,6 +41,7 @@ pub(super) fn render(app: &mut App, frame: &mut Frame) {
         if fs_panel == Focus::Editor
             && app.settings_error_dialog.is_none()
             && app.syntax_error_dialog.is_none()
+            && app.disk_conflict.is_none()
         {
             app.update_cursor_position(frame, app.layout.editor_area);
         }
@@ -70,6 +71,7 @@ pub(super) fn render(app: &mut App, frame: &mut Frame) {
             super::nav::render_picker(app, frame, size);
         }
         render_new_build_popup(app, frame, size);
+        render_disk_conflict_dialog(app, frame, size);
         return;
     }
 
@@ -208,7 +210,10 @@ pub(super) fn render(app: &mut App, frame: &mut Frame) {
     }
 
     app.render_status_bar(frame, status_area);
-    if app.settings_error_dialog.is_none() && app.syntax_error_dialog.is_none() {
+    if app.settings_error_dialog.is_none()
+        && app.syntax_error_dialog.is_none()
+        && app.disk_conflict.is_none()
+    {
         app.update_cursor_position(frame, app.layout.editor_area);
     }
 
@@ -235,6 +240,7 @@ pub(super) fn render(app: &mut App, frame: &mut Frame) {
         super::nav::render_picker(app, frame, size);
     }
     render_new_build_popup(app, frame, size);
+    render_disk_conflict_dialog(app, frame, size);
 }
 
 pub(super) fn render_fullscreen(app: &mut App, frame: &mut Frame, area: Rect, panel: Focus) {
@@ -779,11 +785,14 @@ fn editor_status_key_hints(app: &App, buf: &crate::editor::buffer::Buffer) -> St
 }
 
 fn preview_hover_status(href: &str) -> String {
-    use crate::editor::markdown::{MarkdownLinkTarget, classify_markdown_link};
+    use crate::editor::markdown::{MarkdownLinkTarget, classify_markdown_link, line_fragment};
     match classify_markdown_link(href) {
         Some(MarkdownLinkTarget::External(url)) => format!("Click to open in browser  {url}"),
         Some(MarkdownLinkTarget::Local { path, fragment }) => match fragment {
-            Some(frag) => format!("Click to open  {}  #{frag}", path.display()),
+            Some(frag) => match line_fragment(&frag) {
+                Some(line) => format!("Click to open in editor  {}:{}", path.display(), line + 1),
+                None => format!("Click to open  {}  #{frag}", path.display()),
+            },
             None => format!("Click to open in editor  {}", path.display()),
         },
         Some(MarkdownLinkTarget::Fragment(frag)) => format!("Click to jump to  #{frag}"),
@@ -2014,6 +2023,83 @@ pub(super) fn render_syntax_error_dialog(app: &App, frame: &mut Frame, area: Rec
         title_style,
         hint_style,
     );
+}
+
+/// Render the DISK CONFLICT question (`app/agent_writes.rs`): the file on
+/// screen changed on disk while its buffer holds unsaved edits. On top of
+/// every other dialog, since it owns the keyboard first.
+pub(super) fn render_disk_conflict_dialog(app: &App, frame: &mut Frame, area: Rect) {
+    let Some(dialog) = &app.disk_conflict else {
+        return;
+    };
+    let Some(path) = dialog.paths.first() else {
+        return;
+    };
+    let lines = disk_conflict_dialog_lines(
+        &super::agent_writes::conflict_display_path(app, path),
+        dialog.paths.len(),
+        area,
+    );
+    let bg_style = Style::default().fg(theme::TEXT_BRIGHT).bg(theme::INPUT_BG);
+    let title_style = Style::default()
+        .fg(theme::FOCUS_BORDER)
+        .bg(theme::INPUT_BG)
+        .add_modifier(Modifier::BOLD);
+    let hint_style = Style::default().fg(theme::TEXT_DIM).bg(theme::INPUT_BG);
+    draw_modal_box(
+        frame,
+        area,
+        &lines,
+        DISK_CONFLICT_TITLE,
+        bg_style,
+        title_style,
+        hint_style,
+    );
+}
+
+const DISK_CONFLICT_TITLE: &str = "Changed on disk";
+
+/// The DISK CONFLICT dialog's text for `shown` (one of `waiting` files),
+/// fitted to `area` the way the syntax modal is.
+fn disk_conflict_dialog_lines(shown: &str, waiting: usize, area: Rect) -> Vec<String> {
+    // `draw_modal_box` needs two border columns plus four columns of margin.
+    let width = (area.width as usize).saturating_sub(8).min(80);
+    let max_lines = (area.height as usize).saturating_sub(2).max(1);
+    let title = if waiting > 1 {
+        format!("{DISK_CONFLICT_TITLE} (1 of {waiting}): {shown}")
+    } else {
+        format!("{DISK_CONFLICT_TITLE}: {shown}")
+    };
+    let mut keys = vec![
+        "[d] Load the disk version — discards your unsaved edits".to_string(),
+        "[k / Esc] Keep your edits — saving overwrites the disk version".to_string(),
+    ];
+    if waiting > 1 {
+        keys.push(format!("[D / K] The same for all {waiting} files"));
+    }
+
+    let mut lines = vec![String::new()];
+    lines.extend(wrap_modal_text(&title, width));
+    lines.push(String::new());
+    lines.extend(wrap_modal_text(
+        "This file changed on disk while the editor holds unsaved edits to it. \
+         Which version should the buffer keep?",
+        width,
+    ));
+    lines.push(String::new());
+    for key in &keys {
+        lines.extend(wrap_modal_text(key, width));
+    }
+    lines.push(String::new());
+    if lines.len() > max_lines {
+        // Too short for the explanation: the title and the keys still fit.
+        let mut compact = vec![String::new()];
+        compact.extend(wrap_modal_text(&title, width));
+        compact.extend(wrap_modal_text("[d] Disk version   [k / Esc] Keep edits", width));
+        compact.truncate(max_lines);
+        return compact;
+    }
+    lines
 }
 
 /// Render the "new version installed, restart manually" popup
