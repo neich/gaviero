@@ -72,6 +72,8 @@ pub(crate) enum HostEvent {
     Overview(Box<gaviero_core::overview::Board>),
     /// A project recap the Overview asked for (`s`).
     OverviewRecap(Box<gaviero_core::overview::Recap>),
+    /// A project's summary from the Overview's summary thread.
+    OverviewSummary(Box<gaviero_core::overview::ProjectSummary>),
 }
 
 /// What `gaviero --sessions` was asked to open.
@@ -229,6 +231,10 @@ pub(crate) struct Host {
     note: Option<(PathBuf, rename::RenameDialog)>,
     /// Requests to the Overview's refresh thread.
     overview_tx: Option<std::sync::mpsc::Sender<overview::OverviewRequest>>,
+    /// The Overview's summary thread.
+    summary_tx: Option<std::sync::mpsc::Sender<overview::SummaryRequest>>,
+    /// Whether the summary thread was last told the Overview is on screen.
+    summary_visible: bool,
 }
 
 /// The time mouse reporting stays off so the outer terminal can take
@@ -307,6 +313,8 @@ impl Host {
             overview: overview::OverviewTab::default(),
             note: None,
             overview_tx: None,
+            summary_tx: None,
+            summary_visible: false,
         }
     }
 
@@ -316,8 +324,23 @@ impl Host {
             self.state.overview_since = Some(gaviero_core::instance_status::now_ms());
             self.save_state();
         }
-        self.overview_tx = overview::spawn_refresh(self.tx.clone());
+        self.summary_tx = overview::spawn_summarizer(self.tx.clone());
+        self.overview_tx = overview::spawn_refresh(self.tx.clone(), self.summary_tx.clone());
         self.refresh_overview();
+        self.sync_summary_visible();
+    }
+
+    /// Tell the summary thread when the Overview comes on or leaves the
+    /// screen: model calls run only while it is shown.
+    fn sync_summary_visible(&mut self) {
+        let visible = self.place() == overview::Place::Overview;
+        if visible == self.summary_visible {
+            return;
+        }
+        self.summary_visible = visible;
+        if let Some(tx) = &self.summary_tx {
+            let _ = tx.send(overview::SummaryRequest::Visible(visible));
+        }
     }
 
     /// Ask the refresh thread for a new board with the host's current
@@ -348,16 +371,29 @@ impl Host {
         }));
     }
 
-    /// Ask the refresh thread for the open recap view's project recap.
-    fn request_recap(&mut self) {
-        let (Some(tx), Some(view)) = (&self.overview_tx, &self.overview.recap) else {
+    /// Ask the refresh thread for the open summary view's project recap,
+    /// and the summary thread to put that project first (`force`: retry
+    /// its failed summaries now).
+    fn request_recap(&mut self, force: bool) {
+        let Some(view) = &self.overview.recap else {
             return;
         };
-        let _ = tx.send(overview::OverviewRequest::Recap {
-            key: view.key.clone(),
-            name: view.name.clone(),
-            state_root: view.state_root.clone(),
-        });
+        if let Some(tx) = &self.overview_tx {
+            let _ = tx.send(overview::OverviewRequest::Recap {
+                key: view.key.clone(),
+                name: view.name.clone(),
+                state_root: view.state_root.clone(),
+            });
+        }
+        if let Some(tx) = &self.summary_tx {
+            let _ = tx.send(overview::SummaryRequest::Project {
+                key: view.key.clone(),
+                name: view.name.clone(),
+                state_root: view.state_root.clone(),
+                focus: true,
+                force,
+            });
+        }
     }
 
     /// Where the user is on the tab bar.
@@ -421,7 +457,8 @@ impl Host {
             overview::OverviewAction::None => {}
             overview::OverviewAction::Jump => self.overview_enter(),
             overview::OverviewAction::Refresh => self.refresh_overview(),
-            overview::OverviewAction::Recap => self.request_recap(),
+            overview::OverviewAction::Recap => self.request_recap(false),
+            overview::OverviewAction::RecapRebuild => self.request_recap(true),
             overview::OverviewAction::Dismiss => {
                 let Some(need) = self.overview.selected_need().cloned() else {
                     return;
@@ -941,8 +978,14 @@ impl Host {
                 self.overview.clamp_recap_scroll(self.cols, self.session_rows());
                 self.dirty = true;
             }
+            HostEvent::OverviewSummary(summary) => {
+                self.overview.set_summary(*summary);
+                self.overview.clamp_recap_scroll(self.cols, self.session_rows());
+                self.dirty = true;
+            }
         }
         self.sync_focus();
+        self.sync_summary_visible();
     }
 
     /// After every event, whatever changed the current tab (a switch, a

@@ -21,13 +21,20 @@
 //! failed or interrupted runs, and turns or runs that finished after the
 //! host's seen mark for the item; oldest first.
 //!
-//! **Recap** ([`build_recap`]), on demand for one card: per conversation,
-//! the turns since its last `/reset`, with decisions, notes, open questions
-//! and what the newest response says is left.
+//! **Recap** ([`build_recap`]), on demand for one card: the project's recent
+//! segments — the latest stretch of work since a `/reset`, plus up to four
+//! earlier ones from the 48 h before it, from any conversation — with each
+//! segment's turns, decisions, notes, open questions and what the newest
+//! response says is left. Deterministic.
+//!
+//! **Summary** ([`summary`]): the same segments in plain language, written
+//! by a model (`overview.summary.model`, default `claude:sonnet`) and cached
+//! machine-locally per segment.
 
 mod build;
 mod history_tail;
 mod recap;
+pub mod summary;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -37,8 +44,12 @@ use anyhow::{Context, Result};
 pub use build::OverviewCache;
 pub use history_tail::{HistoryTail, TAIL_BYTES, TurnDigest};
 pub use recap::{
-    ConvRecap, RECAP_MAX_CONVS, RECAP_MAX_ITEMS, RECAP_MAX_TURNS, RECAP_TAIL_BYTES, Recap,
-    ResponseDigest, TurnRecap, build_recap, response_digest,
+    RECAP_MAX_ITEMS, RECAP_MAX_SEGMENTS, RECAP_MAX_TURNS, RECAP_TAIL_BYTES, Recap,
+    ResponseDigest, SEGMENT_LOOKBACK_MS, SegmentRecap, TurnRecap, build_recap, response_digest,
+};
+pub use summary::{
+    DEFAULT_SUMMARY_MODEL, ProjectSummary, SegmentSummary, SummaryConfig, SummaryItem,
+    SummaryJob, SummaryState, SummaryStore,
 };
 
 use crate::instance_status::{InstanceStatus, Liveness, SwarmStatus};

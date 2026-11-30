@@ -38,7 +38,21 @@ pub struct Pty {
     raw: Arc<Mutex<Vec<u8>>>,
     child: Box<dyn Child + Send + Sync>,
     _master: Box<dyn MasterPty + Send>,
+    /// Holds the machine-wide folders this child was pointed at.
+    _machine: tempfile::TempDir,
 }
+
+/// The machine-wide folders a gaviero reads besides its own state: TUI
+/// beacons, `gaviero-cli` run records, the Overview's summary cache, write
+/// claims. Every child gets private ones unless the test sets its own, so
+/// a test host never shows (or summarises with a model) this machine's
+/// real projects.
+const MACHINE_DIRS: &[&str] = &[
+    "GAVIERO_STATUS_DIR",
+    "GAVIERO_CLI_RUNS_DIR",
+    "GAVIERO_OVERVIEW_DIR",
+    "GAVIERO_CLAIMS_DIR",
+];
 
 /// Which terminal queries the test terminal answers, beyond the cursor
 /// position (DSR), which it always answers.
@@ -97,6 +111,12 @@ impl Pty {
         let mut cmd = CommandBuilder::new(exe);
         for arg in args {
             cmd.arg(arg);
+        }
+        let machine = tempfile::tempdir().expect("machine dirs");
+        for key in MACHINE_DIRS {
+            if !envs.iter().any(|(k, _)| k == key) {
+                cmd.env(key, machine.path().join(key.to_lowercase()));
+            }
         }
         for (key, value) in envs {
             cmd.env(key, value);
@@ -157,6 +177,7 @@ impl Pty {
             raw,
             child,
             _master: pair.master,
+            _machine: machine,
         }
     }
 

@@ -10,12 +10,22 @@
 //! drawing ([`render`]) only reads it. Navigation, jumps and seen marks are
 //! pure functions here so the host's glue stays thin.
 //!
-//! `s` opens the recap view of the selected row's project: core's
-//! `overview::Recap` (the turns since each conversation's last `/reset`,
-//! decisions, open questions, next steps), built once by the same thread
-//! when asked and delivered as `HostEvent::OverviewRecap`.
+//! **Summaries.** A card shows its project's recent work in plain language:
+//! one line per segment — the latest stretch of work since a `/reset`, plus
+//! up to four earlier ones from the 48 h before it, from any conversation —
+//! each naming its conversation, merged with the swarm and CLI runs of that
+//! window. A model writes them (core `overview::summary`, default
+//! `claude:sonnet`) on a thread of their own ([`spawn_summarizer`]), only
+//! while the Overview is on screen, once per segment and new turns; each
+//! arrives as `HostEvent::OverviewSummary`. Until then, and when a project
+//! turns them off, the card keeps its literal activity lines.
+//!
+//! `s` opens the summary view of the selected row's project: each segment's
+//! summary, with core's `overview::Recap` details for it (turns, decisions,
+//! open questions, next steps) folded under Space, built once by the board
+//! thread when asked and delivered as `HostEvent::OverviewRecap`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
@@ -23,8 +33,9 @@ use std::time::Duration;
 use chrono::TimeZone;
 use gaviero_core::history::TurnStatus;
 use gaviero_core::overview::{
-    ActivityKind, ActivityLine, Board, ConvRecap, NeedsKind, NeedsYou, OverviewCache,
-    OverviewInputs, ProjectCard, Recap, WINDOW_MS,
+    ActivityKind, ActivityLine, Board, NeedsKind, NeedsYou, OverviewCache, OverviewInputs,
+    ProjectCard, ProjectSummary, Recap, SegmentRecap, SummaryConfig, SummaryItem, SummaryJob,
+    SummaryState, SummaryStore, WINDOW_MS,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -111,9 +122,9 @@ pub(crate) enum OverviewKey {
     Dismiss,
     Note,
     Refresh,
-    /// `s`: open (or close) the recap view.
+    /// `s`: open (or close) the summary view.
     Recap,
-    /// Esc: leave the recap view.
+    /// Esc: leave the summary view.
     Back,
 }
 
@@ -125,14 +136,18 @@ pub(crate) enum OverviewAction {
     Dismiss,
     Note,
     Refresh,
-    /// Ask the refresh thread for the open recap view's recap.
+    /// The summary view opened: ask for its recap, and put its project's
+    /// summaries first.
     Recap,
+    /// `r` in the summary view: rebuild its recap and retry failed
+    /// summaries now.
+    RecapRebuild,
 }
 
 /// Lines a page key scrolls the recap view by.
 const RECAP_PAGE: usize = 10;
 
-/// The recap of one project, while its view is open.
+/// The summary view of one project, while it is open.
 #[derive(Debug)]
 pub(crate) struct RecapView {
     pub key: PathBuf,
@@ -142,6 +157,11 @@ pub(crate) struct RecapView {
     pub recap: Option<Recap>,
     /// First drawn line; clamped when drawn.
     pub scroll: usize,
+    /// Space: each segment's turns, decisions and next steps are shown.
+    pub details: bool,
+    /// The card's swarm and CLI runs when the view opened; those inside the
+    /// segments' window are listed.
+    pub runs: Vec<ActivityLine>,
 }
 
 /// One selectable row.
@@ -165,8 +185,10 @@ pub(crate) struct OverviewTab {
     pub selected: usize,
     /// Expanded cards, by key.
     pub expanded: Vec<PathBuf>,
-    /// The recap view, while open: drawn instead of the board.
+    /// The summary view, while open: drawn instead of the board.
     pub recap: Option<RecapView>,
+    /// Each project's latest summary, by card key.
+    pub summaries: HashMap<PathBuf, ProjectSummary>,
 }
 
 impl OverviewTab {
@@ -175,6 +197,11 @@ impl OverviewTab {
         if let Some(view) = self.recap.as_mut().filter(|v| v.key == recap.card_key) {
             view.recap = Some(recap);
         }
+    }
+
+    /// A project's newest summary.
+    pub(crate) fn set_summary(&mut self, summary: ProjectSummary) {
+        self.summaries.insert(summary.card_key.clone(), summary);
     }
 
     /// Enter while the recap view is open: the project it shows — its card
@@ -205,9 +232,10 @@ impl OverviewTab {
             OverviewKey::Top => view.scroll = 0,
             OverviewKey::Bottom => view.scroll = usize::MAX,
             OverviewKey::Back | OverviewKey::Recap => self.recap = None,
-            OverviewKey::Refresh => return OverviewAction::Recap,
+            OverviewKey::Refresh => return OverviewAction::RecapRebuild,
             OverviewKey::Enter => return OverviewAction::Jump,
-            OverviewKey::Expand | OverviewKey::Dismiss | OverviewKey::Note => {}
+            OverviewKey::Expand => view.details = !view.details,
+            OverviewKey::Dismiss | OverviewKey::Note => {}
         }
         OverviewAction::None
     }
@@ -311,6 +339,13 @@ impl OverviewTab {
                     state_root: card.state_root.clone(),
                     recap: None,
                     scroll: 0,
+                    details: false,
+                    runs: card
+                        .activity
+                        .iter()
+                        .filter(|a| a.kind != ActivityKind::Turn)
+                        .cloned()
+                        .collect(),
                 });
                 return OverviewAction::Recap;
             }
@@ -475,9 +510,11 @@ pub(crate) enum OverviewRequest {
 /// The board-building thread: rebuilds on every board request and every
 /// [`REFRESH_EVERY`], with the last request's inputs, and sends each board
 /// to the host loop; builds a recap on each recap request, without a board.
-/// Stops when the host drops its sender.
+/// After a board, every card whose chat activity moved is handed to the
+/// summary thread (`summaries`). Stops when the host drops its sender.
 pub(crate) fn spawn_refresh(
     tx: UnboundedSender<super::HostEvent>,
+    summaries: Option<std_mpsc::Sender<SummaryRequest>>,
 ) -> Option<std_mpsc::Sender<OverviewRequest>> {
     let (req_tx, req_rx) = std_mpsc::channel::<OverviewRequest>();
     std::thread::Builder::new()
@@ -487,6 +524,7 @@ pub(crate) fn spawn_refresh(
             let mut last = RefreshRequest::default();
             let status_dir = gaviero_core::instance_status::StatusDir::machine_default();
             let runs = gaviero_core::swarm::live_run::CliRunStore::machine_default();
+            let mut marks: HashMap<PathBuf, i64> = HashMap::new();
             loop {
                 let mut recaps: Vec<(PathBuf, String, PathBuf)> = Vec::new();
                 let mut board = true;
@@ -529,7 +567,245 @@ pub(crate) fn spawn_refresh(
                     seen_since_ms: last.seen_since_ms,
                 };
                 let board = cache.build(&inputs, now);
+                if let Some(summaries) = &summaries {
+                    for request in summary_requests(&board, &mut marks) {
+                        let _ = summaries.send(request);
+                    }
+                }
                 if tx.send(super::HostEvent::Overview(Box::new(board))).is_err() {
+                    return;
+                }
+            }
+        })
+        .ok()?;
+    Some(req_tx)
+}
+
+/// A card's chat activity mark: its newest turn's time. It moves when a
+/// turn starts or ends, so the summary is re-planned then and only then
+/// (a live card's `last_activity_ms` moves on every build).
+fn chat_mark(card: &ProjectCard) -> i64 {
+    card.activity
+        .iter()
+        .filter(|a| a.kind == ActivityKind::Turn)
+        .map(|a| a.at_ms)
+        .max()
+        .unwrap_or(0)
+}
+
+/// A summary request for every card first seen, or whose [`chat_mark`]
+/// moved since `marks`.
+fn summary_requests(board: &Board, marks: &mut HashMap<PathBuf, i64>) -> Vec<SummaryRequest> {
+    let mut out = Vec::new();
+    for card in &board.cards {
+        let mark = chat_mark(card);
+        if marks.get(&card.key) == Some(&mark) {
+            continue;
+        }
+        marks.insert(card.key.clone(), mark);
+        out.push(SummaryRequest::Project {
+            key: card.key.clone(),
+            name: card.name.clone(),
+            state_root: card.state_root.clone(),
+            focus: false,
+            force: false,
+        });
+    }
+    out
+}
+
+// ── Summaries ───────────────────────────────────────────────────
+
+/// What the summary thread is asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SummaryRequest {
+    /// Whether the Overview is on screen: model calls are made only while
+    /// it is.
+    Visible(bool),
+    /// Compare a project's segments with the cache, send its summary and
+    /// queue the model calls that are due. `focus`: its summary view is
+    /// open, so its calls go first. `force`: retry failed segments now.
+    Project {
+        key: PathBuf,
+        name: String,
+        state_root: PathBuf,
+        focus: bool,
+        force: bool,
+    },
+}
+
+/// The summary thread's state: which projects it knows, what is queued,
+/// and what it already tried.
+pub(crate) struct SummaryWorker {
+    store: SummaryStore,
+    visible: bool,
+    focus: Option<PathBuf>,
+    /// Card key → (name, state root).
+    projects: HashMap<PathBuf, (String, PathBuf)>,
+    queue: Vec<SummaryJob>,
+    /// (card, segment id, content key) already sent to the model by this
+    /// thread: never again unless forced, so a cache that cannot be written
+    /// cannot loop.
+    attempted: HashSet<(PathBuf, String, String)>,
+}
+
+impl SummaryWorker {
+    pub(crate) fn new(store: SummaryStore) -> Self {
+        Self {
+            store,
+            visible: false,
+            focus: None,
+            projects: HashMap::new(),
+            queue: Vec::new(),
+            attempted: HashSet::new(),
+        }
+    }
+
+    pub(crate) fn store(&self) -> &SummaryStore {
+        &self.store
+    }
+
+    /// A model call is due now.
+    pub(crate) fn can_run(&self) -> bool {
+        self.visible && !self.queue.is_empty()
+    }
+
+    /// Take one request; a project request returns its summary to show.
+    pub(crate) fn handle(&mut self, request: SummaryRequest, now_ms: i64) -> Option<ProjectSummary> {
+        match request {
+            SummaryRequest::Visible(visible) => {
+                self.visible = visible;
+                None
+            }
+            SummaryRequest::Project {
+                key,
+                name,
+                state_root,
+                focus,
+                force,
+            } => {
+                if focus {
+                    self.focus = Some(key.clone());
+                }
+                if force {
+                    self.attempted.retain(|(card, _, _)| *card != key);
+                }
+                self.projects.insert(key.clone(), (name, state_root));
+                self.plan(&key, force, now_ms)
+            }
+        }
+    }
+
+    fn plan(&mut self, key: &Path, force: bool, now_ms: i64) -> Option<ProjectSummary> {
+        let (name, state_root) = self.projects.get(key)?.clone();
+        let config = SummaryConfig::for_project(&state_root);
+        let (summary, jobs) = gaviero_core::overview::summary::plan_summary(
+            &self.store,
+            key,
+            &name,
+            &state_root,
+            &config,
+            now_ms,
+            force,
+        );
+        self.queue.retain(|j| j.card_key != key);
+        let attempted = &self.attempted;
+        self.queue.extend(jobs.into_iter().filter(|j| {
+            !attempted.contains(&(j.card_key.clone(), j.id.clone(), j.content_key.clone()))
+        }));
+        Some(summary)
+    }
+
+    /// The next model call, while the Overview is on screen: the focused
+    /// project's newest segment, else the newest segment of any project.
+    pub(crate) fn next_job(&mut self) -> Option<SummaryJob> {
+        if !self.visible {
+            return None;
+        }
+        let pick = self
+            .queue
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, j)| (Some(&j.card_key) == self.focus.as_ref(), j.end_ms))
+            .map(|(i, _)| i)?;
+        let job = self.queue.remove(pick);
+        self.attempted
+            .insert((job.card_key.clone(), job.id.clone(), job.content_key.clone()));
+        Some(job)
+    }
+
+    /// Store a call's result and return the project's summary afresh.
+    pub(crate) fn finish(
+        &mut self,
+        job: &SummaryJob,
+        result: Result<(String, String), String>,
+        now_ms: i64,
+    ) -> Option<ProjectSummary> {
+        if let Err(e) = gaviero_core::overview::summary::record_summary(&self.store, job, result, now_ms) {
+            tracing::warn!("overview summary cache: {e:#}");
+        }
+        self.plan(&job.card_key, false, now_ms)
+    }
+}
+
+/// The summary thread: plans each requested project against the cache and
+/// sends its summary at once (`HostEvent::OverviewSummary`); while the
+/// Overview is on screen, makes the queued model calls one at a time
+/// ([`SummaryWorker::next_job`]) and sends each project's summary again as
+/// its segments land. None when there is no data folder for the cache.
+/// Stops when every sender is dropped.
+pub(crate) fn spawn_summarizer(
+    tx: UnboundedSender<super::HostEvent>,
+) -> Option<std_mpsc::Sender<SummaryRequest>> {
+    let store = SummaryStore::machine_default()?;
+    let (req_tx, req_rx) = std_mpsc::channel::<SummaryRequest>();
+    std::thread::Builder::new()
+        .name("gaviero-overview-summary".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(runtime) => runtime,
+                Err(e) => {
+                    tracing::warn!("overview summaries: no runtime: {e}");
+                    return;
+                }
+            };
+            let mut worker = SummaryWorker::new(store);
+            let send = |summary: Option<ProjectSummary>| match summary {
+                Some(s) => tx.send(super::HostEvent::OverviewSummary(Box::new(s))).is_ok(),
+                None => true,
+            };
+            loop {
+                let first = if worker.can_run() {
+                    match req_rx.try_recv() {
+                        Ok(request) => Some(request),
+                        Err(std_mpsc::TryRecvError::Empty) => None,
+                        Err(std_mpsc::TryRecvError::Disconnected) => return,
+                    }
+                } else {
+                    match req_rx.recv() {
+                        Ok(request) => Some(request),
+                        Err(_) => return,
+                    }
+                };
+                let pending = first.into_iter().chain(std::iter::from_fn(|| req_rx.try_recv().ok()));
+                for request in pending.collect::<Vec<_>>() {
+                    let now = gaviero_core::instance_status::now_ms();
+                    if !send(worker.handle(request, now)) {
+                        return;
+                    }
+                }
+                let Some(job) = worker.next_job() else {
+                    continue;
+                };
+                let cwd = worker.store().dir().to_path_buf();
+                let result = runtime
+                    .block_on(gaviero_core::overview::summary::summarize(&job, &cwd))
+                    .map_err(|e| format!("{e:#}"));
+                if let Err(error) = &result {
+                    tracing::warn!(segment = %job.id, model = %job.model, "overview summary failed: {error}");
+                }
+                let now = gaviero_core::instance_status::now_ms();
+                if !send(worker.finish(&job, result, now)) {
                     return;
                 }
             }
@@ -601,7 +877,69 @@ fn activity_text(a: &ActivityLine) -> String {
     out
 }
 
-fn card_lines(card: &ProjectCard, row: usize, expanded: bool, now_ms: i64, out: &mut Vec<DrawLine>) {
+/// `14:05`, or `Sat 14:05` when `at_ms` is not on `day_of_ms`'s local date.
+fn clock_on(at_ms: i64, day_of_ms: i64) -> String {
+    let local = |ms: i64| chrono::Local.timestamp_millis_opt(ms).single();
+    match (local(at_ms), local(day_of_ms)) {
+        (Some(at), Some(day)) if at.date_naive() != day.date_naive() => at.format("%a %H:%M").to_string(),
+        _ => clock(at_ms),
+    }
+}
+
+/// A segment's time span: `14:05–15:30` today, `Sat 14:05–Sun 09:10`
+/// across days, one time when it starts and ends in the same minute.
+fn span(start_ms: i64, end_ms: i64, now_ms: i64) -> String {
+    let start = clock_on(start_ms, now_ms);
+    let end = clock_on(end_ms, start_ms);
+    if clock(start_ms) == clock(end_ms) && !end.contains(' ') {
+        start
+    } else {
+        format!("{start}–{end}")
+    }
+}
+
+/// A summary item's card line: what the model wrote, else (dim) the
+/// newest note or prompt with why there is no summary yet.
+fn summary_item_line(item: &SummaryItem, now_ms: i64) -> Segment {
+    let head = format!("    {} · '{}' — ", span(item.start_ms, item.end_ms, now_ms), item.title);
+    match &item.state {
+        SummaryState::Ready(s) => plain(format!("{head}{}", s.headline), Style::default().fg(TEXT)),
+        SummaryState::Outdated(s) => plain(format!("{head}{} ↻", s.headline), Style::default().fg(TEXT)),
+        SummaryState::Pending => plain(format!("{head}{} …", item.fallback), Style::default().fg(DIM)),
+        SummaryState::Failed(_) => {
+            plain(format!("{head}{} (no summary)", item.fallback), Style::default().fg(DIM))
+        }
+        SummaryState::Off => plain(format!("{head}{}", item.fallback), Style::default().fg(DIM)),
+    }
+}
+
+/// A card's lines from its summary, newest first: one per segment, and the
+/// card's swarm and CLI runs since the oldest segment began.
+fn summary_card_lines(card: &ProjectCard, summary: &ProjectSummary, now_ms: i64) -> Vec<Segment> {
+    let since = summary.since_ms().unwrap_or(i64::MAX);
+    let mut lines: Vec<(i64, Segment)> = summary
+        .items
+        .iter()
+        .map(|item| (item.end_ms, summary_item_line(item, now_ms)))
+        .collect();
+    lines.extend(
+        card.activity
+            .iter()
+            .filter(|a| a.kind != ActivityKind::Turn && a.at_ms >= since)
+            .map(|a| (a.at_ms, plain(format!("    {}", activity_text(a)), Style::default().fg(DIM)))),
+    );
+    lines.sort_by(|a, b| b.0.cmp(&a.0));
+    lines.into_iter().map(|(_, line)| line).collect()
+}
+
+fn card_lines(
+    card: &ProjectCard,
+    summary: Option<&ProjectSummary>,
+    row: usize,
+    expanded: bool,
+    now_ms: i64,
+    out: &mut Vec<DrawLine>,
+) {
     let live = &card.live;
     let mut head = vec![plain(format!("▸ {}", card.name), Style::default().fg(TEXT).add_modifier(Modifier::BOLD))];
     let mut state = |text: String, colour: Color| head.push(plain(format!("  {text}"), Style::default().fg(colour)));
@@ -636,9 +974,19 @@ fn card_lines(card: &ProjectCard, row: usize, expanded: bool, now_ms: i64, out: 
     }
     out.push(line(head, Some(row)));
 
-    let shown = if expanded { card.activity.len() } else { COLLAPSED_ACTIVITY };
-    for a in card.activity.iter().take(shown) {
-        out.push(line(vec![plain(format!("    {}", activity_text(a)), Style::default().fg(DIM))], Some(row)));
+    // The model's summary when the project has one, else the literal
+    // activity lines.
+    let body: Vec<Segment> = match summary.filter(|s| s.enabled && !s.items.is_empty()) {
+        Some(summary) => summary_card_lines(card, summary, now_ms),
+        None => card
+            .activity
+            .iter()
+            .map(|a| plain(format!("    {}", activity_text(a)), Style::default().fg(DIM)))
+            .collect(),
+    };
+    let shown = if expanded { body.len() } else { COLLAPSED_ACTIVITY };
+    for segment in body.into_iter().take(shown) {
+        out.push(line(vec![segment], Some(row)));
     }
     let standing = &card.standing;
     let stand = standing
@@ -712,7 +1060,7 @@ fn lines(tab: &OverviewTab, remote: &[RemoteTab]) -> Vec<DrawLine> {
     }
     for card in &board.cards {
         let expanded = tab.expanded.contains(&card.key);
-        card_lines(card, row, expanded, now, &mut out);
+        card_lines(card, tab.summaries.get(&card.key), row, expanded, now, &mut out);
         out.push(line(Vec::new(), None));
         row += 1;
     }
@@ -765,16 +1113,54 @@ fn files_text(files: usize, kept: usize, reverted: usize) -> Option<String> {
     Some(out)
 }
 
-fn conv_recap_lines(c: &ConvRecap, now_ms: i64, out: &mut Vec<RecapLine>) {
+/// What the model wrote about a segment, or why there is nothing yet.
+fn summary_paragraph(item: Option<&SummaryItem>, out: &mut Vec<RecapLine>) {
+    let text = Style::default().fg(TEXT);
+    let dim = Style::default().fg(DIM);
+    let Some(item) = item else {
+        return;
+    };
+    match &item.state {
+        SummaryState::Ready(s) | SummaryState::Outdated(s) => {
+            let body = if s.summary.is_empty() { &s.headline } else { &s.summary };
+            out.push(rl(3, "", body.clone(), text));
+            if matches!(item.state, SummaryState::Outdated(_)) {
+                out.push(rl(3, "↻ ", "newer turns are being summarised", dim));
+            }
+        }
+        SummaryState::Pending => {
+            let mut line = "being summarised".to_string();
+            if !item.fallback.is_empty() {
+                line.push_str(&format!(" — latest: {}", item.fallback));
+            }
+            out.push(rl(3, "… ", line, dim));
+        }
+        SummaryState::Failed(error) => {
+            out.push(rl(3, "! ", format!("no summary: {error} (r retries)"), Style::default().fg(AMBER)));
+        }
+        SummaryState::Off => {}
+    }
+    if let Some(error) = item.error.as_ref().filter(|_| item.state.summary().is_some()) {
+        out.push(rl(3, "! ", format!("last update failed: {error}"), dim));
+    }
+}
+
+fn segment_recap_lines(
+    c: &SegmentRecap,
+    item: Option<&SummaryItem>,
+    details: bool,
+    now_ms: i64,
+    out: &mut Vec<RecapLine>,
+) {
     let text = Style::default().fg(TEXT);
     let dim = Style::default().fg(DIM);
     let head = Style::default().fg(HEAD);
     let n = c.turns.len();
     let span = match c.reset_at_ms {
-        Some(at) => format!("{} since /reset at {}", plural(n + c.omitted, "turn"), clock(at)),
-        None => format!("no /reset recorded · last {}", plural(n + c.omitted, "turn")),
+        Some(at) => format!("{} since /reset at {}", plural(n + c.omitted, "turn"), clock_on(at, now_ms)),
+        None => format!("no /reset recorded · {} from {}", plural(n + c.omitted, "turn"), clock_on(c.start_ms, now_ms)),
     };
-    let mut title = format!("{} · ", c.title);
+    let mut title = format!("'{}' · ", c.title);
     if !c.model.is_empty() {
         title.push_str(&format!("{} · ", c.model));
     }
@@ -784,10 +1170,14 @@ fn conv_recap_lines(c: &ConvRecap, now_ms: i64, out: &mut Vec<RecapLine>) {
     };
     title.push_str(&format!("{span} · {when}"));
     out.push(rl(1, "▸ ", title, text.add_modifier(Modifier::BOLD)));
+    summary_paragraph(item, out);
     if c.follow_up.is_empty() {
         out.push(rl(3, "✓ ", "no follow-up described", Style::default().fg(GREEN)));
     } else {
         out.push(rl(3, "◆ ", format!("more work described: {}", c.follow_up.join(" · ")), Style::default().fg(AMBER)));
+    }
+    if !details {
+        return;
     }
 
     out.push(rl(3, "", "Done", head));
@@ -837,32 +1227,55 @@ fn conv_recap_lines(c: &ConvRecap, now_ms: i64, out: &mut Vec<RecapLine>) {
     }
 }
 
-fn recap_lines(view: &RecapView) -> Vec<RecapLine> {
+fn recap_lines(view: &RecapView, summary: Option<&ProjectSummary>) -> Vec<RecapLine> {
+    let dim = Style::default().fg(DIM);
     let mut out = vec![
-        rl(1, "", format!("Recap · {}", view.name), Style::default().fg(HEAD).add_modifier(Modifier::BOLD)),
+        rl(1, "", format!("Summary · {}", view.name), Style::default().fg(HEAD).add_modifier(Modifier::BOLD)),
     ];
     let Some(recap) = &view.recap else {
-        out.push(rl(1, "", "Reading HISTORY…", Style::default().fg(DIM)));
+        out.push(rl(1, "", "Reading HISTORY…", dim));
         return out;
     };
+    let mut about = format!("built {}", clock(recap.built_ms));
+    match summary {
+        Some(s) if !s.enabled => about.push_str(" · model summaries are off here (overview.summary.enabled)"),
+        Some(s) => {
+            about.push_str(&format!(" · summaries by {}", s.model));
+            let pending = s.pending();
+            if pending > 0 {
+                about.push_str(&format!(" · {} being written", pending));
+            }
+        }
+        None => {}
+    }
+    out.push(rl(1, "", about, dim));
     out.push(rl(
         1,
         "",
-        format!("built {} · the turns since each chat's last /reset", clock(recap.built_ms)),
-        Style::default().fg(DIM),
+        "The latest work since a /reset, and up to 4 earlier stretches from the 48 h before it.",
+        dim,
     ));
     out.push(rl(0, "", "", Style::default()));
-    if recap.conversations.is_empty() {
-        out.push(rl(
-            2,
-            "",
-            "No chat turns in this project's HISTORY in the last 7 days.",
-            Style::default().fg(DIM),
-        ));
+    if recap.segments.is_empty() {
+        out.push(rl(2, "", "No chat turns in this project's HISTORY in the last 7 days.", dim));
     }
-    for c in &recap.conversations {
-        conv_recap_lines(c, recap.built_ms, &mut out);
+    for c in &recap.segments {
+        let item = summary.and_then(|s| s.items.iter().find(|i| i.id == c.id));
+        segment_recap_lines(c, item, view.details, recap.built_ms, &mut out);
         out.push(rl(0, "", "", Style::default()));
+    }
+    if let Some(since) = recap.segments.iter().map(|s| s.start_ms).min() {
+        let runs: Vec<&ActivityLine> = view.runs.iter().filter(|a| a.at_ms >= since).collect();
+        if !runs.is_empty() {
+            out.push(rl(1, "", format!("Runs since {}", clock_on(since, recap.built_ms)), Style::default().fg(HEAD)));
+            for a in runs {
+                out.push(rl(3, "", activity_text(a), dim));
+            }
+            out.push(rl(0, "", "", Style::default()));
+        }
+        if !view.details {
+            out.push(rl(1, "", "Space shows each stretch's turns, decisions and next steps.", dim));
+        }
     }
     out
 }
@@ -917,8 +1330,8 @@ fn wrap_recap_line(line: &RecapLine, width: usize) -> Vec<String> {
     rows
 }
 
-fn recap_rows(view: &RecapView, width: usize) -> Vec<(String, Style)> {
-    recap_lines(view)
+fn recap_rows(view: &RecapView, summary: Option<&ProjectSummary>, width: usize) -> Vec<(String, Style)> {
+    recap_lines(view, summary)
         .iter()
         .flat_map(|l| {
             wrap_recap_line(l, width)
@@ -936,13 +1349,13 @@ impl OverviewTab {
         let Some(view) = self.recap.as_mut() else {
             return;
         };
-        let rows = recap_rows(view, width as usize).len();
+        let rows = recap_rows(view, self.summaries.get(&view.key), width as usize).len();
         view.scroll = view.scroll.min(rows.saturating_sub(height as usize - footer));
     }
 }
 
-fn render_recap(view: &RecapView, area: Rect, buf: &mut Buffer) {
-    let rows = recap_rows(view, area.width as usize);
+fn render_recap(view: &RecapView, summary: Option<&ProjectSummary>, area: Rect, buf: &mut Buffer) {
+    let rows = recap_rows(view, summary, area.width as usize);
     let height = area.height as usize;
     let start = view.scroll.min(rows.len().saturating_sub(height));
     for (y, (text, style)) in rows.iter().skip(start).take(height).enumerate() {
@@ -959,7 +1372,7 @@ const BOARD_KEYS: &[(&str, &str)] = &[
     ("Home/End", "first/last"),
     ("Enter", "go to it"),
     ("Space", "expand"),
-    ("s", "recap"),
+    ("s", "summary"),
     ("d", "dismiss"),
     ("n", "note"),
     ("r", "refresh"),
@@ -967,13 +1380,14 @@ const BOARD_KEYS: &[(&str, &str)] = &[
     ("Alt+Home", "last tab"),
 ];
 
-/// The recap view's keys.
+/// The summary view's keys.
 const RECAP_KEYS: &[(&str, &str)] = &[
     ("↑↓/jk", "scroll"),
     ("PgUp/PgDn", "page"),
     ("Home/End", "top/bottom"),
+    ("Space", "details"),
     ("Enter", "go to it"),
-    ("r", "rebuild"),
+    ("r", "refresh"),
     ("Esc/s", "back"),
     ("Alt+←→", "tabs"),
     ("Alt+Home", "last tab"),
@@ -1069,7 +1483,7 @@ pub(crate) fn render(tab: &OverviewTab, remote: &[RemoteTab], area: Rect, buf: &
         ..area
     };
     if let Some(view) = &tab.recap {
-        render_recap(view, area, buf);
+        render_recap(view, tab.summaries.get(&view.key), area, buf);
         return;
     }
     let all = lines(tab, remote);
@@ -1307,11 +1721,13 @@ mod tests {
             card_key: PathBuf::from(key),
             name: key.trim_start_matches('/').to_string(),
             built_ms: 100_000,
-            conversations: vec![ConvRecap {
+            segments: vec![SegmentRecap {
+                id: "c1/t0".into(),
                 conv_id: "c1".into(),
                 title: "Parser".into(),
                 model: "claude:opus".into(),
                 reset_at_ms: Some(80_000),
+                start_ms: 80_000,
                 omitted: 0,
                 turns: (0..turns).map(turn).collect(),
                 decisions: vec![
@@ -1348,6 +1764,7 @@ mod tests {
         tab.set_recap(recap_for("/beta", 12));
         assert!(tab.recap.as_ref().unwrap().recap.is_some());
         // Scrolling stays within what an 80 × 10 body draws.
+        tab.recap.as_mut().unwrap().details = true;
         let scroll = |tab: &OverviewTab| tab.recap.as_ref().unwrap().scroll;
         tab.on_key(OverviewKey::Bottom);
         tab.clamp_recap_scroll(80, 10);
@@ -1360,11 +1777,15 @@ mod tests {
         assert_eq!(scroll(&tab), bottom - 1 - RECAP_PAGE);
         tab.on_key(OverviewKey::Top);
         assert_eq!(scroll(&tab), 0);
-        // Board keys do nothing; r rebuilds, Enter jumps, the selection stays.
+        // Space folds the details in and out (cards stay as they are); board
+        // keys do nothing; r rebuilds, Enter jumps, the selection stays.
         assert_eq!(tab.on_key(OverviewKey::Expand), OverviewAction::None);
+        assert!(!tab.recap.as_ref().unwrap().details);
         assert!(tab.expanded.is_empty());
+        assert_eq!(tab.on_key(OverviewKey::Expand), OverviewAction::None);
+        assert!(tab.recap.as_ref().unwrap().details);
         assert_eq!(tab.on_key(OverviewKey::Dismiss), OverviewAction::None);
-        assert_eq!(tab.on_key(OverviewKey::Refresh), OverviewAction::Recap);
+        assert_eq!(tab.on_key(OverviewKey::Refresh), OverviewAction::RecapRebuild);
         assert_eq!(tab.on_key(OverviewKey::Enter), OverviewAction::Jump);
         assert_eq!(tab.selected, 1);
         // Enter goes to the project shown, even when the board under it
@@ -1401,12 +1822,22 @@ mod tests {
         assert!(screen(&buf).contains("Reading HISTORY…"));
 
         tab.set_recap(recap_for("/beta", 2));
+        // Folded: the segment and its follow-up, no details yet.
+        let mut buf = Buffer::empty(area);
+        render(&tab, &[], area, &mut buf);
+        let text = screen(&buf);
+        assert!(text.contains("Summary · beta"), "{text}");
+        assert!(text.contains("▸ 'Parser' · claude:opus · 2 turns since /reset at"), "{text}");
+        assert!(text.contains("◆ more work described"), "{text}");
+        assert!(text.contains("Space shows each stretch's turns"), "{text}");
+        assert!(!text.contains("• use logos"), "{text}");
+        tab.on_key(OverviewKey::Expand);
         let mut buf = Buffer::empty(area);
         render(&tab, &[], area, &mut buf);
         let text = screen(&buf);
         for needle in [
-            "Recap · beta",
-            "▸ Parser · claude:opus · 2 turns since /reset at",
+            "Summary · beta",
+            "▸ 'Parser' · claude:opus · 2 turns since /reset at",
             "◆ more work described: 1 open question · 1 next step",
             "Done",
             "› refactor the lexer 0",
@@ -1439,7 +1870,7 @@ mod tests {
         assert!(rows[at + 1].starts_with("       ") && !rows[at + 1].trim().is_empty(), "{:?}", &rows[at..at + 2]);
 
         // Nothing to recap.
-        tab.set_recap(Recap { card_key: PathBuf::from("/beta"), name: "beta".into(), built_ms: 1, conversations: vec![] });
+        tab.set_recap(Recap { card_key: PathBuf::from("/beta"), name: "beta".into(), built_ms: 1, segments: vec![] });
         let mut buf = Buffer::empty(area);
         render(&tab, &[], area, &mut buf);
         assert!(screen(&buf).contains("No chat turns in this project's HISTORY"));
@@ -1459,7 +1890,7 @@ mod tests {
         // Wide: one footer row, on the last line; the header has no hints.
         let rows = rows_of(&tab, Rect::new(0, 0, 200, 30));
         let last = rows.last().unwrap();
-        for key in ["↑↓/jk select", "Enter go to it", "Space expand", "s recap", "d dismiss", "n note", "r refresh", "Alt+Home last tab"] {
+        for key in ["↑↓/jk select", "Enter go to it", "Space expand", "s summary", "d dismiss", "n note", "r refresh", "Alt+Home last tab"] {
             assert!(last.contains(key), "{key:?} missing in footer {last:?}");
         }
         assert!(!rows[28].contains("Enter go to it"), "one row is enough at 200 columns");
@@ -1469,7 +1900,7 @@ mod tests {
         tab.on_key(OverviewKey::Recap);
         tab.set_recap(recap_for("/alpha", 2));
         let last = rows_of(&tab, Rect::new(0, 0, 200, 30)).pop().unwrap();
-        for key in ["↑↓/jk scroll", "Home/End top/bottom", "r rebuild", "Esc/s back"] {
+        for key in ["↑↓/jk scroll", "Home/End top/bottom", "Space details", "r refresh", "Esc/s back"] {
             assert!(last.contains(key), "{key:?} missing in recap footer {last:?}");
         }
         assert!(!last.contains("dismiss"), "{last:?}");
@@ -1520,5 +1951,300 @@ mod tests {
         tab.set_board(board(many, vec![]));
         assert_eq!(tab.badges()[0].map(|b| b.letter), Some('+'));
         assert_eq!(tab.badges()[1], None);
+    }
+
+    // ── Summaries ───────────────────────────────────────────────
+
+    use gaviero_core::overview::SegmentSummary;
+
+    fn written(headline: &str, summary: &str) -> SegmentSummary {
+        SegmentSummary {
+            headline: headline.into(),
+            summary: summary.into(),
+            model: "claude:sonnet".into(),
+            built_ms: 1,
+        }
+    }
+
+    fn item(id: &str, title: &str, start: i64, end: i64, state: SummaryState) -> SummaryItem {
+        SummaryItem {
+            id: id.into(),
+            conv_id: id.split('/').next().unwrap_or("").into(),
+            title: title.into(),
+            reset: true,
+            start_ms: start,
+            end_ms: end,
+            turns: 2,
+            fallback: format!("latest note of {title}"),
+            state,
+            error: None,
+        }
+    }
+
+    fn summary_of(key: &str, items: Vec<SummaryItem>) -> ProjectSummary {
+        ProjectSummary {
+            card_key: PathBuf::from(key),
+            enabled: true,
+            model: "claude:sonnet".into(),
+            items,
+            built_ms: 100_000,
+        }
+    }
+
+    fn run_line(at: i64, title: &str) -> ActivityLine {
+        ActivityLine {
+            at_ms: at,
+            kind: ActivityKind::SwarmRun,
+            folder: None,
+            title: title.into(),
+            summary: "3/3 agents".into(),
+            files: 2,
+            kept: 0,
+            reverted: 0,
+            outcome: "completed".into(),
+            cost_usd: None,
+            conv_id: None,
+            run_id: Some(format!("run-{title}")),
+        }
+    }
+
+    #[test]
+    fn a_card_shows_its_summary_by_conversation_with_its_runs() {
+        let mut c = card("/beta", &[]);
+        c.activity.push(run_line(70_000, "lint-all"));
+        c.activity.push(run_line(10_000, "too-old"));
+        let mut tab = OverviewTab::default();
+        tab.set_board(board(vec![], vec![c]));
+        let draw = |tab: &OverviewTab| {
+            let area = Rect::new(0, 0, 140, 30);
+            let mut buf = Buffer::empty(area);
+            render(tab, &[], area, &mut buf);
+            screen(&buf)
+        };
+        // No summary yet: the literal activity lines.
+        assert!(draw(&tab).contains("chat 'Parser' — Refactoring the lexer"));
+
+        tab.set_summary(summary_of(
+            "/beta",
+            vec![
+                item("c2/t5", "Docs", 80_000, 95_000, SummaryState::Outdated(written("Rewrote the README", "x"))),
+                item("c1/t3", "Parser", 60_000, 75_000, SummaryState::Ready(written("Added the lexer", "x"))),
+                item("c1/t0", "Parser", 40_000, 55_000, SummaryState::Pending),
+                item("c3/t0", "Infra", 30_000, 50_000, SummaryState::Failed("not signed in".into())),
+            ],
+        ));
+        let text = draw(&tab);
+        // Collapsed: the three newest lines, each naming its conversation;
+        // the run inside the window takes its place by time.
+        assert!(text.contains("'Docs' — Rewrote the README ↻"), "{text}");
+        assert!(text.contains("'Parser' — Added the lexer"), "{text}");
+        assert!(text.contains("swarm 'lint-all'"), "{text}");
+        assert!(!text.contains("latest note of Parser"), "{text}");
+        assert!(!text.contains("chat 'Parser' — Refactoring"), "{text}");
+        let rows: Vec<&str> = text.lines().collect();
+        let at = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap();
+        assert!(at("'Docs'") < at("Added the lexer") && at("Added the lexer") < at("lint-all"), "{text}");
+        // Expanded: all of them; a run older than the oldest segment is not.
+        tab.on_key(OverviewKey::Expand);
+        let text = draw(&tab);
+        assert!(text.contains("'Parser' — latest note of Parser …"), "{text}");
+        assert!(text.contains("'Infra' — latest note of Infra (no summary)"), "{text}");
+        assert!(!text.contains("too-old"), "{text}");
+        // Summaries off for the project: back to the activity lines.
+        let mut off = summary_of("/beta", vec![item("c1/t3", "Parser", 1, 2, SummaryState::Off)]);
+        off.enabled = false;
+        tab.set_summary(off);
+        assert!(draw(&tab).contains("chat 'Parser' — Refactoring the lexer"));
+    }
+
+    #[test]
+    fn spans_show_the_day_only_when_it_is_not_today() {
+        use chrono::{Local, TimeZone};
+        let ms = |d: u32, h: u32, m: u32| Local.with_ymd_and_hms(2026, 11, d, h, m, 0).single().unwrap().timestamp_millis();
+        let now = ms(30, 18, 0);
+        assert_eq!(span(ms(30, 14, 5), ms(30, 15, 30), now), "14:05–15:30");
+        assert_eq!(span(ms(30, 14, 5), ms(30, 14, 5), now), "14:05");
+        assert_eq!(span(ms(28, 14, 5), ms(28, 15, 30), now), "Sat 14:05–15:30");
+        assert_eq!(span(ms(28, 14, 5), ms(29, 9, 10), now), "Sat 14:05–Sun 09:10");
+    }
+
+    #[test]
+    fn the_summary_view_shows_each_segment_in_plain_language() {
+        let mut tab = OverviewTab::default();
+        tab.set_board(board(vec![], vec![card("/beta", &[])]));
+        tab.on_key(OverviewKey::Recap);
+        let mut recap = recap_for("/beta", 2);
+        let mut older = recap.segments[0].clone();
+        older.id = "c9/t0".into();
+        older.title = "Infra".into();
+        recap.segments.push(older);
+        tab.set_recap(recap);
+        let draw = |tab: &OverviewTab| {
+            let area = Rect::new(0, 0, 120, 60);
+            let mut buf = Buffer::empty(area);
+            render(tab, &[], area, &mut buf);
+            screen(&buf)
+        };
+        // Before any summary arrives: the deterministic view.
+        assert!(draw(&tab).contains("▸ 'Parser'"));
+        tab.set_summary(summary_of(
+            "/beta",
+            vec![
+                item("c1/t0", "Parser", 80_000, 95_000, SummaryState::Ready(written("Added the lexer", "You added a lexer to the parser and chose logos."))),
+                item("c9/t0", "Infra", 10_000, 20_000, SummaryState::Pending),
+            ],
+        ));
+        let text = draw(&tab);
+        for needle in [
+            "summaries by claude:sonnet · 1 being written",
+            "You added a lexer to the parser and chose logos.",
+            "▸ 'Infra'",
+            "… being summarised — latest: latest note of Infra",
+        ] {
+            assert!(text.contains(needle), "{needle:?} missing in\n{text}");
+        }
+        let rows: Vec<&str> = text.lines().collect();
+        let at = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap();
+        assert!(at("▸ 'Parser'") < at("You added a lexer") && at("You added a lexer") < at("▸ 'Infra'"));
+        // A failure says why, and how to retry.
+        let mut failed = item("c9/t0", "Infra", 10_000, 20_000, SummaryState::Failed("not signed in".into()));
+        failed.error = Some("not signed in".into());
+        tab.set_summary(summary_of("/beta", vec![failed]));
+        assert!(draw(&tab).contains("! no summary: not signed in (r retries)"));
+        // Off for the project: said once, at the top.
+        let mut off = summary_of("/beta", vec![]);
+        off.enabled = false;
+        tab.set_summary(off);
+        assert!(draw(&tab).contains("model summaries are off here (overview.summary.enabled)"));
+    }
+
+    #[test]
+    fn the_board_asks_for_a_summary_when_chat_activity_moves() {
+        let mut marks = HashMap::new();
+        let mut b = board(vec![], vec![card("/alpha", &[1]), card("/beta", &[])]);
+        let keys = |reqs: Vec<SummaryRequest>| -> Vec<PathBuf> {
+            reqs.into_iter()
+                .map(|r| match r {
+                    SummaryRequest::Project { key, focus, force, .. } => {
+                        assert!(!focus && !force);
+                        key
+                    }
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(keys(summary_requests(&b, &mut marks)), vec![PathBuf::from("/alpha"), PathBuf::from("/beta")]);
+        // Nothing moved (a live card's last activity does, every build).
+        b.cards[0].last_activity_ms += 2_000;
+        b.cards[1].activity.push(run_line(5_000, "lint"));
+        assert!(summary_requests(&b, &mut marks).is_empty());
+        // A turn ended on /beta.
+        b.cards[1].activity[0].at_ms = 9_000;
+        assert_eq!(keys(summary_requests(&b, &mut marks)), vec![PathBuf::from("/beta")]);
+    }
+
+    /// One project whose HISTORY holds one finished turn in conversation
+    /// `conv`, ended at `at_ms`.
+    fn project_with_turn(conv: &str, at_ms: i64) -> tempfile::TempDir {
+        use gaviero_core::history::{HistoryKind, HistoryRecord, TurnEnd, TurnStart};
+        let dir = tempfile::tempdir().unwrap();
+        let ts = |ms: i64| chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms).unwrap().to_rfc3339();
+        let record = |seq: u32, ms: i64, payload: HistoryKind| {
+            let mut line = serde_json::to_string(&HistoryRecord {
+                v: 1,
+                ts: ts(ms),
+                conv_id: Some(conv.into()),
+                turn_id: Some(format!("{conv}-t1")),
+                seq,
+                payload,
+            })
+            .unwrap();
+            line.push('\n');
+            line
+        };
+        let mut end = TurnEnd::new(false, None, 0);
+        end.assistant_excerpt = Some("Done.".into());
+        let start = HistoryKind::TurnStart(TurnStart {
+            provider: "claude".into(),
+            model: "claude:opus".into(),
+            conv_title: Some(format!("title {conv}")),
+            workspace_root: "/w".into(),
+            prompt: "do it".into(),
+            prompt_bytes: 5,
+            prompt_truncated: false,
+            input_tokens_est: None,
+            estimator: None,
+            after_reset: true,
+        });
+        let text = record(0, at_ms - 1_000, start) + &record(1, at_ms, HistoryKind::TurnEnd(end));
+        let path = dir.path().join(".gaviero").join("history").join("turns.ndjson");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+        dir
+    }
+
+    fn project_request(dir: &Path, focus: bool, force: bool) -> SummaryRequest {
+        SummaryRequest::Project {
+            key: dir.to_path_buf(),
+            name: "proj".into(),
+            state_root: dir.to_path_buf(),
+            focus,
+            force,
+        }
+    }
+
+    #[test]
+    fn the_worker_calls_the_model_only_on_screen_focus_first_and_once() {
+        let now = gaviero_core::instance_status::now_ms();
+        let older = project_with_turn("a", now - 60_000);
+        let newer = project_with_turn("b", now - 10_000);
+        let cache = tempfile::tempdir().unwrap();
+        let mut worker = SummaryWorker::new(SummaryStore::at(cache.path().to_path_buf()));
+        let first = worker.handle(project_request(older.path(), false, false), now).unwrap();
+        assert_eq!(first.items.len(), 1);
+        assert_eq!(first.items[0].state, SummaryState::Pending);
+        assert_eq!(first.items[0].title, "title a");
+        worker.handle(project_request(newer.path(), false, false), now);
+        // Off screen: nothing runs.
+        assert!(!worker.can_run());
+        assert!(worker.next_job().is_none());
+        assert!(worker.handle(SummaryRequest::Visible(true), now).is_none());
+        assert!(worker.can_run());
+        // The summary view of the older project is open: it goes first.
+        worker.handle(project_request(older.path(), true, false), now);
+        let job = worker.next_job().unwrap();
+        assert_eq!(job.card_key, older.path());
+        let done = worker.finish(&job, Ok(("Did it".into(), "All done.".into())), now).unwrap();
+        assert!(matches!(&done.items[0].state, SummaryState::Ready(s) if s.headline == "Did it"));
+        // Then the other project; its failure is not retried by itself.
+        let job = worker.next_job().unwrap();
+        assert_eq!(job.card_key, newer.path());
+        let failed = worker.finish(&job, Err("not signed in".into()), now).unwrap();
+        assert_eq!(failed.items[0].state, SummaryState::Failed("not signed in".into()));
+        assert!(worker.next_job().is_none());
+        worker.handle(project_request(newer.path(), false, false), now);
+        assert!(worker.next_job().is_none());
+        // `r` in its summary view forces a retry.
+        worker.handle(project_request(newer.path(), true, true), now);
+        assert_eq!(worker.next_job().map(|j| j.card_key), Some(newer.path().to_path_buf()));
+        // Leaving the Overview stops the calls.
+        worker.handle(project_request(newer.path(), false, true), now);
+        worker.handle(SummaryRequest::Visible(false), now);
+        assert!(worker.next_job().is_none());
+    }
+
+    #[test]
+    fn a_cache_that_cannot_be_written_does_not_loop() {
+        let now = gaviero_core::instance_status::now_ms();
+        let project = project_with_turn("a", now - 10_000);
+        let blocked = tempfile::NamedTempFile::new().unwrap();
+        // The store's folder is a file: every save fails.
+        let mut worker = SummaryWorker::new(SummaryStore::at(blocked.path().to_path_buf()));
+        worker.handle(SummaryRequest::Visible(true), now);
+        worker.handle(project_request(project.path(), false, false), now);
+        let job = worker.next_job().unwrap();
+        let after = worker.finish(&job, Ok(("h".into(), "s".into())), now).unwrap();
+        assert_eq!(after.items[0].state, SummaryState::Pending);
+        assert!(worker.next_job().is_none(), "the same segment was offered again");
     }
 }

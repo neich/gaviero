@@ -1,8 +1,15 @@
 //! On-demand recap of a project's latest chat work, for the Overview's
-//! recap view: per conversation, the turns since its last `/reset` (HISTORY
-//! `turn_start.after_reset`), what each asked and did, the decisions and
-//! notes the agents flagged, the open questions, and what the newest
-//! response says is still to do.
+//! summary view: the project's recent **segments** — a segment is one
+//! conversation's turns from a `/reset` (HISTORY `turn_start.after_reset`),
+//! or from its first turn read, up to its next reset — with what each turn
+//! asked and did, the decisions and notes the agents flagged, the open
+//! questions, and what the newest response says is still to do.
+//!
+//! **Which segments** ([`select_segments`]): the most recently active one
+//! (it holds the latest reset), plus up to four more, from any conversation,
+//! that were active within [`SEGMENT_LOOKBACK_MS`] before that segment
+//! started. The model-written summaries ([`super::summary`]) cover the same
+//! segments under the same ids.
 //!
 //! Built from the HISTORY tail only when asked ([`build_recap`]), so it reads
 //! the responses themselves — the board's [`super::HistoryTail`] keeps only
@@ -24,9 +31,12 @@ use crate::memory::annotations::{TurnAnnotations, parse_and_strip};
 /// HISTORY bytes one recap reads: the tail of `turns.ndjson`, topped up from
 /// the rotated generation when the current file is shorter.
 pub const RECAP_TAIL_BYTES: u64 = 8 * 1024 * 1024;
-/// Conversations per recap, most recently active first.
-pub const RECAP_MAX_CONVS: usize = 4;
-/// Turns listed per conversation (the newest since the reset).
+/// Segments per recap: the latest and up to four earlier ones.
+pub const RECAP_MAX_SEGMENTS: usize = 5;
+/// How far before the latest segment's start an earlier segment may have
+/// been active and still count (48 h).
+pub const SEGMENT_LOOKBACK_MS: i64 = 48 * 60 * 60 * 1000;
+/// Turns listed per segment (its newest).
 pub const RECAP_MAX_TURNS: usize = 12;
 /// Decisions, notes, questions, next steps and status lines kept per list.
 pub const RECAP_MAX_ITEMS: usize = 8;
@@ -40,20 +50,26 @@ pub struct Recap {
     pub card_key: PathBuf,
     pub name: String,
     pub built_ms: i64,
-    /// Most recently active first, at most [`RECAP_MAX_CONVS`].
-    pub conversations: Vec<ConvRecap>,
+    /// Most recently active first, at most [`RECAP_MAX_SEGMENTS`].
+    pub segments: Vec<SegmentRecap>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct ConvRecap {
+pub struct SegmentRecap {
+    /// `<conv id>/<first turn id>` — the id its summary is stored under.
+    pub id: String,
     pub conv_id: String,
+    /// The conversation's newest title.
     pub title: String,
-    /// The newest turn's model spec.
+    /// The segment's newest turn's model spec.
     pub model: String,
-    /// Start of the first turn after the latest reset; `None` when no reset
-    /// is recorded in what was read (the turns then go back as far as that).
+    /// When the segment starts at a recorded `/reset`: that turn's start.
+    /// `None` for a conversation's first segment without one (it then goes
+    /// back as far as HISTORY was read).
     pub reset_at_ms: Option<i64>,
-    /// Turns since the reset that are not listed (older than the newest
+    /// Start of the segment's first turn.
+    pub start_ms: i64,
+    /// Turns of the segment that are not listed (older than the newest
     /// [`RECAP_MAX_TURNS`]).
     pub omitted: usize,
     /// Oldest first.
@@ -105,76 +121,163 @@ impl ResponseDigest {
 }
 
 /// One turn as read from HISTORY.
-struct RawTurn {
-    conv_id: String,
-    title: Option<String>,
-    model: String,
-    started_ms: i64,
-    ended_ms: Option<i64>,
-    status: TurnStatus,
-    prompt: String,
-    after_reset: bool,
-    response: Option<String>,
-    files: usize,
-    kept: usize,
-    reverted: usize,
-    reviewed: bool,
+pub(crate) struct RawTurn {
+    pub(crate) turn_id: String,
+    pub(crate) conv_id: String,
+    pub(crate) title: Option<String>,
+    pub(crate) model: String,
+    pub(crate) started_ms: i64,
+    pub(crate) ended_ms: Option<i64>,
+    pub(crate) status: TurnStatus,
+    pub(crate) prompt: String,
+    pub(crate) after_reset: bool,
+    pub(crate) response: Option<String>,
+    pub(crate) files: usize,
+    pub(crate) kept: usize,
+    pub(crate) reverted: usize,
+    pub(crate) reviewed: bool,
 }
 
 impl RawTurn {
-    fn at_ms(&self) -> i64 {
+    pub(crate) fn at_ms(&self) -> i64 {
         self.ended_ms.unwrap_or(self.started_ms)
     }
 }
 
-/// The recap of the project whose HISTORY lives under `state_root`.
-pub fn build_recap(card_key: &Path, name: &str, state_root: &Path, now_ms: i64) -> Recap {
+/// One conversation's turns, oldest first, with its newest title.
+pub(crate) struct Conversation {
+    pub(crate) conv_id: String,
+    pub(crate) title: String,
+    pub(crate) turns: Vec<RawTurn>,
+}
+
+/// One stretch of a conversation: from a reset, or the first turn read, up
+/// to the next reset.
+pub(crate) struct Segment<'a> {
+    /// `<conv id>/<first turn id>`.
+    pub(crate) id: String,
+    pub(crate) conv_id: &'a str,
+    pub(crate) title: &'a str,
+    /// Starts at a recorded `/reset`.
+    pub(crate) reset: bool,
+    /// Oldest first; never empty.
+    pub(crate) turns: &'a [RawTurn],
+}
+
+impl Segment<'_> {
+    pub(crate) fn start_ms(&self) -> i64 {
+        self.turns.first().map_or(0, |t| t.started_ms)
+    }
+
+    /// When it was last active: its newest turn's end (else start).
+    pub(crate) fn end_ms(&self) -> i64 {
+        self.turns.iter().map(RawTurn::at_ms).max().unwrap_or(0)
+    }
+}
+
+/// Every conversation in the HISTORY tail under `state_root`.
+pub(crate) fn read_conversations(state_root: &Path) -> Vec<Conversation> {
     let path = state_root.join(HISTORY_DIR).join(HISTORY_FILENAME);
     let mut by_conv: HashMap<String, Vec<RawTurn>> = HashMap::new();
     for turn in read_turns(&path) {
         by_conv.entry(turn.conv_id.clone()).or_default().push(turn);
     }
-    let mut conversations: Vec<ConvRecap> = by_conv
+    by_conv
         .into_iter()
-        .filter(|(_, turns)| {
-            turns
+        .map(|(conv_id, mut turns)| {
+            turns.sort_by(|a, b| {
+                a.started_ms
+                    .cmp(&b.started_ms)
+                    .then_with(|| a.turn_id.cmp(&b.turn_id))
+            });
+            let title = turns
                 .iter()
-                .any(|t| t.at_ms() > 0 && now_ms - t.at_ms() <= WINDOW_MS)
+                .rev()
+                .find_map(|t| t.title.clone().filter(|s| !s.trim().is_empty()))
+                .unwrap_or_else(|| "chat".to_string());
+            Conversation {
+                conv_id,
+                title,
+                turns,
+            }
         })
-        .map(|(id, mut turns)| {
-            turns.sort_by_key(|t| t.started_ms);
-            conv_recap(id, &turns)
-        })
-        .collect();
-    conversations.sort_by(|a, b| {
-        b.last_ms
-            .cmp(&a.last_ms)
-            .then_with(|| a.title.cmp(&b.title))
+        .collect()
+}
+
+/// The segments a recap and its summary cover, most recently active first:
+/// the latest one always, then up to [`RECAP_MAX_SEGMENTS`] − 1 more that
+/// were active no earlier than [`SEGMENT_LOOKBACK_MS`] before the latest
+/// one started. Only segments active within the board's [`WINDOW_MS`].
+pub(crate) fn select_segments(convs: &[Conversation], now_ms: i64) -> Vec<Segment<'_>> {
+    let mut all: Vec<Segment<'_>> = Vec::new();
+    for conv in convs {
+        let mut starts: Vec<usize> = vec![0];
+        starts.extend(
+            conv.turns
+                .iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, t)| t.after_reset)
+                .map(|(i, _)| i),
+        );
+        for (k, &start) in starts.iter().enumerate() {
+            let end = starts.get(k + 1).copied().unwrap_or(conv.turns.len());
+            let turns = &conv.turns[start..end];
+            let Some(first) = turns.first() else {
+                continue;
+            };
+            all.push(Segment {
+                id: format!("{}/{}", conv.conv_id, first.turn_id),
+                conv_id: &conv.conv_id,
+                title: &conv.title,
+                reset: first.after_reset,
+                turns,
+            });
+        }
+    }
+    all.retain(|s| s.end_ms() > 0 && now_ms - s.end_ms() <= WINDOW_MS);
+    all.sort_by(|a, b| {
+        b.end_ms()
+            .cmp(&a.end_ms())
+            .then_with(|| b.start_ms().cmp(&a.start_ms()))
+            .then_with(|| a.id.cmp(&b.id))
     });
-    conversations.truncate(RECAP_MAX_CONVS);
+    let Some(cutoff) = all.first().map(|s| s.start_ms() - SEGMENT_LOOKBACK_MS) else {
+        return Vec::new();
+    };
+    all.into_iter()
+        .enumerate()
+        .filter(|(i, s)| *i == 0 || s.end_ms() >= cutoff)
+        .map(|(_, s)| s)
+        .take(RECAP_MAX_SEGMENTS)
+        .collect()
+}
+
+/// The recap of the project whose HISTORY lives under `state_root`.
+pub fn build_recap(card_key: &Path, name: &str, state_root: &Path, now_ms: i64) -> Recap {
+    let convs = read_conversations(state_root);
+    let segments = select_segments(&convs, now_ms)
+        .iter()
+        .map(segment_recap)
+        .collect();
     Recap {
         card_key: card_key.to_path_buf(),
         name: name.to_string(),
         built_ms: now_ms,
-        conversations,
+        segments,
     }
 }
 
-fn conv_recap(conv_id: String, turns: &[RawTurn]) -> ConvRecap {
-    let start = turns.iter().rposition(|t| t.after_reset).unwrap_or(0);
-    let reset_at_ms = turns
-        .get(start)
-        .filter(|t| t.after_reset)
-        .map(|t| t.started_ms);
-    let segment = &turns[start..];
-    let annotations: Vec<Option<TurnAnnotations>> = segment
-        .iter()
-        .map(|t| {
-            t.response
-                .as_deref()
-                .and_then(|r| parse_and_strip(r).annotations)
-        })
-        .collect();
+/// A turn's `<turn_annotations>`, when its response has one.
+pub(crate) fn annotations_of(turn: &RawTurn) -> Option<TurnAnnotations> {
+    turn.response
+        .as_deref()
+        .and_then(|r| parse_and_strip(r).annotations)
+}
+
+fn segment_recap(seg: &Segment<'_>) -> SegmentRecap {
+    let segment = seg.turns;
+    let annotations: Vec<Option<TurnAnnotations>> = segment.iter().map(annotations_of).collect();
 
     let omitted = segment.len().saturating_sub(RECAP_MAX_TURNS);
     let listed: Vec<TurnRecap> = segment
@@ -225,16 +328,14 @@ fn conv_recap(conv_id: String, turns: &[RawTurn]) -> ConvRecap {
         .find_map(|t| t.response.as_deref())
         .map(response_digest);
     let follow_up = follow_up(&open_questions, latest.as_ref(), segment.last());
-    let newest = turns.last();
-    ConvRecap {
-        conv_id,
-        title: turns
-            .iter()
-            .rev()
-            .find_map(|t| t.title.clone().filter(|s| !s.trim().is_empty()))
-            .unwrap_or_else(|| "chat".to_string()),
+    let newest = segment.last();
+    SegmentRecap {
+        id: seg.id.clone(),
+        conv_id: seg.conv_id.to_string(),
+        title: seg.title.to_string(),
         model: newest.map(|t| t.model.clone()).unwrap_or_default(),
-        reset_at_ms,
+        reset_at_ms: seg.reset.then(|| seg.start_ms()),
+        start_ms: seg.start_ms(),
         omitted,
         turns: listed,
         decisions,
@@ -242,7 +343,7 @@ fn conv_recap(conv_id: String, turns: &[RawTurn]) -> ConvRecap {
         open_questions,
         latest,
         follow_up,
-        last_ms: newest.map(RawTurn::at_ms).unwrap_or(0),
+        last_ms: seg.end_ms(),
     }
 }
 
@@ -481,11 +582,11 @@ fn push_item(list: &mut Vec<String>, text: String, cap: usize) {
     }
 }
 
-fn collapse(text: &str) -> String {
+pub(crate) fn collapse(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn cut(text: &str, max: usize) -> String {
+pub(crate) fn cut(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
     }
@@ -554,6 +655,7 @@ fn apply(turns: &mut HashMap<String, RawTurn>, record: HistoryRecord) {
     };
     let ts = ts_ms(&record.ts);
     let turn = turns.entry(turn_id.clone()).or_insert_with(|| RawTurn {
+        turn_id: turn_id.clone(),
         conv_id: record.conv_id.clone().unwrap_or_else(|| turn_id.clone()),
         title: None,
         model: String::new(),
