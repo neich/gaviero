@@ -4188,20 +4188,10 @@ pub(super) fn maybe_refresh_code_graph_panel(app: &mut App) {
     }
 }
 
-/// `L<digits>` (1-based) to a 0-based line.
-fn parse_line_fragment(fragment: &str) -> Option<usize> {
-    let digits = fragment.strip_prefix('L')?;
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let line: usize = digits.parse().ok()?;
-    Some(line.saturating_sub(1))
-}
-
 /// Follow a document link. The markdown classifier is the only parser.
 pub(super) fn follow_graph_link(app: &mut App, href: &str) -> bool {
     use crate::editor::markdown::{
-        MarkdownLinkTarget, classify_markdown_link, resolve_local_markdown_path,
+        MarkdownLinkTarget, classify_markdown_link, line_fragment, resolve_local_markdown_path,
     };
 
     match classify_markdown_link(href) {
@@ -4210,7 +4200,7 @@ pub(super) fn follow_graph_link(app: &mut App, href: &str) -> bool {
             let abs = resolve_local_markdown_path(&path, Some(root.as_path()), &[root.as_path()]);
             let line = match fragment.as_deref() {
                 None => 0,
-                Some(fragment) => match parse_line_fragment(fragment) {
+                Some(fragment) => match line_fragment(fragment) {
                     Some(line) => line,
                     None => {
                         app.status_message = Some((

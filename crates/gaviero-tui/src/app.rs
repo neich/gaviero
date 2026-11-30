@@ -61,7 +61,7 @@ mod turn_review;
 use self::observers::{TuiAcpObserver, TuiWriteGateObserver};
 use self::state::{
     BatchReviewState, BulkOpState, ChangesEntry, ChangesState, CodexTrustDialog,
-    DiffHighlightCache, DiffKind, Focus, LayoutAreas, LayoutPreset, LeftPanelMode,
+    DiffHighlightCache, DiskConflictDialog, DiffKind, Focus, LayoutAreas, LayoutPreset, LeftPanelMode,
     MarkdownPreviewMode, MoveState, PanelVisibility, ReviewProposal, ScrollbarTarget,
     SettingsErrorDialog, SidePanelMode, SyntaxErrorDialog, TreeDialog, TreeDialogKind,
     build_simple_diff,
@@ -136,6 +136,9 @@ pub struct App {
     /// Save-time syntax warning. `Some` after a save whose content the
     /// tree-sitter grammar rejected; any key dismisses it.
     pub(crate) syntax_error_dialog: Option<SyntaxErrorDialog>,
+    /// DISK CONFLICT question: open buffers with unsaved edits whose file
+    /// changed on disk. `Some` until each has been answered.
+    pub(crate) disk_conflict: Option<DiskConflictDialog>,
     /// When true, the main loop should call `terminal.clear()` before the next draw
     /// to force a full redraw and fix any terminal state corruption.
     /// Reserved for cases where the real terminal diverged from ratatui's model
@@ -544,6 +547,7 @@ impl App {
             codex_trust_dialog: None,
             settings_error_dialog: None,
             syntax_error_dialog: None,
+            disk_conflict: None,
             needs_full_redraw: false,
             event_tx,
             theme,

@@ -544,12 +544,11 @@ pub(super) fn get_clipboard(app: &mut App) -> String {
 }
 
 /// Follow a markdown-preview link under `(col, row)`: http(s)/mailto open in
-/// the OS handler, local paths open in the editor, `#fragment` scrolls the
-/// preview to the matching heading.
+/// the OS handler, local paths open in the editor — at the line a `#L<n>`
+/// fragment names — and any other `#fragment` scrolls the preview to the
+/// matching heading.
 fn follow_preview_link_at(app: &mut App, col: u16, row: u16) {
-    use crate::editor::markdown::{
-        MarkdownLinkTarget, classify_markdown_link, resolve_local_markdown_path,
-    };
+    use crate::editor::markdown::{MarkdownLinkTarget, classify_markdown_link};
 
     let Some(href) = preview_href_under_pointer(app, col, row).map(str::to_owned) else {
         return;
@@ -575,35 +574,52 @@ fn follow_preview_link_at(app: &mut App, col: u16, row: u16) {
         },
         MarkdownLinkTarget::Fragment(frag) => scroll_preview_to_fragment(app, &frag),
         MarkdownLinkTarget::Local { path, fragment } => {
-            let base_dir = app
-                .buffers
-                .get(app.active_buffer)
-                .and_then(|b| b.path.as_ref())
-                .and_then(|p| p.parent())
-                .map(|p| p.to_path_buf());
-            let resolved = {
-                let roots = app.workspace.roots();
-                resolve_local_markdown_path(&path, base_dir.as_deref(), &roots)
-            };
-            if !resolved.exists() {
-                app.status_message = Some((
-                    format!("Link target not found: {}", resolved.display()),
-                    std::time::Instant::now(),
-                ));
-                return;
-            }
-            if resolved.is_dir() {
-                app.status_message = Some((
-                    format!("Link target is a directory: {}", resolved.display()),
-                    std::time::Instant::now(),
-                ));
-                return;
-            }
-            app.open_file(&resolved);
-            if let Some(frag) = fragment {
-                scroll_preview_to_fragment(app, &frag);
-            }
+            follow_local_preview_link(app, &path, fragment.as_deref());
         }
+    }
+}
+
+/// Open a local link target relative to the current buffer's folder (then
+/// the workspace roots). `#L<n>` / `#L<n>-L<m>` places the cursor on that
+/// line; any other fragment is a heading in the opened markdown preview.
+fn follow_local_preview_link(app: &mut App, path: &Path, fragment: Option<&str>) {
+    use crate::editor::markdown::{line_fragment, resolve_local_markdown_path};
+
+    let base_dir = app
+        .buffers
+        .get(app.active_buffer)
+        .and_then(|b| b.path.as_ref())
+        .and_then(|p| p.parent())
+        .map(|p| p.to_path_buf());
+    let resolved = {
+        let roots = app.workspace.roots();
+        resolve_local_markdown_path(path, base_dir.as_deref(), &roots)
+    };
+    if !resolved.exists() {
+        app.status_message = Some((
+            format!("Link target not found: {}", resolved.display()),
+            std::time::Instant::now(),
+        ));
+        return;
+    }
+    if resolved.is_dir() {
+        app.status_message = Some((
+            format!("Link target is a directory: {}", resolved.display()),
+            std::time::Instant::now(),
+        ));
+        return;
+    }
+    match fragment {
+        Some(frag) => match line_fragment(frag) {
+            Some(line) => {
+                super::nav::open_file_at(app, &resolved, line, 0, None);
+            }
+            None => {
+                app.open_file(&resolved);
+                scroll_preview_to_fragment(app, frag);
+            }
+        },
+        None => app.open_file(&resolved),
     }
 }
 
@@ -2967,6 +2983,46 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// A preview link `../../docs/x.tex#L4` opens the file relative to the
+    /// markdown buffer with the cursor on line 4 (0-based 3), also when the
+    /// file is already open in a tab; a range opens at its start.
+    #[test]
+    fn preview_link_with_line_fragment_opens_at_that_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = agent_edit_app(dir.path());
+        let notes = dir.path().join("notes/sub/a.md");
+        std::fs::create_dir_all(notes.parent().unwrap()).unwrap();
+        std::fs::write(&notes, "[x:4](../../docs/x.tex#L4)\n").unwrap();
+        let tex = dir.path().join("docs/x.tex");
+        std::fs::create_dir_all(tex.parent().unwrap()).unwrap();
+        std::fs::write(&tex, "one\ntwo\nthree\nfour\nfive\nsix\n").unwrap();
+
+        let open_notes = |app: &mut App| {
+            app.open_file(&notes);
+            let path = app.buffers[app.active_buffer].path.clone();
+            assert!(path.is_some_and(|p| p.ends_with("notes/sub/a.md")));
+        };
+        let cursor_in_tex = |app: &App| {
+            let buf = &app.buffers[app.active_buffer];
+            assert!(
+                buf.path.as_deref().is_some_and(|p| p.ends_with("docs/x.tex")),
+                "{:?}",
+                buf.path
+            );
+            buf.cursor.line
+        };
+
+        open_notes(&mut app);
+        follow_local_preview_link(&mut app, Path::new("../../docs/x.tex"), Some("L4"));
+        assert_eq!(cursor_in_tex(&app), 3);
+
+        open_notes(&mut app);
+        follow_local_preview_link(&mut app, Path::new("../../docs/x.tex"), Some("L2-L5"));
+        assert_eq!(cursor_in_tex(&app), 1);
+
+        cleanup_session(dir.path());
+    }
+
     /// A first click on a file the editor cannot read as text opens no tab and
     /// says how to reach it; the click is remembered for the double-click.
     /// (The second click is not driven here: it would launch the real file
@@ -3075,6 +3131,184 @@ mod tests {
         cleanup_session(dir.path());
     }
 
+    /// Any change to a file open in a clean buffer reloads it at once — also
+    /// right after the buffer was opened, and also when the file was replaced
+    /// (an atomic save's rename, a delete + create) rather than written in place.
+    #[test]
+    fn a_clean_buffer_follows_every_change_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("open.txt");
+        std::fs::write(&target, "old\n").unwrap();
+
+        let mut app = agent_edit_app(dir.path());
+        open_file(&mut app, &target);
+
+        std::fs::write(&target, "new\n").unwrap();
+        handle_file_changed(&mut app, &target);
+        assert_eq!(app.buffers[0].text.to_string(), "new\n", "written in place");
+
+        let tmp = dir.path().join("open.txt.tmp");
+        std::fs::write(&tmp, "newer\n").unwrap();
+        std::fs::rename(&tmp, &target).unwrap();
+        super::super::controller::handle_event(
+            &mut app,
+            crate::event::Event::FileTreeChanged(vec![tmp, target.clone()]),
+        );
+        assert_eq!(app.buffers[0].text.to_string(), "newer\n", "replaced");
+        assert!(!app.buffers[0].modified);
+        assert!(app.disk_conflict.is_none());
+
+        cleanup_session(dir.path());
+    }
+
+    /// A buffer holding unsaved edits to `rel`, whose file then changes on
+    /// disk to "disk\n" and is reported by the watcher.
+    fn edited_then_changed_on_disk(app: &mut App, dir: &Path, rel: &str) -> std::path::PathBuf {
+        let target = dir.join(rel);
+        std::fs::write(&target, "base\n").unwrap();
+        open_file(app, &target);
+        let idx = app.active_buffer;
+        app.buffers[idx].text = ropey::Rope::from_str("mine\n");
+        app.buffers[idx].modified = true;
+        std::fs::write(&target, "disk\n").unwrap();
+        handle_file_changed(app, &target);
+        target
+    }
+
+    /// Let the DISK CONFLICT dialog take keys, as if [`SETTLE`] had passed.
+    fn settle_conflict(app: &mut App) {
+        let dialog = app.disk_conflict.as_mut().expect("the dialog is open");
+        if let Some(past) = std::time::Instant::now()
+            .checked_sub(super::super::agent_writes::SETTLE * 2)
+        {
+            dialog.opened_at = past;
+        }
+    }
+
+    fn key(app: &mut App, c: char) {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mods = if c.is_ascii_uppercase() {
+            KeyModifiers::SHIFT
+        } else {
+            KeyModifiers::NONE
+        };
+        super::super::controller::handle_event(
+            app,
+            crate::event::Event::Key(KeyEvent::new(KeyCode::Char(c), mods)),
+        );
+    }
+
+    fn buffer_of<'a>(app: &'a App, path: &Path) -> &'a Buffer {
+        app.buffers
+            .iter()
+            .find(|b| b.path.as_deref() == Some(Buffer::resolve_editor_path(path).as_path()))
+            .expect("open")
+    }
+
+    /// The question appears unasked, often mid-typing: until it settles no key
+    /// answers it — and none reaches the buffer either.
+    #[test]
+    fn the_disk_conflict_dialog_ignores_keys_until_it_settles() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = agent_edit_app(dir.path());
+        app.focus = Focus::Editor;
+        let target = edited_then_changed_on_disk(&mut app, dir.path(), "a.txt");
+        assert!(app.disk_conflict.is_some(), "unsaved edits: the user is asked");
+        let screen = render_app(&mut app);
+        let text: String = (0..screen.area.height)
+            .map(|y| {
+                (0..screen.area.width)
+                    .map(|x| screen[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect();
+        assert!(text.contains("Changed on disk: a.txt"), "{text}");
+        assert!(text.contains("[d] Load the disk version"), "{text}");
+        assert!(text.contains("[k / Esc] Keep your edits"), "{text}");
+
+        key(&mut app, 'd');
+        assert!(app.disk_conflict.is_some(), "too early to answer");
+        assert_eq!(buffer_of(&app, &target).text.to_string(), "mine\n", "nor typed");
+
+        settle_conflict(&mut app);
+        key(&mut app, 'x');
+        assert!(app.disk_conflict.is_some(), "only the dialog's keys answer it");
+        key(&mut app, 'd');
+        assert!(app.disk_conflict.is_none());
+        let buf = buffer_of(&app, &target);
+        assert_eq!(buf.text.to_string(), "disk\n", "the disk version is loaded");
+        assert!(!buf.modified);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "disk\n");
+
+        cleanup_session(dir.path());
+    }
+
+    /// Keeping the edits is asked once per disk version: the same bytes again
+    /// ask nothing, a newer change asks again. Nothing is written.
+    #[test]
+    fn kept_edits_are_asked_about_again_only_for_a_newer_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = agent_edit_app(dir.path());
+        let target = edited_then_changed_on_disk(&mut app, dir.path(), "a.txt");
+
+        settle_conflict(&mut app);
+        key(&mut app, 'k');
+        assert!(app.disk_conflict.is_none());
+        let buf = buffer_of(&app, &target);
+        assert_eq!(buf.text.to_string(), "mine\n");
+        assert!(buf.modified, "the edits are still unsaved");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "disk\n");
+
+        handle_file_changed(&mut app, &target);
+        assert!(app.disk_conflict.is_none(), "the same disk version asks nothing");
+
+        std::fs::write(&target, "disk again\n").unwrap();
+        handle_file_changed(&mut app, &target);
+        assert!(app.disk_conflict.is_some(), "a newer change asks again");
+
+        cleanup_session(dir.path());
+    }
+
+    /// Esc keeps the edits, `D` / `K` answer every file waiting, and a file
+    /// whose disk goes back to the buffer's base drops out of the queue.
+    #[test]
+    fn the_disk_conflict_queue_answers_one_or_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = agent_edit_app(dir.path());
+        let a = edited_then_changed_on_disk(&mut app, dir.path(), "a.txt");
+        let b = edited_then_changed_on_disk(&mut app, dir.path(), "b.txt");
+        let c = edited_then_changed_on_disk(&mut app, dir.path(), "c.txt");
+        let d = edited_then_changed_on_disk(&mut app, dir.path(), "d.txt");
+        assert_eq!(app.disk_conflict.as_ref().unwrap().paths.len(), 4);
+
+        // b goes back to what its edits are based on: nothing left to ask.
+        std::fs::write(&b, "base\n").unwrap();
+        handle_file_changed(&mut app, &b);
+        assert_eq!(app.disk_conflict.as_ref().unwrap().paths.len(), 3);
+
+        settle_conflict(&mut app);
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        super::super::controller::handle_event(
+            &mut app,
+            crate::event::Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        );
+        assert_eq!(buffer_of(&app, &a).text.to_string(), "mine\n", "Esc keeps");
+        assert_eq!(app.disk_conflict.as_ref().unwrap().paths.len(), 2);
+
+        // The next file is a new question: it settles again.
+        key(&mut app, 'D');
+        assert_eq!(app.disk_conflict.as_ref().unwrap().paths.len(), 2);
+        settle_conflict(&mut app);
+        key(&mut app, 'D');
+        assert!(app.disk_conflict.is_none());
+        assert_eq!(buffer_of(&app, &c).text.to_string(), "disk\n");
+        assert_eq!(buffer_of(&app, &d).text.to_string(), "disk\n");
+        assert_eq!(buffer_of(&app, &b).text.to_string(), "mine\n");
+
+        cleanup_session(dir.path());
+    }
+
     #[test]
     fn agent_write_to_a_modified_buffer_keeps_the_users_edits() {
         let dir = tempfile::tempdir().unwrap();
@@ -3099,9 +3333,8 @@ mod tests {
             "unsaved edits survive an agent write"
         );
         assert!(
-            status_text(&app).starts_with('⚠'),
-            "the user must be told their copy is now stale: {}",
-            status_text(&app)
+            app.disk_conflict.is_some(),
+            "the user is asked which version the buffer keeps"
         );
 
         cleanup_session(dir.path());

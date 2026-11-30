@@ -582,6 +582,28 @@ pub(crate) fn classify_markdown_link(raw: &str) -> Option<MarkdownLinkTarget> {
     })
 }
 
+/// The 0-based line a line fragment names: `L<n>` (1-based), or a range
+/// `L<n>-L<m>` / `L<n>-<m>`, which opens at its start. `None` for anything
+/// else — a heading anchor.
+pub(crate) fn line_fragment(fragment: &str) -> Option<usize> {
+    fn digits(s: &str) -> Option<usize> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse().ok()
+    }
+    let rest = fragment.strip_prefix('L')?;
+    let (start, end) = match rest.split_once('-') {
+        Some((start, end)) => (start, Some(end)),
+        None => (rest, None),
+    };
+    let line = digits(start)?;
+    if let Some(end) = end {
+        digits(end.strip_prefix('L').unwrap_or(end))?;
+    }
+    Some(line.saturating_sub(1))
+}
+
 /// Resolve a relative markdown path against the current file, then workspace
 /// roots if that candidate is missing.
 pub(crate) fn resolve_local_markdown_path(
@@ -834,6 +856,18 @@ mod tests {
                 fragment: None,
             })
         );
+    }
+
+    #[test]
+    fn line_fragment_reads_lines_and_ranges_only() {
+        assert_eq!(line_fragment("L1451"), Some(1450));
+        assert_eq!(line_fragment("L1"), Some(0));
+        assert_eq!(line_fragment("L0"), Some(0));
+        assert_eq!(line_fragment("L10-L20"), Some(9));
+        assert_eq!(line_fragment("L10-20"), Some(9));
+        for heading in ["Install", "L", "L-", "L10-", "L10-Lx", "l10", "L10C5", "Lists"] {
+            assert_eq!(line_fragment(heading), None, "{heading}");
+        }
     }
 
     #[test]

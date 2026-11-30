@@ -28,6 +28,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 /// A dialog that owns the keyboard while it is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Modal {
+    /// A file open with unsaved edits changed on disk. First: it appears
+    /// unasked, over anything, and is drawn on top of every other dialog.
+    DiskConflict,
     SettingsError,
     SyntaxError,
     RestartPopup,
@@ -48,6 +51,7 @@ pub(crate) enum PanelEscape {
 /// What the key decision looks at: a snapshot of the app.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct KeyContext {
+    pub disk_conflict: bool,
     pub settings_error: bool,
     pub syntax_error: bool,
     pub restart_popup: bool,
@@ -75,6 +79,7 @@ impl KeyContext {
     pub(crate) fn of(app: &App) -> KeyContext {
         let explorer = app.focus == Focus::FileTree && app.left_panel == LeftPanelMode::FileTree;
         KeyContext {
+            disk_conflict: app.disk_conflict.is_some(),
             settings_error: app.settings_error_dialog.is_some(),
             syntax_error: app.syntax_error_dialog.is_some(),
             restart_popup: app.restart.popup_open,
@@ -114,6 +119,7 @@ impl KeyContext {
     /// pastes and mouse events all stop here.
     pub(crate) fn modal(&self) -> Option<Modal> {
         [
+            (self.disk_conflict, Modal::DiskConflict),
             (self.settings_error, Modal::SettingsError),
             (self.syntax_error, Modal::SyntaxError),
             (self.restart_popup, Modal::RestartPopup),
@@ -197,6 +203,7 @@ mod tests {
     }
 
     const NONE: KeyContext = KeyContext {
+        disk_conflict: false,
         settings_error: false,
         syntax_error: false,
         restart_popup: false,
@@ -225,6 +232,7 @@ mod tests {
     #[test]
     fn dialogs_come_first_in_their_own_order() {
         let all = KeyContext {
+            disk_conflict: true,
             settings_error: true,
             syntax_error: true,
             restart_popup: true,
@@ -237,8 +245,9 @@ mod tests {
             review: true,
             ..NONE
         };
-        assert_eq!(all.modal(), Some(Modal::SettingsError));
+        assert_eq!(all.modal(), Some(Modal::DiskConflict));
         let order = [
+            Modal::DiskConflict,
             Modal::SettingsError,
             Modal::SyntaxError,
             Modal::RestartPopup,
@@ -252,6 +261,7 @@ mod tests {
         for modal in order {
             assert_eq!(route_key(&ctx, &key(KeyCode::Char('y'))), KeyRoute::Modal(modal));
             match modal {
+                Modal::DiskConflict => ctx.disk_conflict = false,
                 Modal::SettingsError => ctx.settings_error = false,
                 Modal::SyntaxError => ctx.syntax_error = false,
                 Modal::RestartPopup => ctx.restart_popup = false,

@@ -56,6 +56,9 @@ pub(super) fn handle_event(app: &mut App, event: Event) {
         Event::Key(key) => {
             use super::key_route::{KeyContext, KeyRoute, Modal, PanelEscape, route_key};
             match route_key(&KeyContext::of(app), &key) {
+                KeyRoute::Modal(Modal::DiskConflict) => {
+                    super::agent_writes::handle_disk_conflict_key(app, &key);
+                }
                 KeyRoute::Modal(Modal::SettingsError) => super::session::handle_settings_error_key(app, &key),
                 // The save already wrote the file; this modal only reports
                 // what the grammar rejected, so any key dismisses it.
@@ -182,6 +185,12 @@ pub(super) fn handle_event(app: &mut App, event: Event) {
         }
         Event::FileTreeChanged(paths) => {
             app.graph_services.notify_changed(&paths);
+            // A file replaced instead of written in place — an atomic save's
+            // rename, a delete + create (git) — is reported only here. Open
+            // buffers follow it under the same rule as `FileChanged`.
+            for path in &paths {
+                app.handle_file_changed(path);
+            }
             app.refresh_file_tree();
             app.refresh_git_panel();
         }
