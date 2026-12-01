@@ -256,6 +256,38 @@ fn cards_cover_live_and_recent_and_drop_old() {
 }
 
 #[test]
+fn open_cards_order_by_newest_turn_response() {
+    let base = tempfile::tempdir().unwrap();
+    let alpha = base.path().join("alpha");
+    let beta = base.path().join("beta");
+    let gamma = base.path().join("gamma");
+    let closed = base.path().join("closed");
+    for d in [&alpha, &beta, &gamma, &closed] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let now = now_ms();
+    // alpha answered 3 h ago; its newer turn is still running (no response).
+    let mut text = turn("c1", "t1", "A", now - 3 * HOUR, "x");
+    text.push_str(&line("c1", "t2", 0, now - 60_000, start("A", "still going")));
+    write_history(&alpha, &text);
+    write_history(&beta, &turn("c1", "t1", "B", now - HOUR, "x"));
+    // gamma's response is only on its beacon so far.
+    // closed answered after alpha and beta, but nothing has it open.
+    write_history(&closed, &turn("c1", "t1", "C", now - 10 * 60_000, "x"));
+    let mut inp = inputs();
+    inp.beacons = vec![
+        beacon(&alpha, vec![]),
+        beacon(&beta, vec![]),
+        beacon(&gamma, vec![conv("c1", "G", ConvState::Idle, now - 30_000, Some(now - 30_000))]),
+    ];
+    inp.targets = vec![closed.clone()];
+    let board = OverviewCache::new().build(&inp, now);
+    let names: Vec<&str> = board.cards.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["gamma", "beta", "alpha", "closed"]);
+    assert_eq!(board.cards[1].last_response_ms, now - HOUR + 1000);
+}
+
+#[test]
 fn one_card_per_workspace_and_cli_run_lands_on_it() {
     let base = tempfile::tempdir().unwrap();
     let a = base.path().join("a");

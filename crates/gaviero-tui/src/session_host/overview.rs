@@ -1575,6 +1575,7 @@ mod tests {
             },
             today: Today { turns: 2, runs: 1, cost_usd: 0.5 },
             last_activity_ms: 1_000,
+            last_response_ms: 1_000,
         }
     }
 

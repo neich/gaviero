@@ -113,9 +113,14 @@ impl OverviewCache {
             .filter_map(|seed| self.card(seed, inputs, now_ms, &mut used))
             .collect();
         self.tails.retain(|path, _| used.contains(path));
+        // Open projects first, each group by its newest turn response: a
+        // live card's `last_activity_ms` is `now`, so it cannot order them.
         cards.sort_by(|a, b| {
-            b.last_activity_ms
-                .cmp(&a.last_activity_ms)
+            b.live
+                .is_live()
+                .cmp(&a.live.is_live())
+                .then_with(|| b.last_response_ms.cmp(&a.last_response_ms))
+                .then_with(|| b.last_activity_ms.cmp(&a.last_activity_ms))
                 .then_with(|| a.name.cmp(&b.name))
         });
         let mut needs_you: Vec<NeedsYou> = cards.iter().flat_map(|c| c.needs_you.clone()).collect();
@@ -428,6 +433,14 @@ impl OverviewCache {
         if live.is_live() {
             last_activity_ms = now_ms;
         }
+        // A running turn has no response yet: only ended turns count. The
+        // beacons cover a turn whose `turn_end` is not in HISTORY yet.
+        let mut last_response_ms = turns.iter().filter_map(|t| t.ended_ms).max().unwrap_or(0);
+        for (status, _) in &seed.beacons {
+            for conv in &status.conversations {
+                last_response_ms = last_response_ms.max(conv.last_turn_end_ms.unwrap_or(0));
+            }
+        }
         if !live.is_live() && needs.is_empty() && !in_window(last_activity_ms) {
             return None;
         }
@@ -443,6 +456,7 @@ impl OverviewCache {
             standing,
             today,
             last_activity_ms,
+            last_response_ms,
         })
     }
 }
