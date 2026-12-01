@@ -114,6 +114,7 @@ impl TextInput {
             self.delete_selection_inner();
         } else if self.cursor > 0 {
             self.push_undo();
+            self.sel_anchor = None;
             self.cursor -= 1;
             let byte_pos = self.cursor_byte_offset();
             let ch_len = self.text[byte_pos..]
@@ -214,6 +215,7 @@ impl TextInput {
             return;
         }
         self.push_undo();
+        self.sel_anchor = None;
         let old_cursor = self.cursor;
         self.move_word_left();
         let byte_start = self.cursor_byte_offset();
@@ -366,7 +368,13 @@ impl TextInput {
 
     /// Delete selection without pushing to undo (caller must push first).
     fn delete_selection_inner(&mut self) -> bool {
-        let Some((start, end)) = self.selection_range() else {
+        let range = self.selection_range();
+        // An empty selection (anchor == cursor — `select_all` on an empty
+        // input, as Ctrl+F does) must not outlive an edit: once the insert
+        // moves the cursor it would span the inserted text, and the next
+        // keystroke would replace it.
+        self.sel_anchor = None;
+        let Some((start, end)) = range else {
             return false;
         };
         let byte_start = self.char_to_byte(start);
@@ -470,6 +478,30 @@ mod tests {
         ti.insert_char('x');
         assert_eq!(ti.text, "x");
         assert_eq!(ti.cursor, 1);
+    }
+
+    /// Ctrl+F selects all of an empty find box; typing must keep every char.
+    #[test]
+    fn select_all_on_empty_then_typing_keeps_every_char() {
+        let mut ti = TextInput::new();
+        ti.select_all();
+        ti.insert_char('a');
+        ti.insert_char('b');
+        ti.insert_char('c');
+        assert_eq!(ti.text, "abc");
+        assert_eq!(ti.cursor, 3);
+        assert!(!ti.has_selection());
+    }
+
+    #[test]
+    fn empty_selection_does_not_survive_backspace() {
+        let mut ti = TextInput::new();
+        ti.insert_str("abc");
+        ti.ensure_anchor();
+        ti.backspace();
+        assert!(!ti.has_selection());
+        ti.insert_char('x');
+        assert_eq!(ti.text, "abx");
     }
 
     #[test]

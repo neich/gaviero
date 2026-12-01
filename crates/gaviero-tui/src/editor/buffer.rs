@@ -2413,6 +2413,10 @@ impl Buffer {
     }
 
     /// Set the search highlight query and pre-compute all match positions.
+    ///
+    /// Matches are `(line, start_col, end_col)` in **char** columns — the
+    /// unit of `Cursor::col` and of the renderer — never byte offsets: a
+    /// byte offset drifts right by every multi-byte char before the match.
     pub fn set_search_highlight(&mut self, query: Option<String>) {
         self.search_highlight = query;
         self.search_matches.clear();
@@ -2424,16 +2428,22 @@ impl Buffer {
             return;
         }
 
-        let query_lower = q.to_lowercase();
+        let query = fold_case(q);
+        let query_chars = query.chars().count();
         for line_idx in 0..self.text.len_lines() {
-            let line: String = self.text.line(line_idx).into();
-            let line_lower = line.to_lowercase();
-            let mut from = 0;
-            while let Some(pos) = line_lower[from..].find(&query_lower) {
-                let start = from + pos;
-                let end = start + q.len();
-                self.search_matches.push((line_idx, start, end));
-                from = start + 1;
+            let line = fold_case(&std::borrow::Cow::<str>::from(self.text.line(line_idx)));
+            // `from` is a byte offset into the folded line, `from_col` the
+            // char column it corresponds to.
+            let (mut from, mut from_col) = (0, 0);
+            while let Some(pos) = line[from..].find(&query) {
+                let start_byte = from + pos;
+                let start = from_col + line[from..start_byte].chars().count();
+                self.search_matches.push((line_idx, start, start + query_chars));
+                // Step one char (not one byte) so overlapping matches are
+                // found and the slice stays on a char boundary.
+                let step = line[start_byte..].chars().next().map_or(1, char::len_utf8);
+                from = start_byte + step;
+                from_col = start + 1;
             }
         }
     }
@@ -3301,9 +3311,45 @@ fn save_temp_sibling_path(target: &Path) -> PathBuf {
     parent.join(name)
 }
 
+/// Case-fold for find: one char in, one char out, so char columns in the
+/// folded text are char columns in the original. (`str::to_lowercase` can
+/// change the char count — `İ` becomes `i̇` — and shift every later match.)
+fn fold_case(s: &str) -> String {
+    s.chars()
+        .map(|c| c.to_lowercase().next().unwrap_or(c))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Search matches are char columns: multi-byte chars before a match
+    /// (em-dash, accents) must not shift it.
+    #[test]
+    fn search_matches_are_char_columns_after_multibyte_text() {
+        let mut buf = Buffer::empty();
+        buf.text = ropey::Rope::from_str("a — é → Foo bar foo\nİx foo\n");
+        buf.set_search_highlight(Some("foo".to_string()));
+        assert_eq!(buf.search_matches, vec![(0, 8, 11), (0, 16, 19), (1, 3, 6)]);
+
+        let line: Vec<char> = buf.text.line(0).chars().collect();
+        let hit: String = line[8..11].iter().collect();
+        assert_eq!(hit, "Foo");
+
+        buf.find_next_match();
+        assert_eq!((buf.cursor.line, buf.cursor.col), (0, 8));
+    }
+
+    /// Overlapping matches after a multi-byte char: stepping one byte used
+    /// to slice inside a char and panic.
+    #[test]
+    fn search_overlapping_multibyte_query_steps_by_char() {
+        let mut buf = Buffer::empty();
+        buf.text = ropey::Rope::from_str("ééé\n");
+        buf.set_search_highlight(Some("ÉÉ".to_string()));
+        assert_eq!(buf.search_matches, vec![(0, 0, 2), (0, 1, 3)]);
+    }
 
     fn collect_numbers(node: gaviero_core::Node, source: &[u8], out: &mut Vec<String>) {
         if node.kind() == "number"
