@@ -15,7 +15,8 @@
 //!
 //! **Cards.** One per opened workspace: the `.gaviero-workspace` file, else
 //! the folder. A card is shown while something runs there or it saw
-//! activity within [`WINDOW_MS`].
+//! activity within [`WINDOW_MS`]. Live cards come first; within each group
+//! the card with the newest turn response (a turn's end) leads.
 //!
 //! **Needs you.** Permission and question waits, pending turn reviews,
 //! failed or interrupted runs, and turns or runs that finished after the
@@ -80,7 +81,8 @@ pub struct OverviewInputs {
 pub struct Board {
     /// Every card's items, oldest first.
     pub needs_you: Vec<NeedsYou>,
-    /// Most recently active first.
+    /// Live cards first, each group newest [`ProjectCard::last_response_ms`]
+    /// first, then by [`ProjectCard::last_activity_ms`] and name.
     pub cards: Vec<ProjectCard>,
     pub built_ms: i64,
 }
@@ -98,7 +100,11 @@ pub struct ProjectCard {
     pub activity: Vec<ActivityLine>,
     pub standing: Standing,
     pub today: Today,
+    /// Newest turn, run or instance exit; `now` while the card is live.
     pub last_activity_ms: i64,
+    /// When the newest turn response arrived (a turn's end, from HISTORY or
+    /// a beacon); 0 when none in the window. The board's sort key.
+    pub last_response_ms: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
