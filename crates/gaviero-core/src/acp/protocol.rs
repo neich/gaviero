@@ -244,10 +244,73 @@ pub enum StreamEvent {
         request_id: String,
         /// Tool arguments from the control request (empty object for legacy).
         input: Value,
+        /// Why Claude asked (empty for the legacy line and older CLIs).
+        reason: PermissionReason,
     },
 
     /// Anything we don't specifically handle.
     Unknown(Value),
+}
+
+/// Why Claude Code asked for a tool, from the `can_use_tool` control request.
+/// Every field is optional: the legacy line and older CLIs carry none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PermissionReason {
+    /// `decision_reason_type`: `safetyCheck`, `subcommandResults`, …
+    pub kind: Option<String>,
+    /// `decision_reason_code`, e.g. `outside_reads_blocked`.
+    pub code: Option<String>,
+    /// `decision_reason`: Claude's own sentence, e.g. "… which is a sensitive file."
+    pub message: Option<String>,
+    /// `blocked_path`: the path the check refused, when it named one.
+    pub blocked_path: Option<String>,
+    /// `suppress_always_allow_rule`: Claude offers no "always allow".
+    pub suppress_always_allow: bool,
+}
+
+/// `decision_reason_code` of `permissions.blockReadsOutsideWorkingDirectories`.
+pub const OUTSIDE_READS_BLOCKED: &str = "outside_reads_blocked";
+
+impl PermissionReason {
+    fn from_request(request: &Value) -> Self {
+        let text = |key: &str| {
+            request
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        Self {
+            kind: text("decision_reason_type"),
+            code: text("decision_reason_code"),
+            message: text("decision_reason"),
+            blocked_path: text("blocked_path"),
+            suppress_always_allow: request
+                .get("suppress_always_allow_rule")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }
+    }
+
+    /// The signature of a request raised by
+    /// `permissions.blockReadsOutsideWorkingDirectories` (probed on Claude
+    /// Code 2.1.332): a `safetyCheck` (or the `subcommandResults` roll-up of
+    /// one) with no message, "always allow" suppressed, and either the
+    /// `outside_reads_blocked` code (a path it resolved outside the working
+    /// directories) or no code (a command whose reads it cannot resolve —
+    /// `for` loops, `python3 -c`, `eval`, `cd X && a; b`). Writes to
+    /// sensitive files (`.claude/`, `.git/`) carry a message and do not match.
+    pub fn is_outside_read_check(&self) -> bool {
+        matches!(
+            self.kind.as_deref(),
+            Some("safetyCheck") | Some("subcommandResults")
+        ) && self.message.is_none()
+            && self.suppress_always_allow
+            && self
+                .code
+                .as_deref()
+                .is_none_or(|code| code == OUTSIDE_READS_BLOCKED)
+    }
 }
 
 /// Extract a required string field from a JSON value, returning an error if missing.
@@ -588,6 +651,7 @@ pub fn parse_stream_line(line: &str) -> Result<StreamEvent> {
                 description,
                 request_id,
                 input,
+                reason: PermissionReason::default(),
             })
         }
 
@@ -627,6 +691,7 @@ fn parse_control_request(v: &Value) -> Result<StreamEvent> {
         description,
         request_id,
         input,
+        reason: PermissionReason::from_request(&request),
     })
 }
 
@@ -1645,11 +1710,13 @@ bbb
                 description,
                 request_id,
                 input,
+                reason,
             } => {
                 assert_eq!(tool_name, "Bash");
                 assert_eq!(description, "Run ls");
                 assert_eq!(request_id, "req_1");
                 assert!(input.as_object().unwrap().is_empty());
+                assert_eq!(reason, PermissionReason::default());
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -1665,14 +1732,73 @@ bbb
                 description,
                 request_id,
                 input,
+                reason,
             } => {
                 assert_eq!(tool_name, "AskUserQuestion");
                 assert_eq!(description, "pick one");
                 assert_eq!(request_id, "8cf30a4a-ff9d-4066-87bd-2f2e76c904eb");
                 assert!(input.get("questions").is_some());
+                assert!(!reason.is_outside_read_check());
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    fn reason_of(request: &str) -> PermissionReason {
+        let line = format!(
+            r#"{{"type":"control_request","request_id":"r","request":{{"subtype":"can_use_tool","tool_name":"Bash","input":{{"command":"x"}},{request}}}}}"#
+        );
+        match parse_stream_line(&line).unwrap() {
+            StreamEvent::PermissionRequest { reason, .. } => reason,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    // Payloads recorded from Claude Code 2.1.332 with
+    // `blockReadsOutsideWorkingDirectories` on (2026-12-02).
+    #[test]
+    fn outside_read_checks_are_recognised() {
+        let outside = reason_of(
+            r#""blocked_path":"/usr/share","decision_reason_type":"safetyCheck","decision_reason_code":"outside_reads_blocked","classifier_approvable":false,"suppress_always_allow_rule":true"#,
+        );
+        assert_eq!(outside.blocked_path.as_deref(), Some("/usr/share"));
+        assert_eq!(outside.code.as_deref(), Some(OUTSIDE_READS_BLOCKED));
+        assert!(outside.is_outside_read_check());
+
+        let unresolved = reason_of(
+            r#""permission_suggestions":[],"decision_reason_type":"safetyCheck","classifier_approvable":false,"suppress_always_allow_rule":true"#,
+        );
+        assert_eq!(unresolved.blocked_path, None);
+        assert!(unresolved.is_outside_read_check());
+
+        let compound = reason_of(
+            r#""decision_reason_type":"subcommandResults","decision_reason_code":"outside_reads_blocked","suppress_always_allow_rule":true"#,
+        );
+        assert!(compound.is_outside_read_check());
+    }
+
+    #[test]
+    fn sensitive_write_checks_and_plain_asks_are_not_read_checks() {
+        let claude_dir = reason_of(
+            r#""blocked_path":"/w/.claude/p.txt","decision_reason_type":"safetyCheck","decision_reason":"Claude requested permissions to edit /w/.claude/p.txt which is a sensitive file.""#,
+        );
+        assert!(claude_dir.message.is_some());
+        assert!(!claude_dir.is_outside_read_check());
+
+        let git_dir = reason_of(
+            r#""decision_reason_type":"subcommandResults","decision_reason":"Claude requested permissions to edit /w/.git which is a sensitive file.""#,
+        );
+        assert!(!git_dir.is_outside_read_check());
+
+        // A message-less safety check Claude would let "always allow" is
+        // something else; so is any other code.
+        let allowable = reason_of(r#""decision_reason_type":"safetyCheck""#);
+        assert!(!allowable.is_outside_read_check());
+        let other_code = reason_of(
+            r#""decision_reason_type":"safetyCheck","decision_reason_code":"something_else","suppress_always_allow_rule":true"#,
+        );
+        assert!(!other_code.is_outside_read_check());
+        assert!(!reason_of(r#""description":"Run ls""#).is_outside_read_check());
     }
 
     #[test]
