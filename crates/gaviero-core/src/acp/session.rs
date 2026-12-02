@@ -307,6 +307,10 @@ pub struct AcpSession {
     /// Held only so the tempfile survives until the subprocess exits.
     /// `NamedTempFile::drop` removes the file from disk automatically.
     _prompt_tempfile: Option<tempfile::NamedTempFile>,
+    /// Every `--add-dir` passed at spawn (cwd, sibling roots, read-only and
+    /// scratch folders) plus their canonical forms — Claude's working
+    /// directories, see [`Self::working_dirs`].
+    working_dirs: Vec<PathBuf>,
 }
 
 /// Decide whether a prompt of `prompt_len + system_prompt_len` bytes should
@@ -611,6 +615,7 @@ impl AcpSession {
         // parity but does not produce argv.
         let _ = file_attachments;
 
+        let mut working_dirs: Vec<PathBuf> = vec![cwd.to_path_buf()];
         cmd.arg("--add-dir").arg(cwd);
 
         // Workspace-mode multi-folder: each sibling folder is added as a
@@ -622,6 +627,7 @@ impl AcpSession {
                 continue;
             }
             cmd.arg("--add-dir").arg(extra);
+            working_dirs.push(extra.to_path_buf());
         }
 
         // `agent.permissions.read.extraFolders`: a working directory lets
@@ -629,6 +635,7 @@ impl AcpSession {
         // denies in `--settings` above keep them read-only.
         for folder in &read_only_folders {
             cmd.arg("--add-dir").arg(folder);
+            working_dirs.push(folder.clone());
         }
 
         // `agent.permissions.scratchFolders`: a working directory with no
@@ -636,7 +643,9 @@ impl AcpSession {
         // outside-working-directory prompt.
         for folder in &scratch_folders {
             cmd.arg("--add-dir").arg(folder);
+            working_dirs.push(folder.clone());
         }
+        let working_dirs = crate::agent_guard::claude::with_canonical_forms(working_dirs);
 
         // Interactive turns: prompt goes on stdin as a stream-json user
         // message so the control channel stays bidirectional. Auto-approve
@@ -773,7 +782,16 @@ impl AcpSession {
             stderr_buf,
             stderr_task,
             _prompt_tempfile: prompt_tempfile,
+            working_dirs,
         })
+    }
+
+    /// Claude's working directories for this session: every `--add-dir`
+    /// (cwd, sibling roots, read-only and scratch folders) and, where it
+    /// differs, its canonical form. `permissions.blockReadsOutsideWorkingDirectories`
+    /// asks about reads outside this set.
+    pub fn working_dirs(&self) -> &[PathBuf] {
+        &self.working_dirs
     }
 
     /// Read the next NDJSON event from the subprocess stdout.

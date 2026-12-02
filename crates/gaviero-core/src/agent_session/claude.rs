@@ -37,6 +37,8 @@ use crate::acp::protocol::{
 };
 use crate::acp::session::{AcpSession, AgentOptions};
 use crate::acp::turn::{BG_WAKE_GRACE, TurnCompletion, TurnProgress};
+use crate::agent_guard::claude::ReadCheckAnswer;
+use crate::agent_session::tool_agent::policy::ToolPolicy;
 use crate::context_planner::{ContinuityHandle, ContinuityMode, ProviderProfile};
 use crate::observer::AcpObserver;
 use crate::swarm::backend::AgentBackend as _;
@@ -180,6 +182,11 @@ pub struct ClaudeSession {
     available_tools: Option<Vec<String>>,
     approved_tools: Option<Vec<String>>,
     exposed_tools: Option<Vec<String>>,
+    /// `AgentOptions::tool_policy`: the shell policy gaviero applies when it
+    /// answers Claude's outside-read checks itself
+    /// ([`crate::agent_guard::claude::answer_read_check`]). `None` falls back
+    /// to [`ToolPolicy::resolve`] on the workspace root.
+    tool_policy: Option<ToolPolicy>,
     /// `AgentOptions::host_capture`: the host records this turn's changes
     /// itself, so tool edits land without the snapshot → revert → propose
     /// round trip below.
@@ -289,6 +296,7 @@ impl ClaudeSession {
         let available_tools = args.options.available_tools.clone();
         let approved_tools = args.options.approved_tools.clone();
         let exposed_tools = args.options.exposed_tools.clone();
+        let tool_policy = args.options.tool_policy.clone();
         let host_capture = args.options.host_capture;
         let session_read_folders = args.options.session_read_folders.clone();
 
@@ -306,6 +314,7 @@ impl ClaudeSession {
             available_tools,
             approved_tools,
             exposed_tools,
+            tool_policy,
             host_capture,
             session_read_folders,
             profile: args.profile,
@@ -894,7 +903,57 @@ impl ClaudeSession {
                                     description,
                                     request_id,
                                     input,
+                                    reason,
                                 } => {
+                                    // Claude's outside-read block asks about
+                                    // commands it cannot resolve; gaviero
+                                    // answers when every path is inside.
+                                    let fallback_policy;
+                                    let policy = match &self.tool_policy {
+                                        Some(policy) => policy,
+                                        None => {
+                                            fallback_policy =
+                                                ToolPolicy::resolve(&self.workspace_root);
+                                            &fallback_policy
+                                        }
+                                    };
+                                    let answer = crate::agent_guard::claude::answer_read_check(
+                                        &tool_name,
+                                        &reason,
+                                        &input,
+                                        policy,
+                                        approved_owned.iter().any(|t| t == "Bash"),
+                                        session.working_dirs(),
+                                    );
+                                    let description = match answer {
+                                        ReadCheckAnswer::Allow => {
+                                            tracing::info!(
+                                                target: "agent_guard",
+                                                "Permission request for '{}': allowed by gaviero \
+                                                 (outside-read check, every path inside the workspace)",
+                                                tool_name
+                                            );
+                                            session.respond_permission_decision(
+                                                &crate::observer::PermissionDecision::allow(),
+                                                &request_id,
+                                                &input,
+                                            );
+                                            idle_count = 0;
+                                            continue;
+                                        }
+                                        ReadCheckAnswer::Outside(subject) => {
+                                            format!("{description} — outside the workspace: {subject}")
+                                        }
+                                        ReadCheckAnswer::Pass(why) => {
+                                            tracing::debug!(
+                                                target: "agent_guard",
+                                                "Permission request for '{}' left to the user: {}",
+                                                tool_name,
+                                                why
+                                            );
+                                            description
+                                        }
+                                    };
                                     let (tx, rx) = tokio::sync::oneshot::channel::<
                                         crate::observer::PermissionDecision,
                                     >();
