@@ -95,6 +95,21 @@ impl FormatLevel {
     }
 }
 
+/// Rows [`Buffer::ensure_cursor_visible`] keeps between the cursor and the
+/// top / bottom edge of the viewport (halved on very short viewports).
+const VERTICAL_SCROLL_MARGIN: usize = 3;
+
+/// "Draw `line` at the top of the source pane", resolved once the pane's
+/// geometry is known. See [`Buffer::request_top_line`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TopLineRequest {
+    /// File (logical) line.
+    pub line: usize,
+    /// Move a cursor left off screen into the view (leaving preview-only,
+    /// where the cursor was not on screen at all).
+    pub bring_cursor: bool,
+}
+
 /// Per-line diff classification for a buffer opened in diff-view mode.
 /// Indices into this vec are 1:1 with rope lines.
 pub struct DiffView {
@@ -138,6 +153,10 @@ pub struct Buffer {
     /// the first render knows the content width; the render path consumes this
     /// once via [`Buffer::take_scroll_clamp_request`].
     restored_scroll_pending: bool,
+    /// File line Alt+P asked to show at the top of the source pane. The pane's
+    /// width (so its wrapped rows) is only known at the next render, which
+    /// consumes it via [`Buffer::take_top_line_request`].
+    top_line_request: Option<TopLineRequest>,
     /// Horizontal position vertical movement tries to keep. See [`GoalCol`].
     goal_col: Option<GoalCol>,
     pub undo_stack: Vec<Transaction>,
@@ -151,6 +170,9 @@ pub struct Buffer {
     pub preview_mode: MarkdownPreviewMode,
     /// Scroll offset of this buffer's rendered preview pane, in preview lines.
     pub preview_scroll: usize,
+    /// File line Alt+P asked to show at the top of the rendered preview; the
+    /// next preview render resolves it against its own layout and clears it.
+    pub preview_top_request: Option<usize>,
     /// Sections collapsed in this buffer's preview (`#` – `###`).
     pub preview_folds: HashSet<HeadingKey>,
     /// Outline depth last applied with Shift+F10 in the preview; `None` once
@@ -215,6 +237,7 @@ impl Buffer {
             cursor: Cursor::default(),
             scroll: Scroll::default(),
             restored_scroll_pending: false,
+            top_line_request: None,
             goal_col: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -222,6 +245,7 @@ impl Buffer {
             word_wrap: false,
             preview_mode: MarkdownPreviewMode::Off,
             preview_scroll: 0,
+            preview_top_request: None,
             preview_folds: HashSet::new(),
             preview_outline: None,
             tab_width: 4,
@@ -311,6 +335,7 @@ impl Buffer {
             cursor: Cursor::default(),
             scroll: Scroll::default(),
             restored_scroll_pending: false,
+            top_line_request: None,
             goal_col: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -318,6 +343,7 @@ impl Buffer {
             word_wrap: false,
             preview_mode: MarkdownPreviewMode::Off,
             preview_scroll: 0,
+            preview_top_request: None,
             preview_folds: HashSet::new(),
             preview_outline: None,
             tab_width: 4,
@@ -388,6 +414,7 @@ impl Buffer {
             cursor: Cursor::default(),
             scroll: Scroll::default(),
             restored_scroll_pending: false,
+            top_line_request: None,
             goal_col: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -395,6 +422,7 @@ impl Buffer {
             word_wrap: false,
             preview_mode: MarkdownPreviewMode::Off,
             preview_scroll: 0,
+            preview_top_request: None,
             preview_folds: HashSet::new(),
             preview_outline: None,
             tab_width: 4,
@@ -1430,7 +1458,6 @@ impl Buffer {
 
     /// Ensure the cursor is visible in the viewport.
     pub fn ensure_cursor_visible(&mut self, viewport_height: usize, content_width: usize) {
-        const VERTICAL_SCROLL_MARGIN: usize = 3;
         let margin = VERTICAL_SCROLL_MARGIN.min(viewport_height / 2);
 
         if self.word_wrap && content_width > 0 {
@@ -1492,6 +1519,63 @@ impl Buffer {
     /// [`clamp_scroll_top`](Self::clamp_scroll_top) with the current viewport.
     pub fn take_scroll_clamp_request(&mut self) -> bool {
         std::mem::take(&mut self.restored_scroll_pending)
+    }
+
+    /// Ask the next render to draw file line `line` at the top of the source
+    /// pane. Used when the pane's width is about to change (Alt+P), so the
+    /// wrapped row of that line is not known yet.
+    pub fn request_top_line(&mut self, line: usize, bring_cursor: bool) {
+        self.top_line_request = Some(TopLineRequest { line, bring_cursor });
+    }
+
+    /// Consume the request set by [`request_top_line`](Self::request_top_line).
+    pub fn take_top_line_request(&mut self) -> Option<TopLineRequest> {
+        self.top_line_request.take()
+    }
+
+    /// Scroll so file line `line` is the top row, or as close as the end of
+    /// the file allows. A line hidden in a collapsed fold resolves to the fold
+    /// header's row.
+    pub fn scroll_line_to_top(&mut self, line: usize, viewport_height: usize, content_width: usize) {
+        let layout = self.wrap_layout(content_width);
+        let line = line.min(self.line_count().saturating_sub(1));
+        let row = layout.cursor_segment(line, 0);
+        let max_scroll = layout.len().saturating_sub(viewport_height.max(1));
+        self.scroll.top_line = row.min(max_scroll);
+    }
+
+    /// Move a cursor that is off screen into the view, without scrolling.
+    ///
+    /// It lands just inside the scroll margin on the side it was on, so the
+    /// next keystroke's [`ensure_cursor_visible`](Self::ensure_cursor_visible)
+    /// keeps the view instead of jumping back to where the cursor was.
+    pub fn bring_cursor_into_view(&mut self, viewport_height: usize, content_width: usize) {
+        let layout = self.wrap_layout(content_width);
+        let rows = layout.len();
+        if rows == 0 || viewport_height == 0 {
+            return;
+        }
+        let top = self.scroll.top_line.min(rows - 1);
+        let bottom = (top + viewport_height).min(rows) - 1;
+        let row = layout.cursor_segment(self.cursor.line, self.cursor.col);
+        if (top..=bottom).contains(&row) {
+            return;
+        }
+        let margin = VERTICAL_SCROLL_MARGIN.min(viewport_height / 2);
+        let target = if row < top {
+            if top == 0 { 0 } else { top + margin }
+        } else if bottom == rows - 1 {
+            bottom
+        } else {
+            bottom.saturating_sub(margin)
+        };
+        let Some(seg) = layout.segment_at(target.clamp(top, bottom)) else {
+            return;
+        };
+        self.cursor.line = seg.logical_line;
+        self.cursor.col = seg.start_col;
+        self.cursor.anchor = None;
+        self.reset_goal_col();
     }
 
     /// Clamp cursor and scroll positions to be within the current content bounds.
@@ -3632,6 +3716,56 @@ mod tests {
         buf.ensure_cursor_visible(20, 80);
         assert!(buf.scroll.top_line <= 50);
         assert!(buf.scroll.top_line + 20 > 50);
+    }
+
+    #[test]
+    fn scroll_line_to_top_uses_the_wrapped_row_and_stops_at_the_end() {
+        let mut buf = Buffer::empty();
+        // Every line is 30 chars: two rows each at width 20.
+        buf.text = Rope::from_str(&format!("{}\n", "x".repeat(30)).repeat(100));
+        buf.word_wrap = true;
+        buf.scroll_line_to_top(10, 20, 20);
+        assert_eq!(buf.scroll.top_line, 20);
+        let layout = buf.wrap_layout(20);
+        assert_eq!(layout.segment_at(buf.scroll.top_line).unwrap().logical_line, 10);
+
+        // Past the last full viewport: clamped, the end of the file stays put.
+        buf.scroll_line_to_top(99, 20, 20);
+        assert_eq!(buf.scroll.top_line, layout.len() - 20);
+
+        buf.word_wrap = false;
+        buf.scroll_line_to_top(10, 20, 20);
+        assert_eq!(buf.scroll.top_line, 10);
+    }
+
+    #[test]
+    fn bring_cursor_into_view_lands_inside_the_scroll_margin() {
+        let mut buf = Buffer::empty();
+        buf.text = Rope::from_str(&"line\n".repeat(100));
+        buf.scroll.top_line = 50;
+
+        // Above the view: just under the top margin, so the next keystroke
+        // does not scroll.
+        buf.cursor.line = 0;
+        buf.cursor.col = 2;
+        buf.bring_cursor_into_view(20, 80);
+        assert_eq!((buf.cursor.line, buf.cursor.col), (53, 0));
+        let top = buf.scroll.top_line;
+        buf.ensure_cursor_visible(20, 80);
+        assert_eq!(buf.scroll.top_line, top, "the view must not move");
+
+        // Below the view: just above the bottom margin.
+        buf.cursor.line = 99;
+        buf.bring_cursor_into_view(20, 80);
+        assert_eq!(buf.cursor.line, 66);
+        buf.ensure_cursor_visible(20, 80);
+        assert_eq!(buf.scroll.top_line, top, "the view must not move");
+
+        // Already on screen: left alone.
+        buf.cursor.line = 51;
+        buf.cursor.col = 3;
+        buf.bring_cursor_into_view(20, 80);
+        assert_eq!((buf.cursor.line, buf.cursor.col), (51, 3));
     }
 
     #[test]

@@ -99,6 +99,7 @@ Chat input supports `$skill` invocation with `$`-prefix autocomplete. Full slash
 | Ctrl+B / Ctrl+P / Ctrl+J | Toggle file tree / side panel / terminal |
 | Ctrl+S / Ctrl+Z / Ctrl+Y | Save / undo / redo |
 | Ctrl+F / F3 | Find in file / workspace search |
+| Alt+P (markdown) | Cycle source → split → preview-only. Each switch keeps the line you are reading at the top; leaving preview-only also moves a cursor left off screen into view |
 | Ctrl+F (markdown preview-only, Alt+P) | Find in the rendered preview: the bar takes the preview's top row; Enter / Down / F3 next, Up previous, Esc closes. A match hidden in a collapsed section expands the sections |
 | F5 / F7 | Format buffer / toggle word wrap |
 | F10 / Shift+F10 | Fold block at cursor / fold all — or click the `▾` in the gutter |
