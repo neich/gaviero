@@ -582,6 +582,16 @@ pub(super) fn render_editor(app: &mut App, frame: &mut Frame, area: Rect) {
             super::editing::editor_viewport(app.buffers[active].line_count(), editor_area);
         app.buffers[active].clamp_scroll_top(vp_h, content_w);
     }
+    // Alt+P changed this pane's width: put the line the user was reading back
+    // at the top, now that its wrapped row can be computed.
+    if let Some(request) = app.buffers[active].take_top_line_request() {
+        let buf = &mut app.buffers[active];
+        let (vp_h, content_w) = super::editing::editor_viewport(buf.line_count(), editor_area);
+        buf.scroll_line_to_top(request.line, vp_h, content_w);
+        if request.bring_cursor {
+            buf.bring_cursor_into_view(vp_h, content_w);
+        }
+    }
 
     let buf = &app.buffers[app.active_buffer];
     let highlight_config = buf
@@ -1412,6 +1422,13 @@ pub(super) fn render_markdown_preview(app: &mut App, frame: &mut Frame, area: Re
     if app.preview_selection.as_ref().is_some_and(|s| s.layout != layout_key) {
         app.preview_selection = None;
     }
+    if let Some(line) = app
+        .buffers
+        .get_mut(app.active_buffer)
+        .and_then(|buf| buf.preview_top_request.take())
+    {
+        app.set_preview_scroll(preview_row_of_source_line(&source_map, line));
+    }
     sync_preview_to_editor(app, editor_top, &source_map);
     clamp_preview_scroll(app, app.preview_lines.len());
 
@@ -1519,7 +1536,10 @@ pub(super) fn layout_preview(
 /// `scroll.top_line` is a *visual* row index while word wrap is on, so it has
 /// to go through the wrap layout before it can index the preview's
 /// source-line map.
-fn editor_top_source_line(buf: &crate::editor::buffer::Buffer, editor_area: Rect) -> Option<usize> {
+pub(super) fn editor_top_source_line(
+    buf: &crate::editor::buffer::Buffer,
+    editor_area: Rect,
+) -> Option<usize> {
     if editor_area.is_empty() {
         // Preview-only: no source pane on screen to follow.
         return None;
@@ -1560,7 +1580,32 @@ fn sync_preview_to_editor(app: &mut App, editor_top: Option<usize>, source_map: 
         return;
     }
     app.preview_synced_top = Some(anchor);
-    app.set_preview_scroll(source_map.get(top).copied().unwrap_or(0));
+    app.set_preview_scroll(preview_row_of_source_line(source_map, top));
+}
+
+/// Rendered preview line where source line `line` starts. A line past the end
+/// of the map (the rope's empty last line) maps like the map's last line.
+pub(super) fn preview_row_of_source_line(source_map: &[usize], line: usize) -> usize {
+    match source_map.len().checked_sub(1) {
+        Some(last) => source_map[line.min(last)],
+        None => 0,
+    }
+}
+
+/// Source line whose rendering is on preview line `row`: the first line of
+/// the block drawn there.
+///
+/// Several source lines share one map entry when a construct swallows them
+/// (table rows, the body of a collapsed section, a dropped fence before its
+/// code), so the *first* of them is the one the reader is looking at — for a
+/// collapsed section that is its heading, not a line hidden under it.
+pub(super) fn source_line_at_preview_row(source_map: &[usize], row: usize) -> usize {
+    let drawn_at_or_above = source_map.partition_point(|&r| r <= row);
+    let Some(last) = drawn_at_or_above.checked_sub(1) else {
+        return 0;
+    };
+    let start = source_map[last];
+    source_map.partition_point(|&r| r < start)
 }
 
 pub(super) fn clamp_preview_scroll(app: &mut App, line_count: usize) {
@@ -2578,6 +2623,30 @@ mod tests {
         let next = closed.headings.iter().find(|h| h.key.title == "Next").unwrap();
         assert_eq!(closed.source_map[6], next.start);
         assert_eq!(closed.lines[next.start].text().trim_start_matches(['▌', ' ']), "Next");
+
+        // Back from the preview: the collapsed heading's row reads as the
+        // heading, never as a line hidden under it.
+        assert_eq!(source_line_at_preview_row(&closed.source_map, sub.start), 2);
+        assert_eq!(source_line_at_preview_row(&closed.source_map, next.start), 6);
+    }
+
+    #[test]
+    fn preview_rows_and_source_lines_map_both_ways() {
+        // Lines 0–1 share row 0 (a dropped fence before its code), line 2
+        // wraps over rows 1–2, lines 3–5 are one table drawn on rows 3–6.
+        let map = [0, 0, 1, 3, 3, 3, 7];
+        assert_eq!(source_line_at_preview_row(&map, 0), 0);
+        assert_eq!(source_line_at_preview_row(&map, 1), 2);
+        assert_eq!(source_line_at_preview_row(&map, 2), 2, "inside a wrapped line");
+        assert_eq!(source_line_at_preview_row(&map, 5), 3, "inside the table");
+        assert_eq!(source_line_at_preview_row(&map, 7), 6);
+        assert_eq!(source_line_at_preview_row(&map, 100), 6);
+        assert_eq!(source_line_at_preview_row(&[], 4), 0);
+
+        assert_eq!(preview_row_of_source_line(&map, 2), 1);
+        assert_eq!(preview_row_of_source_line(&map, 4), 3);
+        assert_eq!(preview_row_of_source_line(&map, 7), 7, "the rope's empty last line");
+        assert_eq!(preview_row_of_source_line(&[], 3), 0);
     }
 
     fn syntax_dialog(error_count: usize) -> SyntaxErrorDialog {

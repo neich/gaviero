@@ -2641,6 +2641,62 @@ pub(super) fn open_change_diff(
     Ok(())
 }
 
+/// Alt+P: move the active markdown buffer to the next preview layout, keeping
+/// the file line the user is reading at the top of the pane that shows it next.
+///
+/// Every layout changes pane widths, so wrapped rows move: the line is only
+/// recorded here, and the next render resolves it against the new geometry.
+/// Off → split anchors the source pane (the preview follows it); split →
+/// preview-only anchors the preview; preview-only → off anchors the source and
+/// moves a cursor left off screen into view, so the next keystroke does not
+/// jump back to wherever it was before the preview.
+pub(super) fn cycle_preview_mode(app: &mut App) {
+    let line = visible_top_source_line(app);
+    let next = app.preview_mode().cycle();
+    app.set_preview_mode(next);
+    app.set_preview_scroll(0);
+    // Force a re-sync: the editor top may be unchanged, and the preview must
+    // not stay pinned at 0 behind a scrolled source.
+    app.preview_synced_top = None;
+    if !next.is_active() {
+        clear_preview_link_hover(app);
+    }
+    let (Some(line), Some(buf)) = (line, app.buffers.get_mut(app.active_buffer)) else {
+        return;
+    };
+    match next {
+        MarkdownPreviewMode::Split => buf.request_top_line(line, false),
+        MarkdownPreviewMode::PreviewOnly => buf.preview_top_request = Some(line),
+        MarkdownPreviewMode::Off => buf.request_top_line(line, true),
+    }
+}
+
+/// File line at the top of what the active buffer shows now: the rendered
+/// preview when one is on screen (its scroll can differ from the source's),
+/// else the source pane. `None` before anything was drawn.
+fn visible_top_source_line(app: &App) -> Option<usize> {
+    let buf = app.buffers.get(app.active_buffer)?;
+    if let Some(preview) = app.layout.preview_area
+        && buf.preview_mode.is_active()
+    {
+        let inner = super::render::markdown_preview_inner(preview, buf.preview_mode);
+        let layout = super::render::layout_preview(
+            &buf.text.to_string(),
+            &buf.preview_folds,
+            super::render::preview_content_width(inner),
+            app.theme.default_style(),
+        );
+        return Some(super::render::source_line_at_preview_row(
+            &layout.source_map,
+            buf.preview_scroll,
+        ));
+    }
+    if app.layout.editor_area.is_empty() {
+        return None;
+    }
+    super::render::editor_top_source_line(buf, app.layout.editor_area)
+}
+
 /// Re-point the preview's *derived* state at the buffer that just became
 /// active.
 ///
@@ -3647,6 +3703,100 @@ mod tests {
         assert_eq!(app.buffers[0].preview_folds.len(), 1, "release on the same cell folds");
         assert!(app.preview_selection.is_none());
         assert!(app.internal_clipboard.is_empty(), "a click copies nothing");
+        cleanup_session(dir.path());
+    }
+
+    /// File line drawn at the top of the source pane on the last render.
+    fn editor_top_line(app: &App) -> usize {
+        super::super::render::editor_top_source_line(
+            &app.buffers[app.active_buffer],
+            app.layout.editor_area,
+        )
+        .expect("source pane on screen")
+    }
+
+    /// Text of the first preview line on screen.
+    fn preview_top_text(app: &App) -> String {
+        app.preview_lines[app.preview_scroll()].text()
+    }
+
+    fn toggle_preview(app: &mut App) {
+        super::super::controller::handle_action(app, Action::TogglePreview);
+        render_app(app);
+    }
+
+    #[test]
+    fn alt_p_keeps_the_reading_position_in_every_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.md");
+        let body: String = (0..300).map(|i| format!("para {i}\n\n")).collect();
+        std::fs::write(&path, body).unwrap();
+        let mut app = agent_edit_app(dir.path());
+        open_file(&mut app, &path);
+        app.focus = Focus::Editor;
+        // Reading "para 50" (line 100); the cursor stays at the top of the file.
+        app.buffers[0].scroll.top_line = 100;
+        render_app(&mut app);
+        assert_eq!(editor_top_line(&app), 100);
+
+        // Off → split: the source keeps its top line and the preview follows.
+        toggle_preview(&mut app);
+        assert_eq!(app.preview_mode(), MarkdownPreviewMode::Split);
+        assert_eq!(editor_top_line(&app), 100);
+        assert_eq!(preview_top_text(&app), "para 50");
+
+        // Split → preview-only: still on the same paragraph, not at the top.
+        toggle_preview(&mut app);
+        assert_eq!(app.preview_mode(), MarkdownPreviewMode::PreviewOnly);
+        assert_eq!(preview_top_text(&app), "para 50");
+
+        // Read on in the preview, then back to the source: it opens where the
+        // preview was, and the cursor comes along so the next key stays here.
+        scroll_preview_lines(&mut app, 40);
+        render_app(&mut app);
+        assert_eq!(preview_top_text(&app), "para 70");
+        toggle_preview(&mut app);
+        assert_eq!(app.preview_mode(), MarkdownPreviewMode::Off);
+        assert_eq!(editor_top_line(&app), 140);
+        let buf = &app.buffers[0];
+        let (vp_h, _) = editor_viewport(buf.line_count(), app.layout.editor_area);
+        assert!(
+            (140..140 + vp_h).contains(&buf.cursor.line),
+            "cursor on line {} is off screen",
+            buf.cursor.line
+        );
+        cleanup_session(dir.path());
+    }
+
+    #[test]
+    fn alt_p_keeps_the_top_line_of_a_wrapped_source() {
+        // Halving the width doubles each line's rows, so keeping the old *row*
+        // offset would land the split view far earlier in the file.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wrapped.md");
+        let body: String = (0..120)
+            .map(|i| format!("line {i} {}\n", "word ".repeat(30)))
+            .collect();
+        std::fs::write(&path, body).unwrap();
+        let mut app = agent_edit_app(dir.path());
+        open_file(&mut app, &path);
+        app.focus = Focus::Editor;
+        app.buffers[0].word_wrap = true;
+        render_app(&mut app);
+        let (_, width) = editor_viewport(app.buffers[0].line_count(), app.layout.editor_area);
+        app.buffers[0].scroll.top_line = app.buffers[0].wrap_layout(width).cursor_segment(60, 0);
+        render_app(&mut app);
+        assert_eq!(editor_top_line(&app), 60);
+
+        toggle_preview(&mut app);
+        assert_eq!(editor_top_line(&app), 60);
+        assert!(preview_top_text(&app).starts_with("line 60 "), "{}", preview_top_text(&app));
+
+        toggle_preview(&mut app);
+        assert!(preview_top_text(&app).starts_with("line 60 "), "{}", preview_top_text(&app));
+
+        toggle_preview(&mut app);
+        assert_eq!(editor_top_line(&app), 60);
         cleanup_session(dir.path());
     }
 
