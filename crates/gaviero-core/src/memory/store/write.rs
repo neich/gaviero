@@ -22,7 +22,7 @@
 //!   `store_scoped` is their only caller.
 //!
 //! Unrelated reads (`recent_memories*`, `get_memory_kind`,
-//! `get_content`, `embedding_for`, `find_memory_by_tag`) live in
+//! `get_content`, `find_memory_by_tag`) live in
 //! `store/panel_ops.rs`. Search reads live in `store/search.rs`
 //! and `store/search_legacy.rs`.
 
@@ -464,39 +464,106 @@ impl MemoryStore {
     /// `(scope_level, scope_path)` in this store. Used by the
     /// [`super::super::stores::MemoryStores`] registry to detect
     /// cross-DB coverage by a broader scope before delegating the
-    /// actual write to the target store.
+    /// actual write to the target store. Rows in `except` do not count.
     pub async fn has_content_hash(
         &self,
         scope_level: i32,
         scope_path: &str,
         content_hash: &str,
+        except: &[i64],
     ) -> Result<bool> {
         let conn = self.conn.lock().await;
-        let hit: bool = conn
-            .prepare(
-                "SELECT 1 FROM memories
-                 WHERE content_hash = ?1 AND scope_level = ?2 AND scope_path = ?3
-                 LIMIT 1",
-            )?
-            .query_row(
-                rusqlite::params![content_hash, scope_level, scope_path],
-                |_| Ok(true),
-            )
-            .unwrap_or(false);
-        Ok(hit)
+        let ids = matching_active_ids(&conn, content_hash, scope_level, scope_path, None)?;
+        Ok(ids.iter().any(|id| !except.contains(id)))
     }
 
     /// Store a memory at a specific scope level with SHA-256 dedup.
     ///
     /// Dedup rules:
     /// - Same content_hash at same scope_path → reinforce (bump access_count).
+    ///   A superseded row restated word for word is put back in play.
     /// - Same content_hash at a broader scope → skip (already covered).
     /// - Same content_hash at a narrower scope → insert (may carry local nuance).
+    ///
+    /// Superseded rows never cover or semantically absorb a new write.
     pub async fn store_scoped(
         &self,
         scope: &WriteScope,
         content: &str,
         meta: &WriteMeta,
+    ) -> Result<StoreResult> {
+        self.store_scoped_inner(scope, content, meta, &[]).await
+    }
+
+    /// [`Self::store_scoped`] for a fact that replaces the rows in
+    /// `ignore`: the semantic-duplicate checks and the broader-scope
+    /// coverage checks skip them, since a correction is nearly identical
+    /// to the text it corrects and would otherwise be absorbed by it (and
+    /// a row moved to a narrower scope would be "covered" by itself). An
+    /// exact match at the same scope still deduplicates.
+    pub async fn store_scoped_replacing(
+        &self,
+        scope: &WriteScope,
+        content: &str,
+        meta: &WriteMeta,
+        ignore: &[i64],
+    ) -> Result<StoreResult> {
+        self.store_scoped_inner(scope, content, meta, ignore).await
+    }
+
+    /// Active, agent-replaceable records a short ref names: rows whose
+    /// content hash starts with `memory_ref` (8 lowercase hex characters,
+    /// see `retrieval::memory_ref`), `memory_kind = 'record'`, not
+    /// superseded, at scope levels 0–3 (with the `repo_id` / `module_path`
+    /// their scope needs), and from a source an agent may flag — never
+    /// user-authored or History rows. Anything else as `memory_ref` finds
+    /// nothing.
+    pub async fn find_by_ref(&self, memory_ref: &str) -> Result<Vec<RefMatch>> {
+        let valid = memory_ref.len() == 8
+            && memory_ref
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !valid {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().await;
+        let mut stmt = conn.prepare(
+            "SELECT id, content_hash, scope_level, repo_id, module_path, source
+               FROM memories
+              WHERE substr(content_hash, 1, 8) = ?1
+                AND memory_kind = 'record'
+                AND superseded_by IS NULL
+                AND scope_level BETWEEN 0 AND 3
+                AND (scope_level < 2 OR repo_id IS NOT NULL)
+                AND (scope_level <> 3 OR module_path IS NOT NULL)
+              ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map(rusqlite::params![memory_ref], |r| {
+                Ok(RefMatch {
+                    id: r.get(0)?,
+                    content_hash: r.get(1)?,
+                    scope_level: r.get(2)?,
+                    repo_id: r.get(3)?,
+                    module_path: r.get(4)?,
+                    source: crate::memory::trust_defaults::MemorySource::parse_str(
+                        r.get::<_, Option<String>>(5)?.as_deref().unwrap_or(""),
+                    ),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter(|m| crate::memory::trust_defaults::is_agent_flaggable(m.source))
+            .collect())
+    }
+
+    async fn store_scoped_inner(
+        &self,
+        scope: &WriteScope,
+        content: &str,
+        meta: &WriteMeta,
+        ignore: &[i64],
     ) -> Result<StoreResult> {
         let hash = schema::content_hash(content);
         let scope_level = scope.level_int();
@@ -529,18 +596,31 @@ impl MemoryStore {
         let ancestor_paths = broader_scope_paths(scope);
 
         if !skip_dedup {
-            // Check for exact duplicate at same scope (and same kind).
-            let existing: Option<i64> = conn
+            // Check for exact duplicate at same scope (and same kind). An
+            // active row wins over a superseded one.
+            let existing: Option<(i64, Option<i64>)> = conn
                 .prepare(
-                    "SELECT id FROM memories
-                     WHERE content_hash = ?1 AND scope_path = ?2 AND memory_kind = ?3",
+                    "SELECT id, superseded_by FROM memories
+                     WHERE content_hash = ?1 AND scope_path = ?2 AND memory_kind = ?3
+                     ORDER BY superseded_by IS NOT NULL
+                     LIMIT 1",
                 )?
                 .query_row(rusqlite::params![hash, scope_path, kind_str], |row| {
-                    row.get(0)
+                    Ok((row.get(0)?, row.get(1)?))
                 })
                 .ok();
 
-            if let Some(id) = existing {
+            if let Some((id, superseded_by)) = existing {
+                // Restating a retired fact word for word brings it back
+                // (same SQL as `clear_supersede`).
+                if superseded_by.is_some() {
+                    conn.execute(
+                        "UPDATE memories SET superseded_by = NULL, updated_at = datetime('now')
+                          WHERE id = ?1",
+                        rusqlite::params![id],
+                    )
+                    .context("reinstating a superseded memory")?;
+                }
                 // Reinforce: bump access count and timestamp
                 reinforce_memory(&conn, id)?;
                 tracing::debug!(id, "scoped store: deduplicated at same scope");
@@ -548,18 +628,10 @@ impl MemoryStore {
             }
 
             for (level, ancestor_path) in &ancestor_paths {
-                let covered: bool = conn
-                    .prepare(
-                        "SELECT 1 FROM memories
-                         WHERE content_hash = ?1 AND scope_level = ?2 AND scope_path = ?3
-                           AND memory_kind = ?4
-                         LIMIT 1",
-                    )?
-                    .query_row(
-                        rusqlite::params![hash, level, ancestor_path, kind_str],
-                        |_| Ok(true),
-                    )
-                    .unwrap_or(false);
+                let covered =
+                    matching_active_ids(&conn, &hash, *level, ancestor_path, Some(kind_str))?
+                        .iter()
+                        .any(|id| !ignore.contains(id));
                 if covered {
                     tracing::debug!(level, "scoped store: already covered at broader scope");
                     return Ok(StoreResult::AlreadyCovered);
@@ -577,6 +649,7 @@ impl MemoryStore {
                 &scope_path,
                 meta.memory_type.as_str(),
                 SEMANTIC_DEDUP_THRESHOLD,
+                ignore,
             )?
         {
             reinforce_memory(&conn, id)?;
@@ -600,6 +673,7 @@ impl MemoryStore {
                     &ancestor_path,
                     meta.memory_type.as_str(),
                     SEMANTIC_DEDUP_THRESHOLD,
+                    ignore,
                 )?
                 .is_some()
                 {
@@ -684,7 +758,60 @@ impl MemoryStore {
     }
 }
 
+/// A stored memory a short ref names ([`MemoryStore::find_by_ref`]).
+#[derive(Debug, Clone)]
+pub struct RefMatch {
+    pub id: i64,
+    pub content_hash: String,
+    pub scope_level: i32,
+    pub repo_id: Option<String>,
+    pub module_path: Option<String>,
+    pub source: crate::memory::trust_defaults::MemorySource,
+}
+
+impl RefMatch {
+    /// The scope the row lives at, as a write target.
+    pub fn write_scope(&self) -> Option<WriteScope> {
+        use crate::memory::scope::{SCOPE_GLOBAL, SCOPE_MODULE, SCOPE_REPO, SCOPE_WORKSPACE};
+        match self.scope_level {
+            SCOPE_GLOBAL => Some(WriteScope::Global),
+            SCOPE_WORKSPACE => Some(WriteScope::Workspace),
+            SCOPE_REPO => Some(WriteScope::Repo {
+                repo_id: self.repo_id.clone()?,
+            }),
+            SCOPE_MODULE => Some(WriteScope::Module {
+                repo_id: self.repo_id.clone()?,
+                module_path: self.module_path.clone()?,
+            }),
+            _ => None,
+        }
+    }
+}
+
 // ── Private helpers used only by `store_scoped` ───────────────────
+
+/// Ids of the active (not superseded) rows with `content_hash` at
+/// `(scope_level, scope_path)`, optionally of one `memory_kind`.
+fn matching_active_ids(
+    conn: &Connection,
+    content_hash: &str,
+    scope_level: i32,
+    scope_path: &str,
+    kind: Option<&str>,
+) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM memories
+          WHERE content_hash = ?1 AND scope_level = ?2 AND scope_path = ?3
+            AND (?4 IS NULL OR memory_kind = ?4) AND superseded_by IS NULL",
+    )?;
+    let ids = stmt
+        .query_map(
+            rusqlite::params![content_hash, scope_level, scope_path, kind],
+            |r| r.get(0),
+        )?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    Ok(ids)
+}
 
 fn reinforce_memory(conn: &Connection, id: i64) -> Result<()> {
     conn.execute(
@@ -723,6 +850,7 @@ fn find_semantic_duplicate(
     scope_path: &str,
     memory_type: &str,
     threshold: f32,
+    ignore: &[i64],
 ) -> Result<Option<i64>> {
     // C1: dedup never crosses kinds. Records dedup against records,
     // Summaries against Summaries, History never enters this path.
@@ -733,6 +861,7 @@ fn find_semantic_duplicate(
            AND scope_path = ?2
            AND memory_type = ?3
            AND memory_kind != 'history'
+           AND superseded_by IS NULL
            AND embedding IS NOT NULL
          ORDER BY updated_at DESC
          LIMIT 128",
@@ -750,6 +879,9 @@ fn find_semantic_duplicate(
 
     for row in rows {
         let (id, other_content, blob) = row?;
+        if ignore.contains(&id) {
+            continue;
+        }
         if lexical_overlap(content, &other_content) < 0.75 {
             continue;
         }

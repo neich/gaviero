@@ -11,8 +11,9 @@ use serde_json::Value as JsonValue;
 use serde_json::json;
 
 use super::consolidation_llm::ConsolidationLlm;
-use super::scope::{StoreResult, WriteMeta, WriteScope};
+use super::scope::{StoreKind, StoreResult, WriteMeta, WriteScope};
 use super::store::MemoryStore;
+use super::stores::MemoryStores;
 use super::trust_defaults::MemorySource;
 use super::writer::{InFlightRuns, Reenqueue, WriteResult, WriterMessage};
 
@@ -25,7 +26,27 @@ pub(crate) struct ConsolidationPrep {
     prompt: String,
 }
 
-/// Read the inputs for one consolidation run and render the prompt.
+/// The two stores a session consolidation works on: `(run_store,
+/// memory_store)`. Run rows live in the workspace store; the repo /
+/// module memories the run reads, writes, merges and supersedes live in
+/// the folder store of `repo_id`. Fails when that folder store cannot be
+/// resolved: there is no fallback to the workspace store.
+pub(crate) async fn session_stores(
+    stores: &MemoryStores,
+    repo_id: &str,
+) -> Result<(Arc<MemoryStore>, Arc<MemoryStore>)> {
+    let memory_store = stores
+        .get(&StoreKind::Folder {
+            repo_id: repo_id.to_string(),
+        })
+        .await
+        .map_err(|e| anyhow!("session consolidation: no folder store for repo {repo_id}: {e}"))?;
+    Ok((stores.workspace().clone(), memory_store))
+}
+
+/// Read the inputs for one consolidation run and render the prompt:
+/// candidates from `run_store`, existing memories and past runs from
+/// `memory_store` ([`session_stores`]).
 ///
 /// Split out of [`start_session_consolidate`] so the tests can drive a
 /// whole run inline (prepare → model → apply) while production keeps the
@@ -35,7 +56,8 @@ pub(crate) struct ConsolidationPrep {
 /// `None` means "nothing to consolidate" — the session produced no
 /// run-scoped rows at all.
 pub(crate) async fn prepare_session_consolidate(
-    store: &Arc<MemoryStore>,
+    run_store: &Arc<MemoryStore>,
+    memory_store: &Arc<MemoryStore>,
     repo_id: &str,
     module_path: &Option<String>,
     run_id: &str,
@@ -45,7 +67,7 @@ pub(crate) async fn prepare_session_consolidate(
         CandidateBrief, ExistingBrief, MAX_EXISTING_MEMORIES, build_prompt,
     };
 
-    let recent = match store.recent_memories_for_run(run_id, 24, 50).await {
+    let recent = match run_store.recent_memories_for_run(run_id, 24, 50).await {
         Ok(rows) => rows,
         Err(e) => {
             tracing::warn!(target: "memory_consolidator", error = %e, "skipping consolidate");
@@ -106,7 +128,7 @@ pub(crate) async fn prepare_session_consolidate(
             .map(|c| c.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        store
+        memory_store
             .consolidation_existing_memories(
                 landing_scope_level,
                 Some(repo_id),
@@ -132,7 +154,7 @@ pub(crate) async fn prepare_session_consolidate(
             .collect()
     };
 
-    let history = load_consolidation_history(store).await;
+    let history = load_consolidation_history(memory_store).await;
     let prompt = build_prompt(transcript, &candidates, &existing, &history);
     Some(ConsolidationPrep { candidates, prompt })
 }
@@ -142,7 +164,7 @@ pub(crate) async fn prepare_session_consolidate(
 /// deliberately leaves the writer task before returning.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_session_consolidate(
-    store: &Arc<MemoryStore>,
+    stores: &MemoryStores,
     llm: Option<&Arc<dyn ConsolidationLlm>>,
     reenqueue: &Reenqueue,
     in_flight: &InFlightRuns,
@@ -175,6 +197,7 @@ pub(crate) async fn start_session_consolidate(
         );
         return Ok(WriteResult::Skipped);
     }
+    let (run_store, memory_store) = session_stores(stores, &repo_id).await?;
     // Refuse a second concurrent run for the same conversation. A run is
     // identified by `run_id` throughout the audit trail, so overlapping
     // runs are indistinguishable afterwards and cannot be rolled back
@@ -203,8 +226,15 @@ pub(crate) async fn start_session_consolidate(
         }
     };
 
-    let Some(prep) =
-        prepare_session_consolidate(store, &repo_id, &module_path, &run_id, &transcript).await
+    let Some(prep) = prepare_session_consolidate(
+        &run_store,
+        &memory_store,
+        &repo_id,
+        &module_path,
+        &run_id,
+        &transcript,
+    )
+    .await
     else {
         release(in_flight, &run_id);
         return Ok(WriteResult::Skipped);
@@ -302,8 +332,14 @@ pub(crate) fn new_batch_id() -> String {
 
 /// Phase 2: apply the operations the model produced. Runs on the writer
 /// task — every write in this function is why the split exists.
+///
+/// New rows (summary, ADD, SUPERSEDE replacements) are written through
+/// the registry, so their repo / module scope routes them to the folder
+/// store. MERGE and SUPERSEDE act on that folder store, which owns the
+/// existing memories they name, and every audit row goes there too, so
+/// `/consolidate rollback` finds it.
 pub(crate) async fn apply_session_consolidate(
-    store: &Arc<MemoryStore>,
+    stores: &MemoryStores,
     repo_id: String,
     module_path: Option<String>,
     run_id: &str,
@@ -311,6 +347,8 @@ pub(crate) async fn apply_session_consolidate(
     candidates: &[super::session_consolidator::CandidateBrief],
     parsed: super::session_consolidator::ConsolidatorResponse,
 ) -> Result<WriteResult> {
+    let (_, store) = session_stores(stores, &repo_id).await?;
+    let store = &store;
     // Apply: ADD as a session_summary memory + apply each op against
     // the matching candidate. MERGE / SUPERSEDE / DROP are best-effort
     // and never block on each other.
@@ -339,11 +377,11 @@ pub(crate) async fn apply_session_consolidate(
             .with_type(super::scope::MemoryType::Factual)
             .with_kind(super::kind::MemoryKind::Summary)
             .with_tag(format!("session_summary:{run_id}"));
-        let outcome = store
+        let outcome = stores
             .store_scoped(&summary_scope, &parsed.session_summary, &meta)
             .await;
         let (memory_id, error) = match outcome {
-            Ok(res) => (stored_id(&res), None),
+            Ok(res) => (created_id(&res), None),
             Err(e) => {
                 tracing::warn!(
                     target: "memory_consolidator",
@@ -419,11 +457,11 @@ pub(crate) async fn apply_session_consolidate(
                     .with_importance(c.importance)
                     .with_type(super::scope::MemoryType::parse_str(&c.kind));
                 let (memory_id, error) =
-                    match store.store_scoped(&summary_scope, &c.text, &meta).await {
+                    match stores.store_scoped(&summary_scope, &c.text, &meta).await {
                         Ok(StoreResult::AlreadyCovered) => {
                             (None, Some("already covered; nothing to add".to_string()))
                         }
-                        Ok(res) => (stored_id(&res), None),
+                        Ok(res) => (created_id(&res), None),
                         Err(e) => {
                             tracing::warn!(target: "memory_consolidator", error = %e, "ADD failed");
                             (None, Some(format!("{e:#}")))
@@ -575,26 +613,37 @@ pub(crate) async fn apply_session_consolidate(
                 let meta = WriteMeta::for_source(MemorySource::LlmConsolidated)
                     .with_importance(c.importance)
                     .with_type(super::scope::MemoryType::parse_str(&c.kind));
-                let (memory_id, mut error) =
-                    match store.store_scoped(&summary_scope, &c.text, &meta).await {
-                        Ok(res) => (stored_id(&res), None),
-                        Err(e) => (None, Some(format!("{e:#}"))),
+                // `target` is the row the old one is superseded onto;
+                // `memory_id` (the audit id) only names a row this write
+                // created, so a rollback never retires a pre-existing row.
+                let (target, memory_id, mut error) =
+                    match stores.store_scoped(&summary_scope, &c.text, &meta).await {
+                        Ok(StoreResult::Inserted(id)) => (Some(id), Some(id), None),
+                        Ok(StoreResult::Deduplicated(id)) if id == supersedes_memory_id => (
+                            None,
+                            None,
+                            Some(
+                                "replacement deduplicated onto the memory it replaces"
+                                    .to_string(),
+                            ),
+                        ),
+                        Ok(StoreResult::Deduplicated(id)) => (Some(id), None, None),
+                        // The replacement was already covered by an existing
+                        // row, so there is nothing to supersede *with*.
+                        Ok(StoreResult::AlreadyCovered) => (
+                            None,
+                            None,
+                            Some(
+                                "replacement text was already covered; nothing to supersede with"
+                                    .to_string(),
+                            ),
+                        ),
+                        Err(e) => (None, None, Some(format!("{e:#}"))),
                     };
-                match memory_id {
-                    Some(id) if error.is_none() => {
-                        if let Err(e) = store.supersede_memory(supersedes_memory_id, id).await {
-                            error = Some(format!("{e:#}"));
-                        }
-                    }
-                    // The replacement was already covered by an existing
-                    // row, so there is nothing to supersede *with*.
-                    None if error.is_none() => {
-                        error = Some(
-                            "replacement text was already covered; nothing to supersede with"
-                                .to_string(),
-                        );
-                    }
-                    _ => {}
+                if let Some(new_id) = target
+                    && let Err(e) = store.supersede_memory(supersedes_memory_id, new_id).await
+                {
+                    error = Some(format!("{e:#}"));
                 }
                 if let Some(ref cause) = error {
                     tracing::warn!(target: "memory_consolidator", %cause, "SUPERSEDE failed");
@@ -721,13 +770,25 @@ const MERGE_TRUST: f32 = 0.8;
 /// Best-effort: a consolidator that cannot see its history is worse at
 /// self-correcting but still perfectly able to run, so a read failure
 /// degrades to no history rather than aborting the pass.
+///
+/// Only the consolidator's own runs: replacements written by a
+/// `supersedes` flag ([`super::writer::REPLACE_BATCH_PREFIX`]) share the
+/// audit trail but would be mislabelled as "your previous runs" and
+/// crowd the real ones out of the few slots.
 pub(crate) async fn load_consolidation_history(
     store: &Arc<MemoryStore>,
 ) -> Vec<super::session_consolidator::ConsolidationRunBrief> {
     use super::session_consolidator::{ConsolidationRunBrief, MAX_HISTORY_RUNS};
+    use super::writer::REPLACE_BATCH_PREFIX;
 
-    let runs = match store.recent_consolidation_runs(MAX_HISTORY_RUNS).await {
-        Ok(runs) => runs,
+    // Over-fetch: the query groups every audit row anyway, and the
+    // replacement batches dropped below must not shrink the window.
+    let runs = match store.recent_consolidation_runs(MAX_HISTORY_RUNS + 200).await {
+        Ok(runs) => runs
+            .into_iter()
+            .filter(|r| !r.batch_id.starts_with(REPLACE_BATCH_PREFIX))
+            .take(MAX_HISTORY_RUNS)
+            .collect::<Vec<_>>(),
         Err(e) => {
             tracing::warn!(
                 target: "memory_consolidator",
@@ -965,13 +1026,13 @@ fn trust_from(before_json: Option<&str>) -> Option<f32> {
         .map(|v| v as f32)
 }
 
-/// The id a store write landed on, if it produced one.
-fn stored_id(result: &super::scope::StoreResult) -> Option<i64> {
+/// The audit id of a store write: only a row the write created. A
+/// `Deduplicated` id names a row that existed before, which a rollback
+/// must not retire.
+fn created_id(result: &StoreResult) -> Option<i64> {
     match result {
-        super::scope::StoreResult::Inserted(id) | super::scope::StoreResult::Deduplicated(id) => {
-            Some(*id)
-        }
-        super::scope::StoreResult::AlreadyCovered => None,
+        StoreResult::Inserted(id) => Some(*id),
+        StoreResult::Deduplicated(_) | StoreResult::AlreadyCovered => None,
     }
 }
 
@@ -1111,7 +1172,8 @@ mod tests {
         transcript: &str,
     ) -> Result<WriteResult> {
         let Some(prep) =
-            prepare_session_consolidate(store, repo_id, &module_path, run_id, transcript).await
+            prepare_session_consolidate(store, store, repo_id, &module_path, run_id, transcript)
+                .await
         else {
             return Ok(WriteResult::Skipped);
         };
@@ -1119,7 +1181,7 @@ mod tests {
         let parsed = super::super::session_consolidator::parse_response(&raw)?;
         let batch_id = new_batch_id();
         apply_session_consolidate(
-            store,
+            &MemoryStores::from_single_store(store.clone()),
             repo_id.to_string(),
             module_path,
             run_id,
@@ -1288,7 +1350,7 @@ mod tests {
         let run_id = "run-transcript-filter";
         let store = store_with_transcript_and_extraction(run_id).await;
 
-        let prep = prepare_session_consolidate(&store, "r1", &None, run_id, "the transcript")
+        let prep = prepare_session_consolidate(&store, &store, "r1", &None, run_id, "the transcript")
             .await
             .expect("a session with rows prepares a run");
 
@@ -1315,7 +1377,7 @@ mod tests {
         let run_id = "run-transcript-prompt";
         let store = store_with_transcript_and_extraction(run_id).await;
 
-        let prep = prepare_session_consolidate(&store, "r1", &None, run_id, "USER: hello there")
+        let prep = prepare_session_consolidate(&store, &store, "r1", &None, run_id, "USER: hello there")
             .await
             .unwrap();
 
@@ -1353,7 +1415,7 @@ mod tests {
             .await
             .unwrap();
 
-        let prep = prepare_session_consolidate(&store, "r1", &None, run_id, "t")
+        let prep = prepare_session_consolidate(&store, &store, "r1", &None, run_id, "t")
             .await
             .expect("a transcript-only session still runs");
         assert!(prep.candidates.is_empty());
@@ -1391,7 +1453,7 @@ mod tests {
             .await
             .unwrap();
 
-        let prep = prepare_session_consolidate(&store, "r1", &None, run_id, "t")
+        let prep = prepare_session_consolidate(&store, &store, "r1", &None, run_id, "t")
             .await
             .unwrap();
 
@@ -1413,7 +1475,7 @@ mod tests {
         let embedder = Arc::new(MockEmbedder) as Arc<dyn Embedder>;
         let store = Arc::new(MemoryStore::in_memory(embedder).unwrap());
         assert!(
-            prepare_session_consolidate(&store, "r1", &None, "run-empty", "t")
+            prepare_session_consolidate(&store, &store, "r1", &None, "run-empty", "t")
                 .await
                 .is_none()
         );
@@ -1990,6 +2052,136 @@ mod tests {
         assert!(
             !live_ids(&store).await.contains(&sup.memory_id.unwrap()),
             "the replacement row should have been retired by the rollback"
+        );
+    }
+
+    /// Live (not superseded) record rows carrying `text`.
+    async fn unsuperseded_with(store: &Arc<MemoryStore>, text: &str) -> usize {
+        store
+            .list_for_skills_emit(500)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|(_, content, _)| content == text)
+            .count()
+    }
+
+    /// C1: an ADD that deduplicates onto an existing row records no
+    /// audit id, so rolling it back leaves that row alone.
+    #[tokio::test]
+    async fn rollback_keeps_a_memory_the_add_deduplicated_onto() {
+        let run_id = "run-rb-dedup-add";
+        let store = store_with_candidates(run_id, 1).await;
+        let existing = repo_row(&store, "candidate number 0", &WriteMeta::default()).await;
+
+        consolidate(
+            &store,
+            run_id,
+            json!({
+                "session_summary": "",
+                "operations": [{ "op": "ADD", "candidate_index": 0 }]
+            }),
+        )
+        .await;
+        let rows = store.consolidation_audit_for_run(run_id).await.unwrap();
+        let add = rows.iter().find(|r| r.kind == "add").unwrap();
+        assert!(add.applied, "{:?}", add.error);
+        assert_eq!(add.memory_id, None, "a deduplicated ADD created no row");
+
+        let outcome = process_consolidation_rollback(&store, &latest_batch_id(&store).await)
+            .await
+            .unwrap();
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert!(
+            live_ids(&store).await.contains(&existing),
+            "rollback must not retire the row the ADD deduplicated onto"
+        );
+    }
+
+    /// C2: a SUPERSEDE whose replacement deduplicates onto the very row
+    /// it replaces must not supersede that row with itself.
+    #[tokio::test]
+    async fn supersede_onto_itself_is_not_applied() {
+        let run_id = "run-sup-self";
+        let store = store_with_candidates(run_id, 1).await;
+        let old_id = repo_row(&store, "candidate number 0", &WriteMeta::default()).await;
+        let before = unsuperseded_with(&store, "candidate number 0").await;
+
+        consolidate(
+            &store,
+            run_id,
+            json!({
+                "session_summary": "",
+                "operations": [
+                    { "op": "SUPERSEDE", "candidate_index": 0, "supersedes_memory_id": old_id }
+                ]
+            }),
+        )
+        .await;
+        let rows = store.consolidation_audit_for_run(run_id).await.unwrap();
+        let sup = rows.iter().find(|r| r.kind == "supersede").unwrap();
+        assert!(!sup.applied, "self-supersede must not apply");
+        assert!(
+            sup.error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("deduplicated onto the memory it replaces"),
+            "{:?}",
+            sup.error
+        );
+        assert_eq!(sup.memory_id, None);
+        assert_eq!(
+            unsuperseded_with(&store, "candidate number 0").await,
+            before,
+            "the row must stay retrievable"
+        );
+        assert!(store.get_memory_row(old_id).await.unwrap().is_some());
+    }
+
+    /// C1 + C2: a SUPERSEDE that deduplicates onto a *different* existing
+    /// row applies, records no audit id, and its rollback reinstates the
+    /// old row while keeping the survivor.
+    #[tokio::test]
+    async fn rollback_of_deduplicated_supersede_keeps_the_survivor() {
+        let run_id = "run-rb-dedup-sup";
+        let store = store_with_candidates(run_id, 1).await;
+        let old_id = repo_row(&store, "the older belief about the thing", &WriteMeta::default()).await;
+        let survivor = repo_row(&store, "candidate number 0", &WriteMeta::default()).await;
+
+        consolidate(
+            &store,
+            run_id,
+            json!({
+                "session_summary": "",
+                "operations": [
+                    { "op": "SUPERSEDE", "candidate_index": 0, "supersedes_memory_id": old_id }
+                ]
+            }),
+        )
+        .await;
+        let rows = store.consolidation_audit_for_run(run_id).await.unwrap();
+        let sup = rows.iter().find(|r| r.kind == "supersede").unwrap();
+        assert!(sup.applied, "{:?}", sup.error);
+        assert_eq!(sup.memory_id, None);
+        assert_eq!(sup.related_id, Some(old_id));
+        assert_eq!(
+            unsuperseded_with(&store, "the older belief about the thing").await,
+            0,
+            "the old row is superseded onto the survivor"
+        );
+
+        let outcome = process_consolidation_rollback(&store, &latest_batch_id(&store).await)
+            .await
+            .unwrap();
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(
+            unsuperseded_with(&store, "the older belief about the thing").await,
+            1,
+            "rollback reinstates the old row"
+        );
+        assert!(
+            live_ids(&store).await.contains(&survivor),
+            "rollback must keep the pre-existing survivor"
         );
     }
 
@@ -2754,5 +2946,186 @@ mod tests {
         let batch_rows = store.consolidation_audit_for_batch(&history).await.unwrap();
         assert_eq!(batch_rows.len(), rows.len());
         assert!(batch_rows.iter().all(|r| r.run_id == run_id));
+    }
+
+    #[tokio::test]
+    async fn consolidator_history_leaves_out_replacements() {
+        use crate::memory::store::consolidation_ops::ConsolidationAuditRow;
+        use crate::memory::writer::REPLACE_BATCH_PREFIX;
+
+        let embedder = Arc::new(MockEmbedder) as Arc<dyn Embedder>;
+        let store = Arc::new(MemoryStore::in_memory(embedder).unwrap());
+        let log = |batch: String, prompt: &'static str| {
+            let store = store.clone();
+            async move {
+                store
+                    .log_consolidation_audit(ConsolidationAuditRow {
+                        run_id: "sess",
+                        batch_id: &batch,
+                        kind: "supersede",
+                        memory_id: None,
+                        related_id: Some(1),
+                        op_json: "{}",
+                        before_json: None,
+                        after_json: None,
+                        applied: true,
+                        error: None,
+                        prompt_version: prompt,
+                        scope: "repo",
+                        expected_outcome: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+        };
+        // Older consolidator runs first, then more replacements than the
+        // history has slots.
+        for i in 0..2 {
+            log(format!("consolidate-{i}"), "v1").await;
+        }
+        for i in 0..(super::super::session_consolidator::MAX_HISTORY_RUNS + 3) {
+            log(format!("{REPLACE_BATCH_PREFIX}turn-{i}"), "turn_annotations").await;
+        }
+
+        let history = load_consolidation_history(&store).await;
+        let ids: Vec<&str> = history.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        assert!(ids.iter().all(|id| id.starts_with("consolidate-")), "{ids:?}");
+    }
+
+    // ── Two-folder workspace: the folder store owns repo memories ─────
+
+    /// Workspace root + one library folder. Returns the temp dirs (kept
+    /// alive), the registry and the library's repo id.
+    fn two_folder_stores() -> (Vec<tempfile::TempDir>, Arc<MemoryStores>, String) {
+        let dirs: Vec<tempfile::TempDir> = (0..3).map(|_| tempfile::TempDir::new().unwrap()).collect();
+        let mut ws = crate::workspace::Workspace::single_folder(dirs[1].path().to_path_buf());
+        ws.add_root(dirs[2].path().to_path_buf(), Some("library".into()));
+        let stores = MemoryStores::open_with_paths(
+            dirs[1].path(),
+            &ws,
+            Arc::new(MockEmbedder) as Arc<dyn Embedder>,
+            "mock".to_string(),
+            &dirs[0].path().join("global.db"),
+        )
+        .unwrap();
+        let repo_id = crate::memory::repo_id::repo_id_for_folder(dirs[2].path());
+        (dirs, stores, repo_id)
+    }
+
+    /// One run-scope candidate in the workspace store and one existing
+    /// repo memory in the library folder store.
+    async fn seed_two_folders(stores: &MemoryStores, repo_id: &str, run_id: &str) {
+        stores
+            .store_scoped(
+                &WriteScope::Run {
+                    repo_id: repo_id.to_string(),
+                    run_id: run_id.to_string(),
+                },
+                "candidate: the library parser returns spans",
+                &WriteMeta::default(),
+            )
+            .await
+            .unwrap();
+        stores
+            .store_scoped(
+                &WriteScope::Repo {
+                    repo_id: repo_id.to_string(),
+                },
+                "existing library memory about the tokenizer",
+                &WriteMeta::for_source(MemorySource::LlmAnnotated),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// prepare → scripted model → apply, against the registry.
+    async fn consolidate_two_folders(stores: &MemoryStores, repo_id: &str, run_id: &str) -> String {
+        let (run_store, memory_store) = session_stores(stores, repo_id).await.unwrap();
+        let prep = prepare_session_consolidate(&run_store, &memory_store, repo_id, &None, run_id, "t")
+            .await
+            .expect("a candidate to consolidate");
+        let parsed = super::super::session_consolidator::parse_response(
+            &json!({
+                "session_summary": "library session summary",
+                "operations": [{ "op": "ADD", "candidate_index": 0 }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let batch_id = new_batch_id();
+        apply_session_consolidate(stores, repo_id.to_string(), None, run_id, &batch_id, &prep.candidates, parsed)
+            .await
+            .unwrap();
+        batch_id
+    }
+
+    async fn repo_contents(store: &MemoryStore, repo_id: &str) -> Vec<String> {
+        store
+            .search_at_level(
+                &crate::memory::scope::ScopeFilter::Repo {
+                    repo_id: repo_id.to_string(),
+                },
+                "",
+                50,
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.content)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn session_consolidation_sees_folder_memories() {
+        let (_dirs, stores, repo_id) = two_folder_stores();
+        seed_two_folders(&stores, &repo_id, "run-see").await;
+        let (run_store, memory_store) = session_stores(&stores, &repo_id).await.unwrap();
+        assert!(!Arc::ptr_eq(&run_store, &memory_store), "precondition: two DBs");
+        let prep = prepare_session_consolidate(&run_store, &memory_store, &repo_id, &None, "run-see", "t")
+            .await
+            .unwrap();
+        assert!(
+            prep.prompt.contains("existing library memory about the tokenizer"),
+            "the folder memory is offered as an existing memory"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_consolidation_writes_repo_rows_to_the_folder_store() {
+        let (_dirs, stores, repo_id) = two_folder_stores();
+        seed_two_folders(&stores, &repo_id, "run-write").await;
+        consolidate_two_folders(&stores, &repo_id, "run-write").await;
+
+        let (workspace, folder) = session_stores(&stores, &repo_id).await.unwrap();
+        let in_folder = repo_contents(&folder, &repo_id).await;
+        assert!(in_folder.iter().any(|c| c == "candidate: the library parser returns spans"), "{in_folder:?}");
+        assert!(folder.find_memory_by_tag("session_summary:run-write").await.unwrap().is_some());
+        assert!(repo_contents(&workspace, &repo_id).await.is_empty(), "nothing at repo scope in the workspace DB");
+        assert!(workspace.find_memory_by_tag("session_summary:run-write").await.unwrap().is_none());
+        assert!(!folder.consolidation_audit_for_run("run-write").await.unwrap().is_empty());
+        assert!(workspace.consolidation_audit_for_run("run-write").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_consolidation_rollback_reaches_the_folder_store() {
+        let (_dirs, stores, repo_id) = two_folder_stores();
+        seed_two_folders(&stores, &repo_id, "run-undo").await;
+        let batch_id = consolidate_two_folders(&stores, &repo_id, "run-undo").await;
+
+        let writer = spawn_writer_task(WriterConfig {
+            stores: stores.clone(),
+            llm: None,
+            observer: None,
+            manifest_observer: None,
+        });
+        let outcome = writer.consolidation_rollback(&batch_id).await.unwrap();
+        assert_eq!(outcome.reversed, 2, "the summary and the ADD");
+        let (_, folder) = session_stores(&stores, &repo_id).await.unwrap();
+        assert_eq!(
+            repo_contents(&folder, &repo_id).await,
+            vec!["existing library memory about the tokenizer".to_string()]
+        );
+        assert!(folder.find_memory_by_tag("session_summary:run-undo").await.unwrap().is_none());
     }
 }

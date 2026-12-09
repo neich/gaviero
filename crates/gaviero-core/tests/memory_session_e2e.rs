@@ -313,6 +313,7 @@ async fn e2e_subsequent_session_injects_memory() -> Result<()> {
         max_items: 5,
         token_budget: 2000,
         min_similarity: 0.0,
+        min_rerank_score: f32::NEG_INFINITY,
         ..ChatInjectionConfig::default()
     };
     let memory_scope = MemoryScope::from_context(&env.repo, Some(&env.repo), None, None);
@@ -434,6 +435,7 @@ async fn e2e_spilled_prompt_is_minimal() -> Result<()> {
             max_items: 5,
             token_budget: 2000,
             min_similarity: 0.0,
+            min_rerank_score: f32::NEG_INFINITY,
             ..ChatInjectionConfig::default()
         },
     )
@@ -766,6 +768,7 @@ async fn e2e_full_dev_session_simulation() -> Result<()> {
         max_items: 5,
         token_budget: 2000,
         min_similarity: 0.0,
+        min_rerank_score: f32::NEG_INFINITY,
         constitution_only: false,
         ..ChatInjectionConfig::default()
     };

@@ -42,8 +42,7 @@ use serde::{Deserialize, Serialize};
 /// `session_v5` strips `promotions` from the prompt. The parser still
 /// accepts a leftover `promotions` array (`#[serde(default)]`); apply
 /// records each as `kind=promotion` `applied=0` and writes nothing.
-/// Real promotion stays on `Consolidator::consolidate_run` /
-/// `promote_frequent_cross_scope`.
+/// Real promotion stays on `Consolidator::consolidate_run`.
 pub const PROMPT_VERSION: &str = "session_v5";
 
 /// Verbatim consolidator prompt. Kept as a single &'static so the
