@@ -426,6 +426,180 @@ fn note_round_trips_and_empty_removes() {
 }
 
 #[test]
+fn pin_unpin_close_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let card = dir.path();
+    assert_eq!(read_follow_ups(card).unwrap(), FollowUpsFile::default());
+    let now = now_ms();
+    let pin = |text: &str| FollowUpEdit::Pin { text: text.into() };
+
+    edit_follow_ups(card, &pin("  Should the lexer keep comments?  "), now).unwrap();
+    edit_follow_ups(card, &pin("Release notes for 0.2"), now).unwrap();
+    // The same text again is a no-op.
+    edit_follow_ups(card, &pin("Should the lexer keep comments?"), now).unwrap();
+    let file = read_follow_ups(card).unwrap();
+    let ids: Vec<&str> = file.pinned.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, ["f1", "f2"]);
+    assert_eq!(file.pinned[0].text, "Should the lexer keep comments?");
+    assert_eq!(file.next_id, 3);
+    assert!(follow_ups_path(card).ends_with(".gaviero/follow-ups.json"));
+
+    edit_follow_ups(card, &FollowUpEdit::NotDone { id: "f2".into() }, now + 5).unwrap();
+    assert_eq!(read_follow_ups(card).unwrap().pinned[1].not_done_ms, now + 5);
+
+    edit_follow_ups(card, &FollowUpEdit::Unpin { id: "f1".into() }, now).unwrap();
+    edit_follow_ups(card, &FollowUpEdit::Close { id: "f2".into() }, now).unwrap();
+    // Unknown ids change nothing.
+    edit_follow_ups(card, &FollowUpEdit::Close { id: "f9".into() }, now).unwrap();
+    let file = read_follow_ups(card).unwrap();
+    assert!(file.pinned.is_empty());
+    let dismissed: Vec<&str> = file.dismissed.iter().map(|d| d.text.as_str()).collect();
+    assert_eq!(dismissed, ["Release notes for 0.2"], "closing keeps it off the card");
+
+    // Ids are never reused.
+    edit_follow_ups(card, &pin("Benchmark the parser"), now).unwrap();
+    assert_eq!(read_follow_ups(card).unwrap().pinned[0].id, "f3");
+
+    // A dismissal older than the window is dropped on the next edit.
+    edit_follow_ups(card, &FollowUpEdit::Dismiss { text: "Old question".into() }, now).unwrap();
+    edit_follow_ups(card, &pin("Benchmark the parser"), now + WINDOW_MS + 1).unwrap();
+    assert!(read_follow_ups(card).unwrap().dismissed.is_empty());
+
+    let block = render_follow_ups_block(&read_follow_ups(card).unwrap().pinned).unwrap();
+    assert!(block.starts_with("<follow_ups>\n"), "{block}");
+    assert!(block.contains("- f3: Benchmark the parser\n"), "{block}");
+    assert!(block.ends_with("</follow_ups>"), "{block}");
+    assert_eq!(render_follow_ups_block(&[]), None);
+}
+
+#[test]
+fn sixth_pin_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = now_ms();
+    for i in 0..MAX_PINNED {
+        edit_follow_ups(dir.path(), &FollowUpEdit::Pin { text: format!("item {i}") }, now).unwrap();
+    }
+    let err = edit_follow_ups(dir.path(), &FollowUpEdit::Pin { text: "one more".into() }, now)
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "5 follow-ups are already pinned; close or unpin one first"
+    );
+    assert_eq!(read_follow_ups(dir.path()).unwrap().pinned.len(), MAX_PINNED);
+    // Re-pinning a pinned text is still a no-op, not a refusal.
+    edit_follow_ups(dir.path(), &FollowUpEdit::Pin { text: "item 0".into() }, now).unwrap();
+}
+
+#[test]
+fn unreadable_follow_ups_file_is_never_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = follow_ups_path(dir.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "{ not json").unwrap();
+    assert!(read_follow_ups(dir.path()).is_err());
+    let edit = FollowUpEdit::Pin { text: "anything".into() };
+    assert!(edit_follow_ups(dir.path(), &edit, now_ms()).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+}
+
+/// A response whose annotations claim pinned follow-ups are done.
+fn claims_done(body: &str, ids: &[&str]) -> String {
+    let ids: Vec<String> = ids.iter().map(|id| format!("{id:?}")).collect();
+    format!(
+        "{body}\n\n<turn_annotations>\n{{\"v\":1,\"flags\":[],\"follow_ups_done\":[{}]}}\n</turn_annotations>",
+        ids.join(",")
+    )
+}
+
+/// One project folder with `history`, built into a board at `now`.
+fn card_for(p: &Path, history: &str, now: i64) -> ProjectCard {
+    write_history(p, history);
+    let mut inp = inputs();
+    inp.targets = vec![p.to_path_buf()];
+    let board = OverviewCache::new().build(&inp, now);
+    board.cards.into_iter().next().expect("a card")
+}
+
+#[test]
+fn pinned_question_is_listed_once() {
+    let base = tempfile::tempdir().unwrap();
+    let p = base.path().join("p");
+    std::fs::create_dir_all(&p).unwrap();
+    let now = now_ms();
+    let history = turn(
+        "c1",
+        "t1",
+        "A",
+        now - HOUR,
+        &annotated("ok", "Thread", &["Keep the old API?", "Bump version?"]),
+    );
+    edit_follow_ups(&p, &FollowUpEdit::Pin { text: "Keep the old API?".into() }, now).unwrap();
+    let card = card_for(&p, &history, now);
+    assert_eq!(card.standing.open_questions, vec!["Bump version?".to_string()]);
+    assert_eq!(
+        card.follow_ups,
+        vec![FollowUp { id: "f1".into(), text: "Keep the old API?".into(), done_claimed: false }]
+    );
+}
+
+#[test]
+fn dismissed_question_leaves_the_card() {
+    let base = tempfile::tempdir().unwrap();
+    let p = base.path().join("p");
+    std::fs::create_dir_all(&p).unwrap();
+    let now = now_ms();
+    let history = turn(
+        "c1",
+        "t1",
+        "A",
+        now - HOUR,
+        &annotated("ok", "Thread", &["Keep the old API?", "Bump version?"]),
+    );
+    edit_follow_ups(&p, &FollowUpEdit::Dismiss { text: "Bump version?".into() }, now).unwrap();
+    let card = card_for(&p, &history, now);
+    assert_eq!(card.standing.open_questions, vec!["Keep the old API?".to_string()]);
+    assert!(card.follow_ups.is_empty());
+}
+
+#[test]
+fn done_claim_needs_a_newer_turn() {
+    let base = tempfile::tempdir().unwrap();
+    let p = base.path().join("p");
+    std::fs::create_dir_all(&p).unwrap();
+    let now = now_ms();
+    edit_follow_ups(&p, &FollowUpEdit::Pin { text: "Finish the lexer".into() }, now - 2 * HOUR)
+        .unwrap();
+    // A claim from before the pin does not count.
+    let mut history = turn("c1", "t1", "A", now - 3 * HOUR, &claims_done("done", &["f1"]));
+    assert!(!card_for(&p, &history, now).follow_ups[0].done_claimed);
+    // Neither does a newer turn that names another id.
+    history.push_str(&turn("c1", "t2", "A", now - HOUR, &claims_done("done", &["f7"])));
+    assert!(!card_for(&p, &history, now).follow_ups[0].done_claimed);
+    history.push_str(&turn("c1", "t3", "A", now - HOUR / 2, &claims_done("done", &["f1"])));
+    let card = card_for(&p, &history, now);
+    assert!(card.follow_ups[0].done_claimed);
+    // A claim never removes the pin.
+    assert_eq!(read_follow_ups(&p).unwrap().pinned.len(), 1);
+}
+
+#[test]
+fn not_done_clears_a_claim() {
+    let base = tempfile::tempdir().unwrap();
+    let p = base.path().join("p");
+    std::fs::create_dir_all(&p).unwrap();
+    let now = now_ms();
+    edit_follow_ups(&p, &FollowUpEdit::Pin { text: "Finish the lexer".into() }, now - 3 * HOUR)
+        .unwrap();
+    let mut history = turn("c1", "t1", "A", now - 2 * HOUR, &claims_done("done", &["f1"]));
+    assert!(card_for(&p, &history, now).follow_ups[0].done_claimed);
+    edit_follow_ups(&p, &FollowUpEdit::NotDone { id: "f1".into() }, now - HOUR).unwrap();
+    assert!(!card_for(&p, &history, now).follow_ups[0].done_claimed);
+    // A later claim marks it again.
+    history.push_str(&turn("c1", "t2", "A", now - HOUR / 2, &claims_done("done", &["f1"])));
+    assert!(card_for(&p, &history, now).follow_ups[0].done_claimed);
+}
+
+#[test]
 fn today_counts_turns_runs_and_cost() {
     let base = tempfile::tempdir().unwrap();
     let p = base.path().join("p");
