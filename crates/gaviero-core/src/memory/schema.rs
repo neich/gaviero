@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use rusqlite::Connection;
 
 /// Current schema version. Increment when adding a new migration.
-const CURRENT_VERSION: u32 = 21;
+const CURRENT_VERSION: u32 = 22;
 
 /// First schema version where the `memory_kind` discriminator exists.
 /// Used by [`needs_c1_backup`] to decide whether to take a one-shot
@@ -98,6 +98,9 @@ pub fn run_migrations(conn: &Connection, embedding_dims: usize) -> Result<()> {
     }
     if version < 21 {
         migrate_v21(conn).context("migration v21")?;
+    }
+    if version < 22 {
+        migrate_v22(conn).context("migration v22")?;
     }
 
     // Stamp the current version
@@ -279,7 +282,7 @@ fn migrate_v3(conn: &Connection, embedding_dims: usize) -> Result<()> {
 ///
 /// Adds scope hierarchy (global → workspace → repo → module → run) to the memories table.
 /// Creates FTS5 full-text index for hybrid vector + keyword search.
-/// Creates access log for cross-scope promotion heuristics.
+/// Creates the access log (no longer written; kept so old databases still open).
 /// Creates a new scope-partitioned vec table alongside the existing one.
 fn migrate_v4(conn: &Connection, embedding_dims: usize) -> Result<()> {
     let add_column_if_missing = |col: &str, typedef: &str| -> Result<()> {
@@ -411,7 +414,7 @@ fn migrate_v4(conn: &Connection, embedding_dims: usize) -> Result<()> {
     )
     .context("migrating vectors to scoped table")?;
 
-    // -- Access log for cross-scope promotion heuristics --
+    // -- Access log (no longer written; kept for existing databases) --
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS memory_access_log (
             memory_id   INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
@@ -566,8 +569,8 @@ fn migrate_v8(conn: &Connection) -> Result<()> {
 /// * `sleeptime_audit`: append-only log of every sleeptime operation
 ///   so a Tier C2 `/forget` audit trail / undo path can reverse them
 ///   manually if needed.
-/// * `retrieval_use`: per-(memory, turn) classification produced by the
-///   B6 telemetry pass. Long-lived; pruned to 90 days by sleeptime.
+/// * `retrieval_use`: per-(memory, turn) classification from the removed
+///   B6 telemetry pass. No longer written; kept for existing databases.
 fn migrate_v9(conn: &Connection) -> Result<()> {
     let has_superseded: bool = conn
         .prepare("SELECT 1 FROM pragma_table_info('memories') WHERE name = 'superseded_by'")
@@ -1074,6 +1077,26 @@ fn migrate_v21(conn: &Connection) -> Result<()> {
         END;",
     )
     .context("creating pattern page tables")?;
+    Ok(())
+}
+
+/// v22 — module paths always use `/`. Builds before 2026-08 stored a
+/// Windows module as `plans\kb_efficiency`, which the exact
+/// `module_path = ?` match never finds now that every reader and writer
+/// uses `/` (`module_path_for_file`). Fixes `module_path` on every row and
+/// the module rows' `scope_path` (`repo:<id>/module:<path>`, used for
+/// dedup). History rows are immutable and are not matched by module, so
+/// they keep their value. Idempotent: an older build stamping the DB back
+/// to 21 only makes this run again.
+fn migrate_v22(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "UPDATE memories SET module_path = replace(module_path, char(92), '/')
+          WHERE instr(module_path, char(92)) > 0 AND memory_kind <> 'history';
+         UPDATE memories SET scope_path = replace(scope_path, char(92), '/')
+          WHERE scope_level = 3 AND instr(scope_path, char(92)) > 0
+            AND memory_kind <> 'history';",
+    )
+    .context("normalizing module path separators")?;
     Ok(())
 }
 
@@ -1950,9 +1973,8 @@ mod tests {
 
     #[test]
     fn test_c1_trigger_rejects_cascade_delete_via_run_id() {
-        // Run-id based bulk delete is the path the writer task uses
-        // for `DeleteRun` (Tier S). It must NOT take history rows
-        // with it: history is provenance and must outlive the run.
+        // A run-id based bulk delete must NOT take history rows with
+        // it: history is provenance and must outlive the run.
         let conn = setup_conn();
         run_migrations(&conn, 8).unwrap();
         let _ = seed_history_row(&conn);
@@ -2116,5 +2138,55 @@ mod tests {
             )
             .unwrap();
         assert_eq!(trust, "high");
+    }
+
+    /// v22 turns legacy Windows module paths into `/` paths on records and
+    /// run rows, leaves History alone (its UPDATE trigger would abort the
+    /// migration), and is safe to run twice.
+    #[test]
+    fn v22_normalizes_backslash_module_paths_except_history() {
+        let conn = setup_conn();
+        run_migrations(&conn, 8).unwrap();
+        conn.pragma_update(None, "user_version", 21u32).unwrap();
+        conn.execute_batch(
+            r"INSERT INTO memories (namespace, key, content, scope_level, scope_path,
+                 repo_id, module_path, content_hash, memory_kind)
+              VALUES ('default', 'm', 'module note', 3, 'repo:r1/module:plans\kb_efficiency',
+                 'r1', 'plans\kb_efficiency', 'h1', 'record');
+              INSERT INTO memories (namespace, key, content, scope_level, scope_path,
+                 repo_id, module_path, content_hash, memory_kind)
+              VALUES ('default', 'run', 'run note', 4, 'repo:r1/run:c1',
+                 'r1', 'crates\gaviero-core', 'h2', 'record');
+              INSERT INTO memories (namespace, key, content, scope_level, scope_path,
+                 repo_id, module_path, content_hash, memory_kind)
+              VALUES ('default', 'hist', 'turn', 3, 'repo:r1/module:a\b',
+                 'r1', 'a\b', 'h3', 'history');",
+        )
+        .unwrap();
+
+        run_migrations(&conn, 8).unwrap();
+        let row = |key: &str| -> (String, String) {
+            conn.query_row(
+                "SELECT module_path, scope_path FROM memories WHERE key = ?1",
+                [key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            row("m"),
+            ("plans/kb_efficiency".into(), "repo:r1/module:plans/kb_efficiency".into())
+        );
+        assert_eq!(row("run"), ("crates/gaviero-core".into(), "repo:r1/run:c1".into()));
+        assert_eq!(row("hist"), (r"a\b".into(), r"repo:r1/module:a\b".into()));
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 22);
+
+        // An older build stamps 21 back; the rerun changes nothing.
+        conn.pragma_update(None, "user_version", 21u32).unwrap();
+        run_migrations(&conn, 8).unwrap();
+        assert_eq!(row("m").0, "plans/kb_efficiency");
     }
 }

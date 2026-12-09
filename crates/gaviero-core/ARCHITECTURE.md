@@ -103,7 +103,7 @@ gaviero-core/src/
 │  ├─ resolver.rs         Endpoint / config path resolution
 │  ├─ external_memory.rs  Competing memory-MCP detection
 │  └─ observer.rs         McpToolCallObserver
-├─ memory/                Multi-DB store, writer task, RRF retrieval, eval
+├─ memory/                Multi-DB store, writer task, vector retrieval, eval
 ├─ swarm/                 Six-phase pipeline + backends
 │  └─ backend/            AgentBackend + UnifiedStreamEvent
 │     ├─ claude_code.rs / codex.rs / cursor.rs / ollama.rs
@@ -225,13 +225,15 @@ UnifiedStreamEvent::FileBlock (or Cursor snapshot+revert / tool_agent PathsModif
 
 ```
 WRITE     WriterHandle::send → writer task: embed (no lock) → brief DB lock → optional ack (ACK_TIMEOUT_MS, 30s)
-RETRIEVE  retrieve_ranked: embed → MemoryStores::search_scoped (merged RRF default | cascade kill-switch)
+RETRIEVE  retrieve_ranked: embed → MemoryStores::multi_scope_retrieve (merged multi-scope)
           → score → optional rerank → injection_manifests
           Chat/swarm first-turn injection is a constitution filter (user-authored
           + Decision/Convention/Invariant/Preference); the archive is MCP `memory_search`.
 ```
 
 DBs: global `~/.config/gaviero/memory.db`; workspace+run `<workspace>/.gaviero/memory.db`; repo+module `<folder>/.gaviero/memory.db`.
+
+A folder's `repo_id` is the content of `<folder>/.gaviero/repo-id`, else the hash of its path (`repo_id_for_folder`), so a folder synced between machines or moved keeps its memories. [`memory/repo_id.rs`](src/memory/repo_id.rs) settles it while `MemoryStores` opens. It pins the id: the file's, else the id most of the folder's repo/module rows use. Then it moves rows written under the folder's other ids to it. History rows keep their id. Before the first move, a one-time backup of the DB goes to `~/.config/gaviero/memory-backups/<id>.db` (the folder beside the global DB). No backup means no move.
 
 ### MCP
 
