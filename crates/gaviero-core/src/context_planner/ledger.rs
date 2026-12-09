@@ -85,8 +85,6 @@ pub struct SessionLedger {
     pub continuity_mode: ContinuityMode,
     pub continuity_handle: Option<ContinuityHandle>,
 
-    pub injected_memory_ids: HashSet<i64>,
-
     /// Files whose full content was attached. Digest lets us detect
     /// modification and re-attach when the file changed.
     pub injected_file_digests: HashMap<PathBuf, ContentDigest>,
@@ -142,7 +140,6 @@ impl SessionLedger {
         Self {
             continuity_mode: profile.continuity_mode,
             continuity_handle: None,
-            injected_memory_ids: HashSet::new(),
             injected_file_digests: HashMap::new(),
             injected_outline_paths: HashSet::new(),
             injected_graph_decisions: HashMap::new(),
@@ -193,7 +190,6 @@ impl SessionLedger {
             "ledger_invalidated"
         );
         self.continuity_handle = None;
-        self.injected_memory_ids.clear();
         self.injected_file_digests.clear();
         self.injected_outline_paths.clear();
         self.injected_graph_decisions.clear();
@@ -229,7 +225,6 @@ impl SessionLedger {
         Self {
             continuity_mode: profile.continuity_mode,
             continuity_handle: persisted.continuity_handle,
-            injected_memory_ids: HashSet::new(),
             injected_file_digests: HashMap::new(),
             injected_outline_paths: HashSet::new(),
             injected_graph_decisions: HashMap::new(),
@@ -330,7 +325,6 @@ mod tests {
         let mut l = fixture_ledger();
         l.record_turn_dispatched();
         l.record_continuity_handle(ContinuityHandle::ClaudeSessionId("abc".into()));
-        l.injected_memory_ids.insert(42);
         l.injected_outline_paths.insert("src/foo.rs".into());
 
         let mut different_fp = l.fingerprint.clone();
@@ -339,7 +333,6 @@ mod tests {
 
         assert_eq!(l.turn_count, 0);
         assert!(l.continuity_handle.is_none());
-        assert!(l.injected_memory_ids.is_empty());
         assert!(l.injected_outline_paths.is_empty());
         assert_eq!(l.fingerprint.model, "opus");
     }

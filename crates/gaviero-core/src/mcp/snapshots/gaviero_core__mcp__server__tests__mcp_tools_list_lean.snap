@@ -12,7 +12,7 @@ expression: "&lean_pretty"
     "name": "memory_ping"
   },
   {
-    "description": "Hybrid search over Gaviero memories (repo + workspace + global). Read-only. Token cost: ~50-150 per result.",
+    "description": "Semantic search over Gaviero memories (repo + workspace + global). Read-only. Token cost: ~50-150 per result.",
     "name": "memory_search"
   }
 ]

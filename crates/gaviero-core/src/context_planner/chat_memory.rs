@@ -71,6 +71,9 @@ pub struct ChatMemoryOutcome {
     /// supplied). Exposed so hosts can show what the memory call returned
     /// without re-querying `injection_manifests`.
     pub manifest_payload: Option<JsonValue>,
+    /// Retrieval failed: the turn gets no memory, and hosts show this
+    /// message in the conversation.
+    pub error: Option<String>,
 }
 
 /// Run S1 retrieval without module context.
@@ -80,8 +83,8 @@ pub struct ChatMemoryOutcome {
 /// dispatch should use [`perform_injection_with_module`] so reads and
 /// post-turn writes resolve against the same scope.
 ///
-/// On retrieval error this returns an empty outcome and logs at
-/// `warn!` — the turn proceeds without memory rather than aborting.
+/// On retrieval error this returns an empty outcome with `error` set —
+/// the turn proceeds without memory rather than aborting.
 pub async fn perform_injection(req: ChatMemoryRequest<'_>) -> ChatMemoryOutcome {
     perform_injection_with_module(req, None).await
 }
@@ -110,6 +113,7 @@ pub async fn perform_injection_with_module(
                 token_budget: req.injection_config.token_budget,
             },
             manifest_payload: None,
+            error: None,
         };
     }
 
@@ -121,6 +125,7 @@ pub async fn perform_injection_with_module(
             .map(str::to_owned);
     }
 
+    let mut error = None;
     let injection = match retrieve_for_chat_with_reranker(
         req.stores,
         &scope,
@@ -135,6 +140,7 @@ pub async fn perform_injection_with_module(
         Ok(inj) => inj,
         Err(e) => {
             tracing::warn!(target: "memory_chat_injection", error = %e, "retrieve_for_chat failed");
+            error = Some(format!("{e:#}"));
             None
         }
     };
@@ -180,16 +186,16 @@ pub async fn perform_injection_with_module(
         injection,
         summary,
         manifest_payload,
+        error,
     }
 }
 
-/// Tier S / S3 + Tier B / B6: post-turn writer enqueueing.
+/// Tier S / S3: post-turn writer enqueueing.
 ///
-/// Fires `WriterMessage::TurnComplete` (extractor — Tier S / S3) and
-/// `WriterMessage::TelemetryClassify` (retrieval-use — Tier B / B6),
-/// each gated by its own `*_enabled` flag. Both are fire-and-forget;
-/// the user is never blocked. Failures log at `warn!` only — losing a
-/// post-turn enqueue is recoverable, dropping the user response is not.
+/// Fires `WriterMessage::TurnComplete` (extractor — Tier S / S3) when
+/// `extractor_enabled`. Fire-and-forget; the user is never blocked.
+/// Failures log at `warn!` only — losing a post-turn enqueue is
+/// recoverable, dropping the user response is not.
 ///
 /// Callers handle their own conversation-state bookkeeping (turn-id
 /// generation, module-path resolution); this helper just enqueues.
@@ -202,21 +208,13 @@ pub struct PostTurnRequest<'a> {
     pub run_id: &'a str,
     pub transcript: String,
     pub annotations: Option<JsonValue>,
-    /// Plain assistant response (post-strip), used by B6 telemetry to
-    /// classify which injected memories were "used" vs "unused" via
-    /// embedding cosine to the response.
-    pub response_text: String,
     /// `memory.extractor.enabled` resolved for the turn's scope.
     pub extractor_enabled: bool,
-    /// `memory.telemetry.enabled` resolved for the turn's scope.
-    pub telemetry_enabled: bool,
-    /// Resolved `memory.telemetry.*` classifier thresholds.
-    pub telemetry_cfg: crate::memory::telemetry::ClassifyConfig,
 }
 
 /// Enqueue post-turn writer messages per [`PostTurnRequest`].
 ///
-/// Returns `()` regardless of enqueue outcome — both messages are
+/// Returns `()` regardless of enqueue outcome — the message is
 /// intentionally fire-and-forget. Errors from a terminated writer
 /// task are logged but never propagated.
 pub fn enqueue_post_turn(req: PostTurnRequest<'_>) {
@@ -236,22 +234,6 @@ pub fn enqueue_post_turn(req: PostTurnRequest<'_>) {
             error = %e,
             turn_id = req.turn_id,
             "TurnComplete enqueue failed (writer task terminated?)"
-        );
-    }
-
-    if req.telemetry_enabled
-        && let Err(e) = req.writer.telemetry_classify(
-            req.turn_id,
-            req.session_id,
-            req.response_text,
-            req.telemetry_cfg,
-        )
-    {
-        tracing::warn!(
-            target: "memory_post_turn",
-            error = %e,
-            turn_id = req.turn_id,
-            "TelemetryClassify enqueue failed (writer task terminated?)"
         );
     }
 }
@@ -283,6 +265,32 @@ pub fn splice_into_selections(
     }
 }
 
+/// Add the project's pinned follow-ups (`<card dir>/.gaviero/follow-ups.json`)
+/// to a new chat as a `<follow_ups>` block, the same all-`None`
+/// [`MemorySelection`] shape as [`splice_into_selections`]. Returns the
+/// block's estimated tokens (4 bytes each); 0 when nothing is pinned or the
+/// file cannot be read. Needs no memory store.
+pub fn splice_follow_ups(card_dir: &Path, selections: &mut PlannerSelections) -> usize {
+    let Ok(file) = crate::overview::read_follow_ups(card_dir) else {
+        return 0;
+    };
+    let Some(block) = crate::overview::render_follow_ups_block(&file.pinned) else {
+        return 0;
+    };
+    let tokens = block.len().div_ceil(4);
+    selections.memory_selections.push(MemorySelection {
+        id: None,
+        namespace: None,
+        scope_label: None,
+        score: None,
+        trust: None,
+        content: block,
+        source_hash: None,
+        updated_at: None,
+    });
+    tokens
+}
+
 /// Build the JSON payload persisted to the `injection_manifests`
 /// table. Schema versioning: `v1-composite` for composite-only,
 /// `v2-rerank-blend` when any candidate carries a reranker score.
@@ -296,8 +304,8 @@ fn build_manifest_payload(
 ) -> JsonValue {
     let selected_ids: Vec<i64> = inj.items.iter().map(|m| m.id).collect();
     // Owning scope per selected row. Global / workspace / folder DBs have
-    // independent rowid spaces, so telemetry needs (scope_level, repo_id)
-    // to look each id up in the store that owns it.
+    // independent rowid spaces, so a manifest reader needs (scope_level,
+    // repo_id) to look each id up in the store that owns it.
     let selected: Vec<JsonValue> = inj
         .items
         .iter()
@@ -388,6 +396,41 @@ mod tests {
     use super::*;
     use crate::memory::{MemoryServices, ScopeMix, WriteMeta, WriteScope, hash_path};
 
+    #[test]
+    fn follow_ups_block_lists_pins() {
+        use crate::overview::{FollowUpEdit, edit_follow_ups};
+        let dir = tempfile::tempdir().unwrap();
+        for text in ["Finish the lexer", "Release   notes\nfor 0.2"] {
+            edit_follow_ups(dir.path(), &FollowUpEdit::Pin { text: text.into() }, 1).unwrap();
+        }
+        let mut selections = PlannerSelections::default();
+        let tokens = splice_follow_ups(dir.path(), &mut selections);
+        assert_eq!(selections.memory_selections.len(), 1);
+        let sel = &selections.memory_selections[0];
+        assert!(sel.id.is_none() && sel.namespace.is_none() && sel.scope_label.is_none());
+        let block = &sel.content;
+        assert!(block.starts_with("<follow_ups>\n"), "{block}");
+        assert!(block.contains("- f1: Finish the lexer\n"), "{block}");
+        assert!(block.contains("- f2: Release notes for 0.2\n"), "{block}");
+        assert!(block.contains("\"follow_ups_done\""), "{block}");
+        assert!(block.ends_with("</follow_ups>"), "{block}");
+        assert_eq!(tokens, block.len().div_ceil(4));
+    }
+
+    #[test]
+    fn no_pins_no_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut selections = PlannerSelections::default();
+        assert_eq!(splice_follow_ups(dir.path(), &mut selections), 0);
+        assert!(selections.memory_selections.is_empty());
+        // An unreadable file adds nothing either.
+        let path = crate::overview::follow_ups_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "nope").unwrap();
+        assert_eq!(splice_follow_ups(dir.path(), &mut selections), 0);
+        assert!(selections.memory_selections.is_empty());
+    }
+
     fn null_injection_config(enabled: bool) -> ChatInjectionConfig {
         ChatInjectionConfig {
             enabled,
@@ -400,6 +443,7 @@ mod tests {
             max_items: 5,
             token_budget: 400,
             min_similarity: 0.0,
+            min_rerank_score: f32::NEG_INFINITY,
             ..ChatInjectionConfig::default()
         }
     }
@@ -490,7 +534,7 @@ mod tests {
         );
     }
 
-    /// Telemetry routes each injected id to its owning store, so the
+    /// Ids are only unique within their owning store, so the
     /// manifest must record every selected row's scope alongside the
     /// legacy `selected_ids` list.
     #[tokio::test]
@@ -618,10 +662,7 @@ mod tests {
             run_id: "r-1",
             transcript: "user: hi\nassistant: hi back".into(),
             annotations: None,
-            response_text: "hi back".into(),
             extractor_enabled: false,
-            telemetry_enabled: false,
-            telemetry_cfg: Default::default(),
         });
         // The writer task is async; just confirm we didn't enqueue
         // anything on the synchronous side.
@@ -653,5 +694,38 @@ mod tests {
         .await;
         // No writes → retrieval surfaces nothing → injection is None.
         assert_eq!(outcome.summary.items_injected, 0);
+    }
+
+    /// A failing retrieval gives the turn no memory and reports why.
+    #[tokio::test]
+    async fn chat_injection_error_is_reported() {
+        let stores = crate::memory::MemoryStores::for_tests_in_memory(std::sync::Arc::new(
+            crate::memory::embedder::FailingEmbedder,
+        ))
+        .unwrap();
+        let cfg = null_injection_config(true);
+        let rcfg = null_retrieval_config();
+        let outcome = perform_injection(ChatMemoryRequest {
+            stores: &stores,
+            writer: None,
+            workspace_root: std::path::Path::new("/tmp/wsx"),
+            folder_root: None,
+            user_prompt: "hello",
+            turn_id: "t-err",
+            session_id: "s-err",
+            injection_config: &cfg,
+            retrieval_config: &rcfg,
+            reranker: None,
+            rerank_config: None,
+            manifests_enabled: true,
+            capture_candidate_pool: true,
+            embedder_name: "failing",
+            reranker_name: None,
+        })
+        .await;
+        assert!(outcome.injection.is_none());
+        assert_eq!(outcome.summary.items_injected, 0);
+        let error = outcome.error.expect("retrieval error is reported");
+        assert!(error.contains("embedder offline"), "{error}");
     }
 }

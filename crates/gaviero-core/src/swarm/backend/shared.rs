@@ -357,6 +357,7 @@ Rules:
 - `scope` ∈ { run, module, repo, workspace, global }
 - `importance` ∈ [0.0, 1.0]; emit only ≥ 0.3. 0.9+ = architectural; 0.6–0.9 = module-level; 0.3–0.6 = local.
 - 0–5 flags per turn. `{"flags": []}` is valid; **do not skip the block**.
+- A flag may add `"supersedes": ["a1b2c3d4"]`: refs of stored memories (the 8-character code shown in `<project_memory>`, or `ref` in memory_search) that it shows to be wrong or out of date.
 - Do NOT flag: generic programming knowledge, restatements of the user's request, tentative plans, assistant intent. Only outcomes.
 - Emit valid JSON — no code fences around the block, no trailing commentary."#;
 

@@ -53,7 +53,7 @@ pub struct MemorySearchInput {
     /// Optional scope *restriction*. `"repo"` searches only memories
     /// scoped to this repository; `"workspace"` only the workspace
     /// store; `"global"` only the global store. When omitted, retrieval
-    /// merges all three via multi-scope hybrid search (RRF), not a
+    /// merges all three via multi-scope vector search, not a
     /// narrow→wide cascade. `"module"` and `"run"` need per-file /
     /// per-run context the MCP surface does not carry and produce an
     /// invalid_params error, as do unknown values.
@@ -86,6 +86,13 @@ pub struct MemorySearchResult {
     pub text: String,
     pub importance: f32,
     pub trust: f32,
+    /// Short ref (first 8 hex characters of the content hash), the id a
+    /// `<turn_annotations>` flag names in `supersedes`.
+    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+    pub memory_ref: Option<String>,
+    /// When the memory was written (`YYYY-MM-DD`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -395,9 +402,8 @@ pub struct MemoryGetInput {
     /// Row id from a `memory_search` result.
     pub id: i64,
     /// Owning scope, as returned by `memory_search`: `"global"` |
-    /// `"workspace"` | `"run"` (run rows live in the workspace store).
-    /// `"repo"` / `"module"` need folder context the MCP surface does
-    /// not carry and produce an invalid_params error.
+    /// `"workspace"` | `"run"` | `"repo"` | `"module"` (repo and module
+    /// mean this workspace root's folder).
     pub scope: String,
 }
 
@@ -467,9 +473,8 @@ pub struct MemoryFlagInput {
     /// Row id from a `memory_search` result.
     pub id: i64,
     /// Owning scope, as returned by `memory_search`: `"global"` |
-    /// `"workspace"` | `"run"` (run rows live in the workspace store).
-    /// `"repo"` / `"module"` need folder context the MCP surface does
-    /// not carry and produce an invalid_params error.
+    /// `"workspace"` | `"run"` | `"repo"` | `"module"` (repo and module
+    /// mean this workspace root's folder).
     pub scope: String,
     /// Why the memory is wrong or stale. Recorded verbatim in the audit
     /// row so a human can reverse the demotion by hand.

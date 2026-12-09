@@ -22,7 +22,7 @@ pub use bootstrap::{
 };
 pub use chat_memory::{
     ChatMemoryOutcome, ChatMemoryRequest, PostTurnRequest, enqueue_post_turn, perform_injection,
-    perform_injection_with_module, splice_into_selections,
+    perform_injection_with_module, splice_follow_ups, splice_into_selections,
 };
 pub use compaction::{CompactionPolicy, compact_replay, should_compact};
 pub use ledger::{
@@ -87,6 +87,7 @@ impl<'a> ContextPlanner<'a> {
                 graph_budget: input.graph_budget_tokens,
                 is_first_turn,
                 continuity_mode: Some(self.ledger.continuity_mode),
+                memory_error: None,
             },
         };
 
@@ -206,7 +207,8 @@ impl<'a> ContextPlanner<'a> {
                     .map(crate::memory::store::MemoryCandidate::from_scored)
                     .collect::<Vec<_>>(),
                 Err(e) => {
-                    tracing::warn!("planner retrieve_ranked failed: {e}");
+                    tracing::warn!("planner retrieve_ranked failed: {e:#}");
+                    out.metadata.memory_error = Some(format!("{e:#}"));
                     return;
                 }
             }
@@ -224,7 +226,11 @@ impl<'a> ContextPlanner<'a> {
                 }
             }
             let mut merged: Vec<crate::memory::store::MemoryCandidate> = Vec::new();
-            let mut seen_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+            // Keyed by store-qualified key: every root returns the same
+            // global / workspace rows, while repo rows of different folders
+            // may share an id.
+            let mut seen: std::collections::HashSet<crate::memory::MemoryKey> =
+                std::collections::HashSet::new();
             for root in roots {
                 let scope = crate::memory::MemoryScope::from_context(root, Some(root), None, None);
                 match crate::memory::retrieve_ranked(
@@ -244,9 +250,9 @@ impl<'a> ContextPlanner<'a> {
                             .iter()
                             .filter(|m| crate::memory::admit_auto_injection(m))
                         {
-                            let cand = crate::memory::store::MemoryCandidate::from_scored(item);
-                            if seen_ids.insert(cand.id) {
-                                merged.push(cand);
+                            if seen.insert(item.memory_key()) {
+                                merged
+                                    .push(crate::memory::store::MemoryCandidate::from_scored(item));
                             }
                         }
                     }
@@ -257,6 +263,11 @@ impl<'a> ContextPlanner<'a> {
                             error = %e,
                             "planner retrieve_ranked (workspace-wide) failed for folder"
                         );
+                        // No partial memory: the other folders' rows are
+                        // dropped too, and the caller shows the error.
+                        out.metadata.memory_error =
+                            Some(format!("{}: {e:#}", root.display()));
+                        return;
                     }
                 }
             }
@@ -274,7 +285,6 @@ impl<'a> ContextPlanner<'a> {
         // One MemorySelection per candidate (V9 §11 M3 acceptance:
         // "planner logs show memory IDs ... per selection").
         for c in &candidates {
-            self.ledger.injected_memory_ids.insert(c.id);
             tracing::info!(
                 target: "turn_metrics",
                 memory_id = c.id,
@@ -936,5 +946,59 @@ mod tests {
         assert!(sel.graph_selections.is_empty());
         assert_eq!(sel.skill_selections.len(), 1);
         assert_eq!(sel.skill_selections[0].name, "lint");
+    }
+
+    /// A retrieval error leaves the memory arm empty and is recorded for
+    /// the caller — on the single-folder path and the per-folder fan-out.
+    #[tokio::test]
+    async fn planner_memory_error_is_recorded() {
+        let profile = fixture_profile();
+        let stores = crate::memory::MemoryStores::for_tests_in_memory(Arc::new(
+            crate::memory::embedder::FailingEmbedder,
+        ))
+        .unwrap();
+        let workspace = std::path::PathBuf::from("/tmp/ws-err");
+        let other = std::path::PathBuf::from("/tmp/ws-err-other");
+        let extra = [other.as_path()];
+        let namespaces = vec!["ws".to_string()];
+        for extra_folders in [&[][..], &extra[..]] {
+            let fp = PlannerFingerprint::from_profile(&profile);
+            let mut ledger = SessionLedger::new(&profile, fp);
+            let mut planner = ContextPlanner {
+                memory: Some(&stores),
+                repo_map: None,
+                ledger: &mut ledger,
+                workspace_root: &workspace,
+            };
+            let input = PlannerInput {
+                user_message: "hello",
+                explicit_refs: &[],
+                seed_paths: &[],
+                provider_profile: &profile,
+                read_namespaces: &namespaces,
+                graph_budget_tokens: 0,
+                memory_query_override: None,
+                memory_limit: 5,
+                file_ref_blobs: &[],
+                pre_fetched_impact_text: None,
+                pre_fetched_graph_context: None,
+                pre_fetched_memory_context: None,
+                extra_folder_paths: extra_folders,
+                extra_repo_maps: &[],
+                topology_config: crate::repo_map::TopologyConfig {
+                    enabled: false,
+                    ..crate::repo_map::TopologyConfig::default()
+                },
+                pre_fetched_topology: None,
+                extra_topology_blocks: &[],
+                resolved_skills: &[],
+                bootstrap_arms: BootstrapArms::all(),
+            };
+            let sel = planner.plan(&input).await.unwrap();
+            assert!(sel.memory_selections.is_empty());
+            assert_eq!(sel.metadata.memory_count, 0);
+            let error = sel.metadata.memory_error.expect("error recorded");
+            assert!(error.contains("embedder offline"), "{error}");
+        }
     }
 }

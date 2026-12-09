@@ -1,7 +1,7 @@
 //! Gaviero as an MCP server (Tier A / A5).
 //!
 //! Eleven tools for subprocess coding agents — nine read-only:
-//! * `memory_search` — merged multi-scope hybrid search over memories
+//! * `memory_search` — merged multi-scope vector search over memories
 //!   (repo + workspace + global; `module` / `run` need per-file / per-run
 //!   identity that does not cross the shim)
 //! * `memory_get` — full stored row for one `memory_search` hit (id + scope)

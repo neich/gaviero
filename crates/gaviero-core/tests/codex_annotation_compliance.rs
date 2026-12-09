@@ -106,6 +106,7 @@ fn empty_planner_selections() -> PlannerSelections {
             graph_budget: 0,
             is_first_turn: true,
             continuity_mode: None,
+            memory_error: None,
         },
     }
 }

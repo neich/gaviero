@@ -441,6 +441,7 @@ mod tests {
                 graph_budget: 8000,
                 is_first_turn: true,
                 continuity_mode: Some(ContinuityMode::NativeResume),
+                memory_error: None,
             },
         }
     }

@@ -873,7 +873,7 @@ impl GavieroMcpServer {
     // ── memory_search ───────────────────────────────────────────────
     #[tool(
         name = "memory_search",
-        description = "Hybrid search over Gaviero memories (repo + workspace + global). Read-only. Token cost: ~50-150 per result.",
+        description = "Semantic search over Gaviero memories (repo + workspace + global). Read-only. Token cost: ~50-150 per result.",
         annotations(read_only_hint = true, idempotent_hint = true)
     )]
     async fn memory_search(
@@ -945,7 +945,7 @@ impl GavieroMcpServer {
         // `module` is deliberately still out of reach: it derives from
         // `owned_paths`, which is per-file context the shim does not carry.
         let repo_folder = {
-            let repo_id = crate::memory::hash_path(&self.memory_root);
+            let repo_id = crate::memory::repo_id_for_folder(&self.memory_root);
             match self
                 .stores
                 .get(&crate::memory::StoreKind::Folder { repo_id })
@@ -979,47 +979,16 @@ impl GavieroMcpServer {
         .await
         .map_err(|e| ErrorData::internal_error(format!("retrieve_ranked: {e}"), None))?;
 
-        // C1.6 + BUG-1: post-filter the candidate list by memory_kind.
-        // The candidate mix spans physical DBs with independent rowid
-        // spaces (workspace + global today), so each row's kind lookup
-        // must be routed to the store that owns it via its persisted
-        // (scope_level, repo_id) — a fixed-store lookup would miss
-        // global ids or, worse, read a colliding workspace row's kind.
-        // Rows whose kind cannot be resolved are dropped when a filter
-        // is active (forgive only on `any`); a bad row degrades that
-        // row, never the whole call.
+        // C1.6: post-filter the candidate list by memory_kind. Each
+        // `ScoredMemory` carries the kind read from its own store, so no
+        // per-row lookup (and no rowid-collision risk) is involved.
         let mut results: Vec<MemorySearchResult> = Vec::with_capacity(limit);
-        let mut warned_unresolvable = false;
         for m in out.items.iter() {
             if results.len() >= limit {
                 break;
             }
-            if let Some(want) = kind_filter {
-                let owning_store = match crate::memory::scope::store_kind_for_scope(
-                    m.scope_level,
-                    m.repo_id.as_deref(),
-                ) {
-                    Some(kind) => self.stores.get(&kind).await.ok(),
-                    None => None,
-                };
-                let got = match owning_store {
-                    Some(store) => store.get_memory_kind(m.id).await.ok().flatten(),
-                    None => {
-                        if !warned_unresolvable {
-                            warned_unresolvable = true;
-                            tracing::warn!(
-                                target: "mcp_server",
-                                memory_id = m.id,
-                                scope_level = m.scope_level,
-                                "memory_search kind filter: owning store unresolvable; dropping row(s)"
-                            );
-                        }
-                        None
-                    }
-                };
-                if got != Some(want) {
-                    continue;
-                }
+            if kind_filter.is_some_and(|want| m.kind != want) {
+                continue;
             }
             results.push(MemorySearchResult {
                 id: m.id,
@@ -1028,6 +997,8 @@ impl GavieroMcpServer {
                 text: m.content.clone(),
                 importance: m.importance,
                 trust: m.trust_score,
+                memory_ref: crate::memory::memory_ref(&m.content_hash).map(str::to_string),
+                date: m.created_at.get(..10).map(str::to_string),
             });
         }
         Ok(Json(MemorySearchOutput { results }))
@@ -1371,6 +1342,47 @@ impl GavieroMcpServer {
         self.memory_get_impl(input).await
     }
 
+    /// Resolve a `scope` string, as `memory_search` returns it, to the
+    /// store that owns rows at that scope, the scope level, and the repo
+    /// id for folder scopes. `repo` / `module` mean the folder store of
+    /// this server's memory root, resolved as `memory_search` does.
+    async fn store_for_scope(
+        &self,
+        tool: &str,
+        scope: &str,
+    ) -> Result<(Arc<crate::memory::MemoryStore>, i32, Option<String>), ErrorData> {
+        use crate::memory::scope::{SCOPE_GLOBAL, SCOPE_MODULE, SCOPE_REPO, SCOPE_RUN, SCOPE_WORKSPACE};
+        match scope.trim() {
+            "global" => Ok((self.stores.global().clone(), SCOPE_GLOBAL, None)),
+            "workspace" => Ok((self.stores.workspace().clone(), SCOPE_WORKSPACE, None)),
+            "run" => Ok((self.stores.workspace().clone(), SCOPE_RUN, None)),
+            folder @ ("repo" | "module") => {
+                let repo_id = crate::memory::repo_id_for_folder(&self.memory_root);
+                let store = self
+                    .stores
+                    .get(&crate::memory::StoreKind::Folder {
+                        repo_id: repo_id.clone(),
+                    })
+                    .await
+                    .map_err(|_| {
+                        ErrorData::invalid_params(
+                            format!("{tool}.scope: no folder store for this workspace root"),
+                            None,
+                        )
+                    })?;
+                let level = if folder == "repo" { SCOPE_REPO } else { SCOPE_MODULE };
+                Ok((store, level, Some(repo_id)))
+            }
+            other => Err(ErrorData::invalid_params(
+                format!(
+                    "{tool}.scope: unknown value {other:?}; expected 'global' | 'workspace' | \
+                     'run' | 'repo' | 'module' (as returned by memory_search)"
+                ),
+                None,
+            )),
+        }
+    }
+
     /// In-process core of [`Self::memory_get`].
     async fn memory_get_impl(
         &self,
@@ -1378,37 +1390,15 @@ impl GavieroMcpServer {
     ) -> Result<Json<MemoryGetOutput>, ErrorData> {
         self.ensure_tool_allowed("memory_get")?;
         // `scope` names the owning *store* (ids are only unique per
-        // physical DB — the BUG-1 lesson). Run rows live in the
-        // workspace store; folder scopes need a repo_id the MCP
-        // surface does not carry, so they error loudly (PR-2
-        // precedent).
-        let store = match input.scope.trim() {
-            "global" => self.stores.global(),
-            "workspace" | "run" => self.stores.workspace(),
-            other @ ("repo" | "module") => {
-                return Err(ErrorData::invalid_params(
-                    format!(
-                        "memory_get.scope: {other:?} rows live in per-folder DBs keyed by a \
-                         repo_id the MCP surface does not carry; reachable scopes are \
-                         'global', 'workspace', and 'run'"
-                    ),
-                    None,
-                ));
-            }
-            other => {
-                return Err(ErrorData::invalid_params(
-                    format!(
-                        "memory_get.scope: unknown value {other:?}; expected 'global' | \
-                         'workspace' | 'run' (as returned by memory_search)"
-                    ),
-                    None,
-                ));
-            }
-        };
+        // physical DB — the BUG-1 lesson).
+        let (store, level, _) = self.store_for_scope("memory_get", &input.scope).await?;
+        // A row at another level is a different memory that happens to
+        // share the id in the same DB: a miss.
         let row = store
             .get_memory_row(input.id)
             .await
-            .map_err(|e| ErrorData::internal_error(format!("memory_get: {e}"), None))?;
+            .map_err(|e| ErrorData::internal_error(format!("memory_get: {e}"), None))?
+            .filter(|r| r.scope_level == level);
         let out = MemoryGetOutput {
             memory: row.map(|r| MemoryGetRow {
                 id: r.id,
@@ -1501,30 +1491,7 @@ impl GavieroMcpServer {
 
         // Same routing rule as `memory_get`: `scope` names the owning
         // *store*, because ids are only unique per physical DB.
-        let (scope_level, repo_id) = match input.scope.trim() {
-            "global" => (crate::memory::scope::SCOPE_GLOBAL, None),
-            "workspace" => (crate::memory::scope::SCOPE_WORKSPACE, None),
-            "run" => (crate::memory::scope::SCOPE_RUN, None),
-            other @ ("repo" | "module") => {
-                return Err(ErrorData::invalid_params(
-                    format!(
-                        "memory_flag.scope: {other:?} rows live in per-folder DBs keyed by a \
-                         repo_id the MCP surface does not carry; reachable scopes are \
-                         'global', 'workspace', and 'run'"
-                    ),
-                    None,
-                ));
-            }
-            other => {
-                return Err(ErrorData::invalid_params(
-                    format!(
-                        "memory_flag.scope: unknown value {other:?}; expected 'global' | \
-                         'workspace' | 'run' (as returned by memory_search)"
-                    ),
-                    None,
-                ));
-            }
-        };
+        let (_, scope_level, repo_id) = self.store_for_scope("memory_flag", &input.scope).await?;
 
         let reason = input.reason.trim();
         if reason.is_empty() {
@@ -2396,6 +2363,40 @@ mod tests {
         assert!(out.0.results.is_empty());
     }
 
+    #[tokio::test]
+    async fn memory_search_result_carries_ref_and_date() {
+        use crate::memory::scope::{MemoryType, WriteMeta, WriteScope};
+        use crate::memory::trust_defaults::MemorySource;
+
+        let s = fixture();
+        let text = "teal giraffe naming convention";
+        s.stores
+            .workspace()
+            .store_scoped(
+                &WriteScope::Workspace,
+                text,
+                &WriteMeta::for_source(MemorySource::LlmAnnotated).with_type(MemoryType::Decision),
+            )
+            .await
+            .unwrap();
+        let out = s
+            .memory_search(Parameters(MemorySearchInput {
+                query: text.into(),
+                scope_hint: None,
+                limit: Some(5),
+                kind: None,
+            }))
+            .await
+            .unwrap();
+        let hit = out.0.results.iter().find(|r| r.text == text).expect("found");
+        let want = crate::memory::schema::content_hash(text)[..8].to_string();
+        assert_eq!(hit.memory_ref.as_deref(), Some(want.as_str()));
+        let date = hit.date.as_deref().expect("date");
+        assert_eq!(date.len(), 10, "{date}");
+        let json = serde_json::to_value(hit).unwrap();
+        assert_eq!(json["ref"], serde_json::json!(want));
+    }
+
     /// C1.6: memory_search default-records-only filter excludes
     /// history rows even when retrieval ranks them at the top.
     #[tokio::test]
@@ -2529,8 +2530,8 @@ mod tests {
     }
 
     /// BUG-1: id collision across DBs. Global id N is a Record while
-    /// workspace id N is a History row; the default filter must route
-    /// each row's kind lookup to its own store. Pre-fix, the global
+    /// workspace id N is a History row; the default filter must use
+    /// each row's kind as read from its own store. Pre-fix, the global
     /// record's kind resolved via the colliding workspace row
     /// (History) and the record was wrongly dropped.
     #[tokio::test]
@@ -3254,7 +3255,8 @@ mod tests {
             ("node_doc", json!({"path": "src/core.rs"}), true),
             ("node_doc", json!({"path": 7}), false),
             ("memory_get", json!({"id": 1, "scope": "workspace"}), true),
-            ("memory_get", json!({"id": 1, "scope": "repo"}), false),
+            ("memory_get", json!({"id": 1, "scope": "repo"}), true),
+            ("memory_get", json!({"id": 1, "scope": "cosmic"}), false),
             ("memory_ping", json!({"nonce": "n", "depth": 0}), true),
             ("memory_ping", json!({"nonce": "n", "depth": 300}), false),
             ("memory_flag", json!({"id": 1, "scope": "workspace", "reason": "stale"}), true),
@@ -3816,7 +3818,9 @@ mod tests {
 
     /// PR-4: `memory_get` routes by the scope string to the owning
     /// store (disambiguating colliding ids), returns the full row,
-    /// treats misses as empty results, and rejects folder scopes.
+    /// treats misses (and rows at another level) as empty results, and
+    /// rejects folder scopes when the registry has no folder for the
+    /// server's root (`split_fixture` registers none).
     #[tokio::test]
     async fn memory_get_returns_row_per_scope_and_empty_on_miss() {
         use crate::memory::scope::{MemoryType, StoreResult, WriteMeta, WriteScope};
@@ -3891,8 +3895,11 @@ mod tests {
         // Miss (id that exists in neither store) → empty result.
         let out = get(gid + 999, "workspace").await.unwrap();
         assert!(out.0.memory.is_none());
+        // The workspace row asked for as a run row → a miss, not the row.
+        let out = get(wid, "run").await.unwrap();
+        assert!(out.0.memory.is_none(), "a row at another level is a miss");
 
-        // Folder scopes and unknown values → loud invalid_params.
+        // Folder scopes with no folder store, and unknown values → loud invalid_params.
         for bad in ["repo", "module", "cosmic"] {
             match get(gid, bad).await {
                 Err(err) => assert!(
@@ -4158,8 +4165,10 @@ mod tests {
         );
     }
 
-    /// (iii) Folder scopes and unknown values are invalid_params, same
-    /// rule as `memory_get` — the MCP surface carries no repo_id.
+    /// (iii) Unknown values, and folder scopes when the registry has no
+    /// folder for the server's root (`split_fixture` registers none), are
+    /// invalid_params — same rule as `memory_get`. A single-folder
+    /// workspace reaches repo scope (`memory_get_repo_row_in_single_folder_workspace`).
     #[tokio::test]
     async fn memory_flag_rejects_unreachable_and_unknown_scopes() {
         let sink = Arc::new(RecordingSink {
@@ -4180,6 +4189,66 @@ mod tests {
             sink.seen.lock().unwrap().is_empty(),
             "a rejected scope must never reach the sink"
         );
+    }
+
+    /// A single-folder workspace: `repo` resolves to the server root's
+    /// folder store (the workspace DB, aliased), `memory_get` returns the
+    /// repo row there, and `memory_flag` reaches the sink with the repo
+    /// level and repo id.
+    #[tokio::test]
+    async fn memory_get_repo_row_in_single_folder_workspace() {
+        use crate::memory::scope::{SCOPE_REPO, StoreResult, WriteMeta, WriteScope};
+        use crate::memory::trust_defaults::MemorySource;
+
+        let root = tempfile::tempdir().unwrap();
+        let global = tempfile::tempdir().unwrap();
+        let sink = Arc::new(RecordingSink {
+            accepted: true,
+            ..Default::default()
+        });
+        let s = folder_fixture(root.path(), global.path()).with_signal_sink(sink.clone());
+        let repo_id = crate::memory::repo_id_for_folder(root.path());
+        let id = match s
+            .stores
+            .store_scoped(
+                &WriteScope::Repo {
+                    repo_id: repo_id.clone(),
+                },
+                "teal heron repo convention",
+                &WriteMeta::for_source(MemorySource::LlmAnnotated),
+            )
+            .await
+            .unwrap()
+        {
+            StoreResult::Inserted(id) => id,
+            other => panic!("expected insert, got {other:?}"),
+        };
+
+        let row = s
+            .memory_get(Parameters(MemoryGetInput {
+                id,
+                scope: "repo".into(),
+            }))
+            .await
+            .unwrap()
+            .0
+            .memory
+            .expect("the repo row");
+        assert_eq!((row.scope.as_str(), row.text.as_str()), ("repo", "teal heron repo convention"));
+        // Same DB, wrong level → a miss.
+        let out = s
+            .memory_get(Parameters(MemoryGetInput {
+                id,
+                scope: "workspace".into(),
+            }))
+            .await
+            .unwrap();
+        assert!(out.0.memory.is_none());
+
+        s.memory_flag(Parameters(flag_input(id, "repo"))).await.unwrap();
+        let seen = sink.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!((seen[0].scope_level, seen[0].repo_id.as_deref()), (SCOPE_REPO, Some(repo_id.as_str())));
     }
 
     /// (iv) A `mcp.permissions` deny on `gaviero:memory_flag` is

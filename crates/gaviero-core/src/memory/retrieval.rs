@@ -27,7 +27,7 @@ use anyhow::Result;
 use super::scope::{
     MemoryScope, MemoryType, SCOPE_GLOBAL, SCOPE_MODULE, SCOPE_REPO, SCOPE_WORKSPACE,
 };
-use super::scoring::{ScoredMemory, SearchConfig};
+use super::scoring::{MemoryKey, ScoredMemory, SearchConfig};
 use super::stores::MemoryStores;
 use super::trust_defaults::MemorySource;
 
@@ -57,6 +57,11 @@ pub struct ChatInjectionConfig {
     /// Similarity floor; items below are dropped with
     /// `exclusion_reason = "below_min_similarity"`.
     pub min_similarity: f32,
+    /// Reranker floor (raw logit; `memory.chatInjection.minRerankScore`,
+    /// default 0): a reranked item below it is dropped with
+    /// `exclusion_reason = "below_min_rerank_score"`. Items the reranker
+    /// did not score (reranker off or failed) are never cut by it.
+    pub min_rerank_score: f32,
     /// When true (default), only constitution-admitted rows enter the
     /// first-turn prompt. MCP `memory_search` remains the archive.
     pub constitution_only: bool,
@@ -73,6 +78,7 @@ impl Default for ChatInjectionConfig {
             max_items: 5,
             token_budget: 400,
             min_similarity: 0.3,
+            min_rerank_score: 0.0,
             constitution_only: true,
             constitution_types: Self::default_constitution_types(),
         }
@@ -227,6 +233,11 @@ pub struct ChatInjection {
 #[derive(Debug, Clone)]
 pub struct CandidatePoolEntry {
     pub memory_id: i64,
+    /// Owning scope level; with `repo_id` and `memory_id` it forms the
+    /// row's [`MemoryKey`]. Not written to the manifest.
+    pub scope_level: i32,
+    /// Owning folder for repo / module rows. Not written to the manifest.
+    pub repo_id: Option<String>,
     pub scope_label: String,
     pub namespace: String,
     pub raw_similarity: f32,
@@ -245,35 +256,21 @@ pub struct CandidatePoolEntry {
     pub blended_score: Option<f32>,
 }
 
-/// B3: which retrieval algorithm to use. `Merged` is the default; the
-/// legacy `Cascade` path is gated behind `memory.retrieval.mode` for
-/// one release as a kill switch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RetrievalMode {
-    /// All scope levels in one parallel pool (B3 default).
-    Merged,
-    /// Pre-B3 cascade-with-early-exit kill switch.
-    Cascade,
-}
-
-impl RetrievalMode {
-    pub fn parse(name: &str) -> Self {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "cascade" => Self::Cascade,
-            _ => Self::Merged,
-        }
+impl CandidatePoolEntry {
+    /// This entry's [`MemoryKey`].
+    pub fn memory_key(&self) -> MemoryKey {
+        (self.scope_level, self.repo_id.clone(), self.memory_id)
     }
 }
 
-/// Settings block for the retrieval engine itself (mode + pool sizing).
+/// Settings block for the retrieval engine itself (pool sizing).
 ///
 /// Distinct from [`ChatInjectionConfig`] (which is a chat-only filter
 /// layer) and [`super::RerankConfig`] (B2). Resolved from
 /// `memory.retrieval.*` at workspace open and threaded into every call.
 #[derive(Debug, Clone)]
 pub struct RetrievalConfig {
-    pub mode: RetrievalMode,
-    /// Per-scope hybrid candidate cap (B3). Caps the pool fed to the
+    /// Per-scope vector candidate cap (B3). Caps the pool fed to the
     /// merge stage so a single noisy scope can't dominate.
     pub per_scope_top_k: usize,
     /// Cap on the merged pool *before* rerank (B3). Composite-rank
@@ -284,7 +281,6 @@ pub struct RetrievalConfig {
 impl Default for RetrievalConfig {
     fn default() -> Self {
         Self {
-            mode: RetrievalMode::Merged,
             per_scope_top_k: 20,
             max_merged_pool: 50,
         }
@@ -372,24 +368,14 @@ pub async fn retrieve_ranked_with_levels(
         .with_max_results(oversample)
         .with_per_level_limit(retrieval_cfg.per_scope_top_k)
         .with_level_restriction(level_restriction);
-    let raw = match retrieval_cfg.mode {
-        RetrievalMode::Merged => stores.multi_scope_retrieve(&search_cfg).await?,
-        #[allow(deprecated)]
-        RetrievalMode::Cascade => {
-            // Cascade is the legacy single-DB kill-switch. The
-            // workspace store is the closest equivalent of the
-            // pre-multi-DB behaviour.
-            stores
-                .workspace()
-                .search_scoped_cascade(&search_cfg)
-                .await?
-        }
-    };
+    let raw = stores.multi_scope_retrieve(&search_cfg).await?;
 
     let mut pool: Vec<CandidatePoolEntry> = raw
         .iter()
         .map(|m| CandidatePoolEntry {
             memory_id: m.id,
+            scope_level: m.scope_level,
+            repo_id: m.repo_id.clone(),
             scope_label: format_scope_label(m),
             namespace: m.namespace.clone(),
             raw_similarity: m.raw_similarity,
@@ -428,12 +414,12 @@ pub async fn retrieve_ranked_with_levels(
                 }
                 let blend_meta =
                     crate::memory::apply_reranker_blend(&mut kept, &scores, cfg.blend_weight);
-                let mut by_id: HashMap<i64, (f32, f32, f32)> = HashMap::new();
+                let mut by_key: HashMap<MemoryKey, (f32, f32, f32)> = HashMap::new();
                 for (m, (r, cal, b)) in kept.iter().zip(blend_meta.iter()) {
-                    by_id.insert(m.id, (*r, *cal, *b));
+                    by_key.insert(m.memory_key(), (*r, *cal, *b));
                 }
                 for entry in pool.iter_mut() {
-                    if let Some((r, cal, b)) = by_id.get(&entry.memory_id) {
+                    if let Some((r, cal, b)) = by_key.get(&entry.memory_key()) {
                         entry.rerank_score = Some(*r);
                         entry.rerank_calibrated = Some(*cal);
                         entry.blended_score = Some(*b);
@@ -464,9 +450,9 @@ pub async fn retrieve_ranked_with_levels(
     if kept.len() > limit {
         kept.truncate(limit);
     }
-    let kept_ids: HashSet<i64> = kept.iter().map(|m| m.id).collect();
+    let kept_keys: HashSet<MemoryKey> = kept.iter().map(ScoredMemory::memory_key).collect();
     for entry in pool.iter_mut() {
-        if entry.selected && !kept_ids.contains(&entry.memory_id) {
+        if entry.selected && !kept_keys.contains(&entry.memory_key()) {
             entry.selected = false;
             entry.exclusion_reason = Some("top_k_trim".to_string());
         }
@@ -543,24 +529,49 @@ pub async fn retrieve_for_chat_with_reranker(
         mut pool,
     } = out;
 
-    // Chat-side filtering: scope mix, min-similarity floor.
+    let (block, items, tokens_used) = apply_chat_filters(ranked, &mut pool, config);
+
+    Ok(Some(ChatInjection {
+        items,
+        block,
+        tokens_used,
+        token_budget: config.token_budget,
+        pool,
+    }))
+}
+
+/// Chat-side filtering (kind, scope mix, similarity and rerank floors,
+/// constitution), then `max_items` and the token budget. Marks every
+/// excluded entry in `pool` so the S4 manifest matches what the caller
+/// saw. Rows are matched by [`MemoryKey`]: the same id can exist in
+/// several stores. Returns the block, the emitted items and the tokens used.
+fn apply_chat_filters(
+    ranked: Vec<ScoredMemory>,
+    pool: &mut [CandidatePoolEntry],
+    config: &ChatInjectionConfig,
+) -> (String, Vec<ScoredMemory>, usize) {
+    // Chat-side filtering: scope mix, min-similarity floor, reranker floor.
     let mut kept: Vec<ScoredMemory> = Vec::with_capacity(ranked.len());
-    let mut filter_reasons: HashMap<i64, &'static str> = HashMap::new();
+    let mut filter_reasons: HashMap<MemoryKey, &'static str> = HashMap::new();
     for m in ranked {
         if !admit_auto_injection(&m) {
-            filter_reasons.insert(m.id, "kind_filter");
+            filter_reasons.insert(m.memory_key(), "kind_filter");
             continue;
         }
         if !config.scopes.admits(m.scope_level) {
-            filter_reasons.insert(m.id, "scope_filter");
+            filter_reasons.insert(m.memory_key(), "scope_filter");
             continue;
         }
         if m.raw_similarity < config.min_similarity {
-            filter_reasons.insert(m.id, "below_min_similarity");
+            filter_reasons.insert(m.memory_key(), "below_min_similarity");
+            continue;
+        }
+        if m.rerank_score.is_some_and(|s| s < config.min_rerank_score) {
+            filter_reasons.insert(m.memory_key(), "below_min_rerank_score");
             continue;
         }
         if !admit_constitution(&m, config) {
-            filter_reasons.insert(m.id, "constitution_filter");
+            filter_reasons.insert(m.memory_key(), "constitution_filter");
             continue;
         }
         kept.push(m);
@@ -573,24 +584,19 @@ pub async fn retrieve_for_chat_with_reranker(
 
     // Reflect chat filters / budget trims in the pool trace so the
     // S4 manifest matches what the caller actually saw.
-    let kept_ids: HashSet<i64> = items.iter().map(|m| m.id).collect();
+    let kept_keys: HashSet<MemoryKey> = items.iter().map(ScoredMemory::memory_key).collect();
     for entry in pool.iter_mut() {
-        if let Some(reason) = filter_reasons.get(&entry.memory_id) {
+        let key = entry.memory_key();
+        if let Some(reason) = filter_reasons.get(&key) {
             entry.selected = false;
             entry.exclusion_reason = Some((*reason).to_string());
-        } else if entry.selected && !kept_ids.contains(&entry.memory_id) {
+        } else if entry.selected && !kept_keys.contains(&key) {
             entry.selected = false;
             entry.exclusion_reason = Some("token_budget".to_string());
         }
     }
 
-    Ok(Some(ChatInjection {
-        items,
-        block,
-        tokens_used,
-        token_budget: config.token_budget,
-        pool,
-    }))
+    (block, items, tokens_used)
 }
 
 /// Render the `<project_memory>` block, stopping once the token budget is
@@ -620,9 +626,10 @@ fn render_block(
 
     for m in kept {
         let line = format!(
-            "- [{}] {}: {}\n",
+            "- [{}] {}{}: {}\n",
             format_scope_label(m),
             m.memory_type.as_str(),
+            ref_and_date(m),
             crate::secret_scan::redact(m.content.trim()).0
         );
         let hint_len = if emitted.is_empty() { 0 } else { hint.len() };
@@ -647,6 +654,28 @@ fn render_block(
     out.push_str(footer);
     let tokens_used = out.len().div_ceil(CHARS_PER_TOKEN);
     (out, emitted, tokens_used)
+}
+
+/// A memory's short ref: the first 8 characters of its content hash, when
+/// they are lowercase hex. Agents name a memory by it (`supersedes`); it is
+/// the same in every DB, unlike row ids.
+pub fn memory_ref(content_hash: &str) -> Option<&str> {
+    content_hash
+        .get(..8)
+        .filter(|r| r.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+/// ` (a1b2c3d4, 2026-05-02)`, leaving out a missing part; empty with neither.
+fn ref_and_date(m: &ScoredMemory) -> String {
+    let parts: Vec<&str> = [memory_ref(&m.content_hash), m.created_at.get(..10)]
+        .into_iter()
+        .flatten()
+        .collect();
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
+    }
 }
 
 fn format_scope_label(m: &ScoredMemory) -> String {
@@ -690,6 +719,30 @@ mod tests {
     }
 
     #[test]
+    fn injected_line_shows_ref_and_date() {
+        let mut m = scored(1, MemoryType::Decision, MemorySource::LlmAnnotated, "use the gate");
+        m.content_hash = "a1b2c3d4e5f6".into();
+        m.created_at = "2026-05-02 10:11:12".into();
+        let (block, _, _) = render_block(std::slice::from_ref(&m), 400, false);
+        assert!(
+            block.contains("- [workspace] decision (a1b2c3d4, 2026-05-02): use the gate\n"),
+            "{block}"
+        );
+
+        m.created_at = String::new();
+        let (block, _, _) = render_block(std::slice::from_ref(&m), 400, false);
+        assert!(block.contains("- [workspace] decision (a1b2c3d4): use the gate\n"), "{block}");
+
+        m.content_hash = "not-hex!".into();
+        let (block, _, _) = render_block(std::slice::from_ref(&m), 400, false);
+        assert!(block.contains("- [workspace] decision: use the gate\n"), "{block}");
+
+        assert_eq!(memory_ref("A1B2C3D4"), None);
+        assert_eq!(memory_ref("a1b2c3"), None);
+        assert_eq!(memory_ref("0123abcdef"), Some("0123abcd"));
+    }
+
+    #[test]
     fn render_block_empty_when_no_items() {
         let (block, items, tokens) = render_block(&[], 1000, false);
         assert!(block.is_empty());
@@ -698,29 +751,8 @@ mod tests {
     }
 
     #[test]
-    fn retrieval_mode_parses_known_aliases() {
-        assert!(matches!(
-            RetrievalMode::parse("merged"),
-            RetrievalMode::Merged
-        ));
-        assert!(matches!(
-            RetrievalMode::parse("MERGED"),
-            RetrievalMode::Merged
-        ));
-        assert!(matches!(
-            RetrievalMode::parse("cascade"),
-            RetrievalMode::Cascade
-        ));
-        // Anything else falls back to Merged so a typo never silently
-        // re-enables the kill switch.
-        assert!(matches!(RetrievalMode::parse("foo"), RetrievalMode::Merged));
-        assert!(matches!(RetrievalMode::parse(""), RetrievalMode::Merged));
-    }
-
-    #[test]
     fn retrieval_config_defaults_match_plan() {
         let c = RetrievalConfig::default();
-        assert!(matches!(c.mode, RetrievalMode::Merged));
         assert_eq!(c.per_scope_top_k, 20);
         assert_eq!(c.max_merged_pool, 50);
     }
@@ -753,9 +785,58 @@ mod tests {
             trust_score: 0.8,
             kind: crate::memory::MemoryKind::Record,
             raw_similarity: 0.9,
-            fts_rank: None,
             final_score: 0.9,
+            rerank_score: None,
         }
+    }
+
+    fn pool_entry(m: &ScoredMemory) -> CandidatePoolEntry {
+        CandidatePoolEntry {
+            memory_id: m.id,
+            scope_level: m.scope_level,
+            repo_id: m.repo_id.clone(),
+            scope_label: format_scope_label(m),
+            namespace: m.namespace.clone(),
+            raw_similarity: m.raw_similarity,
+            composite_score: m.final_score,
+            selected: true,
+            exclusion_reason: None,
+            rerank_score: None,
+            rerank_calibrated: None,
+            blended_score: None,
+        }
+    }
+
+    /// Global and workspace DBs have independent rowid spaces, so id 1
+    /// can be two different rows. The chat filter maps must keep them
+    /// apart: one row's exclusion never marks the other.
+    #[test]
+    fn same_id_in_two_stores_is_kept_twice() {
+        let mut global = scored(1, MemoryType::Decision, MemorySource::LlmAnnotated, "global rule");
+        global.scope_level = SCOPE_GLOBAL;
+        global.scope_path = "global".into();
+        let workspace = scored(1, MemoryType::Decision, MemorySource::LlmAnnotated, "ws rule");
+        let ranked = vec![global, workspace];
+
+        // Both scopes admitted: both rows are injected and selected.
+        let mut cfg = ChatInjectionConfig::default();
+        cfg.scopes.global = true;
+        let mut pool: Vec<_> = ranked.iter().map(pool_entry).collect();
+        let (_, items, _) = apply_chat_filters(ranked.clone(), &mut pool, &cfg);
+        assert_eq!(items.len(), 2);
+        assert!(pool.iter().all(|e| e.selected && e.exclusion_reason.is_none()));
+
+        // Global off (the default): only the global row is excluded.
+        let cfg = ChatInjectionConfig::default();
+        assert!(!cfg.scopes.global);
+        let mut pool: Vec<_> = ranked.iter().map(pool_entry).collect();
+        let (_, items, _) = apply_chat_filters(ranked, &mut pool, &cfg);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].scope_level, SCOPE_WORKSPACE);
+        assert!(!pool[0].selected);
+        assert_eq!(pool[0].exclusion_reason.as_deref(), Some("scope_filter"));
+        assert!(pool[1].selected, "the workspace row with the same id stays selected");
+        assert_eq!(pool[1].exclusion_reason, None);
     }
 
     #[test]
@@ -855,6 +936,7 @@ mod tests {
         let memory_scope = crate::memory::MemoryScope::from_context(root, Some(root), None, None);
         let mut cfg = ChatInjectionConfig {
             min_similarity: 0.0,
+            min_rerank_score: f32::NEG_INFINITY,
             ..ChatInjectionConfig::default()
         };
         let injection = retrieve_for_chat(&services.stores, &memory_scope, "hashing", &cfg)
@@ -907,6 +989,114 @@ mod tests {
         assert!(!open.block.contains(CONSTITUTION_ARCHIVE_HINT.trim_end()));
     }
 
+    /// Scores each candidate by the first word it contains from a fixed
+    /// table; unknown text scores 0.
+    struct TableReranker(Vec<(&'static str, f32)>);
+
+    #[async_trait::async_trait]
+    impl crate::memory::Reranker for TableReranker {
+        async fn rerank(&self, _query: &str, candidates: &[&str]) -> Result<Vec<f32>> {
+            Ok(candidates
+                .iter()
+                .map(|c| {
+                    self.0
+                        .iter()
+                        .find(|(word, _)| c.contains(word))
+                        .map(|(_, s)| *s)
+                        .unwrap_or(0.0)
+                })
+                .collect())
+        }
+
+        fn model_id(&self) -> &str {
+            "table"
+        }
+    }
+
+    async fn three_decisions(root: &std::path::Path) -> Arc<MemoryStores> {
+        use crate::memory::{MemoryServices, WriteMeta, WriteScope, hash_path};
+        let services = MemoryServices::for_tests_in_memory().unwrap();
+        let scope = WriteScope::Repo {
+            repo_id: hash_path(root),
+        };
+        for text in [
+            "alpha: the parser decision keeps spans",
+            "bravo: the parser decision drops trivia",
+            "charlie: the parser decision about colours",
+        ] {
+            services
+                .stores
+                .store_scoped(
+                    &scope,
+                    text,
+                    &WriteMeta::for_source(MemorySource::LlmAnnotated)
+                        .with_type(MemoryType::Decision),
+                )
+                .await
+                .unwrap();
+        }
+        services.stores.clone()
+    }
+
+    #[tokio::test]
+    async fn rerank_cutoff_drops_low_scores() {
+        let root = std::path::Path::new("/tmp/ws-rerank-cutoff");
+        let stores = three_decisions(root).await;
+        let memory_scope = crate::memory::MemoryScope::from_context(root, Some(root), None, None);
+        let cfg = ChatInjectionConfig {
+            min_similarity: 0.0,
+            token_budget: 2000,
+            ..ChatInjectionConfig::default()
+        };
+        assert_eq!(cfg.min_rerank_score, 0.0);
+        let reranker = TableReranker(vec![("alpha", 1.0), ("bravo", 0.0), ("charlie", -0.1)]);
+        let rerank_cfg = crate::memory::RerankConfig {
+            enabled: true,
+            ..crate::memory::RerankConfig::default()
+        };
+        let injection = retrieve_for_chat_with_reranker(
+            &stores,
+            &memory_scope,
+            "parser decision",
+            &cfg,
+            &RetrievalConfig::default(),
+            Some(&reranker),
+            Some(&rerank_cfg),
+        )
+        .await
+        .unwrap()
+        .expect("enabled retrieval returns Some");
+        let mut kept: Vec<&str> = injection.items.iter().map(|m| &m.content[..5]).collect();
+        kept.sort();
+        assert_eq!(kept, ["alpha", "bravo"], "a logit of 0 stays, -0.1 goes");
+        assert!(
+            injection
+                .pool
+                .iter()
+                .any(|e| e.exclusion_reason.as_deref() == Some("below_min_rerank_score")),
+            "the manifest records the cutoff"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_rerank_score_means_no_cutoff() {
+        let root = std::path::Path::new("/tmp/ws-rerank-none");
+        let stores = three_decisions(root).await;
+        let memory_scope = crate::memory::MemoryScope::from_context(root, Some(root), None, None);
+        let cfg = ChatInjectionConfig {
+            min_similarity: 0.0,
+            min_rerank_score: 100.0,
+            token_budget: 2000,
+            ..ChatInjectionConfig::default()
+        };
+        let injection = retrieve_for_chat(&stores, &memory_scope, "parser decision", &cfg)
+            .await
+            .unwrap()
+            .expect("enabled retrieval returns Some");
+        assert_eq!(injection.items.len(), 3, "without a reranker nothing is cut");
+        assert!(injection.items.iter().all(|m| m.rerank_score.is_none()));
+    }
+
     /// Summaries are archive-only: even a Decision-typed Summary (which
     /// the constitution filter would admit) never reaches chat injection.
     #[tokio::test]
@@ -943,6 +1133,7 @@ mod tests {
         let memory_scope = crate::memory::MemoryScope::from_context(root, Some(root), None, None);
         let cfg = ChatInjectionConfig {
             min_similarity: 0.0,
+            min_rerank_score: f32::NEG_INFINITY,
             ..ChatInjectionConfig::default()
         };
         let injection = retrieve_for_chat(&services.stores, &memory_scope, "caching", &cfg)
