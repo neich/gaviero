@@ -60,7 +60,7 @@ pub async fn enrich_graph(
         // G2 / OD-2: stamp the sidecar with the model that produced its
         // vectors so the `symbol_search` query path can refuse a
         // cross-model cosine (garbage results) with a re-enrich remedy.
-        store.set_graph_meta("symbol_embedder", built.name())?;
+        stamp_symbol_embedder(store, built.name())?;
         Some(built)
     } else {
         None
@@ -84,6 +84,22 @@ pub async fn enrich_graph(
     }
 
     Ok(result)
+}
+
+/// Stamp the sidecar with the embedder about to write its vectors. When the
+/// stamp changes (another model, or a sidecar from before stamping) every
+/// existing vector is dropped first: rows the pass skips as unchanged, or
+/// never reaches because a crate's rustdoc failed, must not keep a vector
+/// the new stamp does not describe — both models can share a dimension, so
+/// the cosine would not fail, only be wrong. Returns the vectors dropped.
+fn stamp_symbol_embedder(store: &GraphStore, name: &str) -> Result<usize> {
+    let cleared = if store.graph_meta("symbol_embedder")?.as_deref() == Some(name) {
+        0
+    } else {
+        store.clear_symbol_embeddings()?
+    };
+    store.set_graph_meta("symbol_embedder", name)?;
+    Ok(cleared)
 }
 
 async fn enrich_crate(
@@ -134,9 +150,13 @@ async fn ingest_rustdoc_item(
     }
 
     let file_hash = store.get_file_hash(&rel_path)?;
+    // Unchanged rows are kept only with a vector from the current stamp
+    // (`stamp_symbol_embedder` dropped any other), so an embedding pass
+    // re-embeds rows that have none.
     if let Some(existing) = store.symbol_doc(&qn)?
         && existing.file_hash == file_hash
         && !existing.signature.is_empty()
+        && (embedder.is_none() || existing.embedding.is_some())
     {
         result.symbols_skipped_hash += 1;
         return Ok(());
@@ -585,5 +605,106 @@ mod tests {
             vec!["gaviero-core".to_string(), "gaviero_core".to_string()]
         );
         assert_eq!(rustdoc_json_stems("serde"), vec!["serde".to_string()]);
+    }
+
+    fn doc_with_vector(qn: &str, v: Vec<f32>) -> SymbolDoc {
+        SymbolDoc {
+            qualified_name: qn.into(),
+            file_path: "a.rs".into(),
+            file_hash: Some("h".into()),
+            signature: "fn x()".into(),
+            bounds: String::new(),
+            doc: String::new(),
+            role_summary: String::new(),
+            embedding: Some(v),
+        }
+    }
+
+    /// A sidecar from before stamping (or from another model) loses its
+    /// vectors when a new embedder stamps it; the same stamp keeps them.
+    #[test]
+    fn stamping_a_new_embedder_drops_foreign_vectors_only() {
+        const JINA: &str = "jina-embeddings-v2-base-code";
+        let store = GraphStore::open_memory().unwrap();
+        store
+            .upsert_symbol_doc(&doc_with_vector("a.rs::old", vec![1.0, 0.0]))
+            .unwrap();
+
+        // Unstamped → stamped: the old vector goes, the row stays.
+        assert_eq!(stamp_symbol_embedder(&store, JINA).unwrap(), 1);
+        assert_eq!(store.graph_meta("symbol_embedder").unwrap().as_deref(), Some(JINA));
+        let old = store.symbol_doc("a.rs::old").unwrap().unwrap();
+        assert!(old.embedding.is_none(), "foreign vector must be dropped");
+        assert_eq!(old.signature, "fn x()");
+
+        // Same stamp again: a vector written under it is kept.
+        store
+            .upsert_symbol_doc(&doc_with_vector("a.rs::new", vec![0.0, 1.0]))
+            .unwrap();
+        assert_eq!(stamp_symbol_embedder(&store, JINA).unwrap(), 0);
+        assert!(store.symbol_doc("a.rs::new").unwrap().unwrap().embedding.is_some());
+
+        // Another model: vectors go again.
+        assert_eq!(
+            stamp_symbol_embedder(&store, "nomic-embed-text-v1.5").unwrap(),
+            1
+        );
+        assert!(store.symbol_doc("a.rs::new").unwrap().unwrap().embedding.is_none());
+    }
+
+    /// An unchanged row whose vector was dropped is re-embedded by an
+    /// embedding pass, and skipped once it has one; a pass without an
+    /// embedder still skips it.
+    #[tokio::test]
+    async fn unchanged_row_without_vector_is_reembedded() {
+        use crate::memory::NullEmbedder;
+        use crate::repo_map::store::NodeKind;
+
+        let store = GraphStore::open_memory().unwrap();
+        let ws = Path::new("/ws");
+        store
+            .upsert_node(NodeKind::Struct, "Foo", "a.rs::Foo", "a.rs", Some(1), Some(1), Some("rust"), Some("h"))
+            .unwrap();
+        store.set_file_hash("a.rs", "h").unwrap();
+        let mut row = doc_with_vector("a.rs::Foo", Vec::new());
+        row.signature = "Foo".into();
+        row.embedding = None;
+        store.upsert_symbol_doc(&row).unwrap();
+
+        let item = Item {
+            id: rustdoc_types::Id(0),
+            crate_id: 0,
+            name: Some("Foo".into()),
+            span: Some(Span {
+                filename: PathBuf::from("a.rs"),
+                begin: (1, 0),
+                end: (1, 10),
+            }),
+            visibility: rustdoc_types::Visibility::Public,
+            docs: None,
+            links: Default::default(),
+            attrs: Vec::new(),
+            deprecation: None,
+            inner: ItemEnum::ExternCrate {
+                name: "Foo".into(),
+                rename: None,
+            },
+        };
+
+        let none: Option<std::sync::Arc<dyn Embedder>> = None;
+        let mut r = SymbolEnrichResult::default();
+        ingest_rustdoc_item(&store, ws, &item, &none, &mut r).await.unwrap();
+        assert_eq!((r.symbols_written, r.symbols_skipped_hash), (0, 1));
+
+        let emb: Option<std::sync::Arc<dyn Embedder>> =
+            Some(std::sync::Arc::new(NullEmbedder::new(4)));
+        let mut r = SymbolEnrichResult::default();
+        ingest_rustdoc_item(&store, ws, &item, &emb, &mut r).await.unwrap();
+        assert_eq!((r.symbols_written, r.symbols_skipped_hash), (1, 0));
+        assert!(store.symbol_doc("a.rs::Foo").unwrap().unwrap().embedding.is_some());
+
+        let mut r = SymbolEnrichResult::default();
+        ingest_rustdoc_item(&store, ws, &item, &emb, &mut r).await.unwrap();
+        assert_eq!((r.symbols_written, r.symbols_skipped_hash), (0, 1));
     }
 }

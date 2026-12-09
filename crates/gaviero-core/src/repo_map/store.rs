@@ -1114,6 +1114,15 @@ impl GraphStore {
         Ok(count as usize)
     }
 
+    /// Drop every `symbol_docs` vector, keeping the rows. Returns how many
+    /// vectors were dropped.
+    pub fn clear_symbol_embeddings(&self) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE symbol_docs SET embedding = NULL WHERE embedding IS NOT NULL",
+            [],
+        )?)
+    }
+
     /// Load every enriched symbol row (for brute-force vector search).
     pub fn all_symbol_docs(&self) -> Result<Vec<SymbolDoc>> {
         let mut stmt = self.conn.prepare(
