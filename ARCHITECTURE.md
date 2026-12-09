@@ -115,7 +115,7 @@ Per unit: git worktree + MCP config synth → `ContextPlanner` → `AgentSession
 ### Memory
 
 Writes: `WriterHandle` → embed outside lock → brief DB insert.
-Retrieval: [`retrieve_ranked`](crates/gaviero-core/src/memory/retrieval.rs) (merged RRF default).
+Retrieval: [`retrieve_ranked`](crates/gaviero-core/src/memory/retrieval.rs) (merged multi-scope vector retrieval by default).
 Two-layer graph: `<repo_topology>` + `<repo_outline>`; TUI `/lite` drops outline/memory/impact.
 
 ---

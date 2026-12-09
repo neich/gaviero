@@ -2759,7 +2759,7 @@ pub async fn execute(
             ),
             None => crate::memory::consolidation::Consolidator::with_stores(Arc::clone(mem)),
         };
-        let repo_id = crate::memory::hash_path(config.memory_root());
+        let repo_id = crate::memory::repo_id_for_folder(config.memory_root());
         match consolidator.consolidate_run(&run_id, &repo_id).await {
             Ok(report) => {
                 tracing::info!(
@@ -5068,7 +5068,7 @@ async fn store_agent_result(
         && let Some((transcript, annotations)) = agent_findings_transcript(unit, manifest)
     {
         let turn_id = format!("swarm:{run_id}:{}", manifest.work_unit_id);
-        let repo_id = crate::memory::hash_path(config.memory_root());
+        let repo_id = crate::memory::repo_id_for_folder(config.memory_root());
         crate::context_planner::enqueue_post_turn(crate::context_planner::PostTurnRequest {
             writer,
             session_id: run_id,
@@ -5080,11 +5080,7 @@ async fn store_agent_result(
             run_id,
             transcript,
             annotations,
-            // Telemetry is off for swarm findings, so `response_text` is unused.
-            response_text: String::new(),
             extractor_enabled: true,
-            telemetry_enabled: false,
-            telemetry_cfg: Default::default(),
         });
     }
 }

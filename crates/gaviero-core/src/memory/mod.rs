@@ -5,6 +5,7 @@ pub mod consolidation_llm;
 pub mod deletions;
 pub mod embedder;
 pub mod eval;
+pub mod eval_harness;
 pub mod extractor;
 pub mod kind;
 pub mod model_manager;
@@ -13,6 +14,7 @@ pub mod onnx_embedder;
 pub mod outcome;
 pub mod patterns;
 pub mod reembed_migration;
+pub mod repo_id;
 pub mod reranker;
 pub mod retrieval;
 pub mod schema;
@@ -25,7 +27,6 @@ pub mod sleeptime;
 pub mod sleeptime_scheduler;
 pub mod store;
 pub mod stores;
-pub mod telemetry;
 pub mod trust_defaults;
 pub mod writer;
 pub(crate) mod writer_session;
@@ -36,25 +37,28 @@ pub use annotations::{
 pub use consolidation_llm::{BackendConsolidationLlm, ConsolidationLlm, NoopConsolidationLlm};
 pub use deletions::DeletedBy;
 pub use embedder::{DualEmbedder, Embedder, EmbeddingPurpose, NullEmbedder};
+pub use eval::{EvalSeed, load_seeds};
+pub use eval_harness::{HarnessConfig, run_harness, run_harness_cases};
 pub use kind::MemoryKind;
 pub use outcome::{OutcomeLabel, OutcomeOrigin, OutcomeReview, OutcomeStatus};
 pub use model_manager::ModelManager;
 pub use observer::MemoryObserver;
+pub use repo_id::repo_id_for_folder;
 pub use reranker::{
     GTE_RERANKER_MODERNBERT_BASE, ModernBertReranker, NullReranker, RerankConfig, Reranker,
     apply_reranker_blend, blend_rerank, build_reranker, resolve_reranker_model, sigmoid_calibrate,
 };
 pub use retrieval::{
     CONSTITUTION_ARCHIVE_HINT, CandidatePoolEntry, ChatInjection, ChatInjectionConfig,
-    RetrievalConfig, RetrievalMode, RetrievalOutput, ScopeMix, admit_auto_injection,
-    admit_constitution, retrieve_for_chat, retrieve_for_chat_with_reranker, retrieve_ranked,
-    retrieve_ranked_with_levels,
+    RetrievalConfig, RetrievalOutput, ScopeMix, admit_auto_injection,
+    admit_constitution, memory_ref, retrieve_for_chat, retrieve_for_chat_with_reranker,
+    retrieve_ranked, retrieve_ranked_with_levels,
 };
 pub use scope::{
     MemoryScope, MemoryType, ScopeFilter, StoreKind, StoreResult, Trust, WriteMeta, WriteScope,
     hash_path, module_path_for_file,
 };
-pub use scoring::{ScoredMemory, SearchConfig, format_memories_for_prompt};
+pub use scoring::{MemoryKey, ScoredMemory, SearchConfig};
 pub use services::{MemoryServices, ServicesOpts};
 pub use session_consolidator::{
     CandidateBrief, ConsolidationOp, ConsolidatorResponse, ExistingBrief, PROMPT_VERSION,
@@ -66,14 +70,10 @@ pub use sleeptime::{
 };
 pub use sleeptime_scheduler::SleeptimeScheduler;
 pub use store::{
-    BulkForgetReport, C1MigrationProposal, ForgetFilter, MemoryStore, MemoryUtilization,
-    RestoreOutcome, StoreOptions, probe_c1_migration,
+    BulkForgetReport, C1MigrationProposal, ForgetFilter, MemoryStore, RestoreOutcome,
+    ScoringCfg, StoreOptions, probe_c1_migration,
 };
 pub use stores::{EmbedderMismatch, MemoryStores};
-pub use telemetry::{
-    ClassifiedItem, ClassifyConfig, TelemetryObserver, TelemetryReport, UseClass, classify_turn,
-    classify_turn_routed,
-};
 pub use trust_defaults::{
     FLAG_DEMOTION_FACTOR, FLAG_TRUST_FLOOR, MemorySource, clamp_trust, flagged_trust,
     is_agent_flaggable,
@@ -162,7 +162,7 @@ pub fn create_embedder_from_settings(embedder_name: &str) -> anyhow::Result<Arc<
 }
 
 fn build_single_embedder_by_name(embedder_name: &str) -> anyhow::Result<Arc<dyn Embedder>> {
-    let model = model_manager::resolve_embedder_model(embedder_name);
+    let model = model_manager::resolve_embedder_model(embedder_name)?;
     Ok(Arc::new(onnx_embedder::OnnxEmbedder::from_model(model)?) as Arc<dyn Embedder>)
 }
 

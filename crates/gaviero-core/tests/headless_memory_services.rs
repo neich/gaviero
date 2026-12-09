@@ -67,8 +67,6 @@ async fn user_remember_round_trip_through_writer_task() {
         max_results: 5,
         per_level_limit: 5,
         similarity_threshold: 0.0,
-        confidence_threshold: 0.0,
-        use_fts: true,
         // Single-folder workspace: folder == workspace_root, so the
         // Repo-scope cascade resolves to the same physical store.
         scope: MemoryScope::from_context(&repo, Some(&repo), None, None),

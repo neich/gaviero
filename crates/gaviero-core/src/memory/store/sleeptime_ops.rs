@@ -1,19 +1,16 @@
 //! Tier B / B5 sleeptime operations on `MemoryStore`.
 //!
-//! Carved out of `store/mod.rs` (Phase 4.3). Houses the four
-//! sleeptime steps (decay sweep, near-dup merge, promote, trust
-//! re-score), plus the C2.5 summary-prune and the `supersede_memory`
+//! Carved out of `store/mod.rs` (Phase 4.3). Houses the sleeptime
+//! near-dup merge, plus the C2.5 summary-prune and the `supersede_memory`
 //! soft-delete used by both sleeptime merge logic and the session
 //! consolidator. The audit-row helper `log_sleeptime_audit` lives
 //! here too — it's the persistence half of every sleeptime op.
 
 use anyhow::{Context, Result};
 
-use super::{MemoryStore, blob_to_embedding, cosine_similarity, days_since_iso};
-use crate::memory::scope::{
-    MemoryType, SCOPE_MODULE, SCOPE_REPO, StoreResult, WriteMeta, WriteScope,
-};
-use crate::memory::sleeptime::{SleeptimeConfig, SleeptimeOperation, pick_merge_winner};
+use super::{MemoryStore, blob_to_embedding, cosine_similarity};
+use crate::memory::scope::MemoryType;
+use crate::memory::sleeptime::{SleeptimeOperation, pick_merge_winner};
 use crate::memory::trust_defaults::MemorySource;
 
 impl MemoryStore {
@@ -148,48 +145,7 @@ impl MemoryStore {
         Ok(n)
     }
 
-    /// B5 step 1: decay sweep. Walks every memory, computes recency
-    /// under the current B4 floor, and returns
-    /// [`SleeptimeOperation::DecayFlagged`] for rows at the floor.
-    /// **Never deletes.** `dry_run` only affects the audit-log marker
-    /// — flagging is itself non-destructive.
-    pub async fn sleeptime_decay_sweep(&self, _dry_run: bool) -> Result<Vec<SleeptimeOperation>> {
-        use crate::memory::scoring::recency_factor;
-        let cfg = self.scoring_cfg();
-        let conn = self.conn.lock().await;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, memory_type, COALESCE(last_accessed_at, updated_at)
-                 FROM memories
-                 WHERE superseded_by IS NULL
-                 ORDER BY id",
-            )
-            .context("preparing decay sweep")?;
-        let mut ops = Vec::new();
-        let mut rows = stmt.query([]).context("running decay sweep")?;
-        while let Some(row) = rows.next().context("decay sweep row")? {
-            let id: i64 = row.get(0)?;
-            let mt: String = row.get(1)?;
-            let stamp: String = row.get(2)?;
-            let memory_type = MemoryType::parse_str(&mt);
-            let days = days_since_iso(&stamp);
-            let r = recency_factor(
-                days,
-                memory_type,
-                cfg.recency_floor,
-                &cfg.decay_exempt_types,
-            );
-            if r <= cfg.recency_floor + 1e-6 {
-                ops.push(SleeptimeOperation::DecayFlagged {
-                    memory_id: id,
-                    recency: r,
-                });
-            }
-        }
-        Ok(ops)
-    }
-
-    /// B5 step 2: near-duplicate merge within a scope level. Pairs
+    /// B5: near-duplicate merge within a scope level. Pairs
     /// with cosine ≥ `threshold` and matching memory_type are merged
     /// — the source-aware winner is retained (`user_remember` always
     /// wins). Vec rows for the loser are dropped. Returns one
@@ -201,7 +157,7 @@ impl MemoryStore {
     ) -> Result<Vec<SleeptimeOperation>> {
         // Pull all rows with their embeddings + source/trust. We hold
         // the lock for the read pass, then drop it before each merge so
-        // `delete_memory_by_id` can re-acquire.
+        // `soft_delete_memory` can re-acquire.
         struct Row {
             id: i64,
             scope_level: i32,
@@ -340,167 +296,6 @@ impl MemoryStore {
                     }
                 }
             }
-        }
-        Ok(ops)
-    }
-
-    /// Cross-scope promotion: copy module-level Decision / Convention /
-    /// Invariant rows that have at least one cross-module access-log hit
-    /// to repo scope. Source rows are never deleted. User-authored rows
-    /// are skipped — the user already chose the scope.
-    pub async fn sleeptime_promote(&self, dry_run: bool) -> Result<Vec<SleeptimeOperation>> {
-        let candidates = self.find_promotion_candidates(1).await?;
-        let mut ops = Vec::new();
-        for mem in candidates {
-            if !matches!(
-                mem.memory_type,
-                MemoryType::Decision | MemoryType::Convention | MemoryType::Invariant
-            ) {
-                continue;
-            }
-            let Some(repo_id) = mem.repo_id.clone() else {
-                continue;
-            };
-            if matches!(
-                mem.source,
-                MemorySource::UserRemember | MemorySource::UserPanel
-            ) {
-                continue;
-            }
-            let op = SleeptimeOperation::Promoted {
-                memory_id: mem.id,
-                from_scope_level: SCOPE_MODULE,
-                to_scope_level: SCOPE_REPO,
-                memory_type: mem.memory_type,
-            };
-            if dry_run {
-                ops.push(op);
-                continue;
-            }
-            let meta = WriteMeta::for_source(mem.source)
-                .with_trust_score(mem.trust_score)
-                .with_importance((mem.importance * 1.2).min(1.0))
-                .with_type(mem.memory_type)
-                .with_tag(format!("promotion:module_to_repo:{}", mem.id));
-            // The copy inherits the source row's provenance.
-            let (source_turn, refs) = self.provenance_for(mem.id).await.unwrap_or_default();
-            let meta = meta.with_provenance(source_turn, refs);
-            match self
-                .store_scoped(&WriteScope::Repo { repo_id }, &mem.content, &meta)
-                .await
-            {
-                Ok(StoreResult::Inserted(_)) => ops.push(op),
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        memory_id = mem.id,
-                        "sleeptime promotion failed"
-                    );
-                }
-            }
-        }
-        Ok(ops)
-    }
-
-    /// B5 step 4: trust re-scoring driven by retrieval-use telemetry
-    /// (B6). Returns one [`SleeptimeOperation::TrustAdjusted`] per
-    /// adjusted row.
-    ///
-    /// Only owner-routed rows (`routing_version >= 2`) not yet consumed
-    /// (`rescored_at IS NULL`) count, and every row of a memory that is
-    /// evaluated — adjusted, neutral, or already at its clamp — is marked
-    /// consumed, so each recorded verdict contributes to at most one
-    /// adjustment. Memories below `trust_min_injections` keep their rows
-    /// pending until enough accumulate. Legacy (`routing_version = 1`)
-    /// rows are ignored: their `memory_id` may name a different memory.
-    pub async fn sleeptime_trust_rescore(
-        &self,
-        cfg: &SleeptimeConfig,
-    ) -> Result<Vec<SleeptimeOperation>> {
-        let conn = self.conn.lock().await;
-        let mut stmt = conn
-            .prepare(
-                "SELECT m.id, m.trust_score, m.source,
-                        COUNT(ru.id)                                       AS injections,
-                        SUM(CASE WHEN ru.classification = 'used'    THEN 1 ELSE 0 END) AS used,
-                        SUM(CASE WHEN ru.classification = 'unused'  THEN 1 ELSE 0 END) AS unused,
-                        MAX(ru.id)                                         AS max_ru_id
-                 FROM memories m
-                 JOIN retrieval_use ru ON ru.memory_id = m.id
-                      AND ru.rescored_at IS NULL
-                      AND ru.routing_version >= 2
-                 WHERE m.superseded_by IS NULL
-                 GROUP BY m.id",
-            )
-            .context("preparing trust_rescore")?;
-        let mut q = stmt.query([]).context("running trust_rescore")?;
-        let mut updates: Vec<(i64, f32, f32, Option<f32>, u32)> = Vec::new();
-        // (memory_id, max retrieval_use id) for every evaluated memory.
-        let mut consumed: Vec<(i64, i64)> = Vec::new();
-        while let Some(r) = q.next().context("trust_rescore row")? {
-            let id: i64 = r.get(0)?;
-            let trust: f32 = r.get(1)?;
-            let source_str: String = r.get(2)?;
-            let injections: u32 = r.get::<_, i64>(3)? as u32;
-            let used: u32 = r.get::<_, Option<i64>>(4)?.unwrap_or(0) as u32;
-            let _unused: u32 = r.get::<_, Option<i64>>(5)?.unwrap_or(0) as u32;
-            let max_ru_id: i64 = r.get(6)?;
-            if injections < cfg.trust_min_injections {
-                continue;
-            }
-            let source = MemorySource::parse_str(&source_str);
-            let user_authored =
-                matches!(source, MemorySource::UserRemember | MemorySource::UserPanel);
-            if user_authored {
-                continue;
-            }
-            consumed.push((id, max_ru_id));
-            let rate = used as f32 / injections as f32;
-            let delta = if rate > cfg.utilization_used_threshold {
-                cfg.trust_adjust_delta
-            } else if rate < cfg.utilization_unused_threshold {
-                -cfg.trust_adjust_delta
-            } else {
-                continue;
-            };
-            let new_trust = (trust + delta).clamp(cfg.trust_floor, cfg.trust_ceiling_llm);
-            if (new_trust - trust).abs() < 1e-6 {
-                continue;
-            }
-            updates.push((id, trust, new_trust, Some(rate), injections));
-        }
-        drop(q);
-        drop(stmt);
-        if !cfg.dry_run {
-            for (id, max_ru_id) in &consumed {
-                conn.execute(
-                    "UPDATE retrieval_use SET rescored_at = datetime('now')
-                     WHERE memory_id = ?1 AND rescored_at IS NULL
-                       AND routing_version >= 2 AND id <= ?2",
-                    rusqlite::params![id, max_ru_id],
-                )
-                .context("marking retrieval_use rows consumed")?;
-            }
-        }
-        // Apply updates in a fresh write-pass.
-        let mut ops = Vec::with_capacity(updates.len());
-        for (id, old_trust, new_trust, rate, injections) in updates {
-            if !cfg.dry_run {
-                conn.execute(
-                    "UPDATE memories SET trust_score = ?1, updated_at = datetime('now')
-                     WHERE id = ?2",
-                    rusqlite::params![new_trust, id],
-                )
-                .context("applying trust_rescore update")?;
-            }
-            ops.push(SleeptimeOperation::TrustAdjusted {
-                memory_id: id,
-                old_trust,
-                new_trust,
-                utilization_rate: rate,
-                injections,
-            });
         }
         Ok(ops)
     }

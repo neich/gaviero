@@ -3,20 +3,11 @@
 //! Bulk hygiene that doesn't fit in the per-turn or per-session
 //! latency budgets:
 //!
-//! 1. **Decay sweep** — recompute current recency under the B4 floor +
-//!    exemptions; flag rows that are unretrievably-low for user review
-//!    (never auto-delete).
-//! 2. **Near-duplicate merge** — within a scope level, find
+//! 1. **Near-duplicate merge** — within a scope level, find
 //!    cosine ≥ 0.92 same-type pairs and merge them. **Source-aware**:
 //!    `user_remember` is ground truth and never silently merged
 //!    *into*.
-//! 3. **Cross-scope promotion** — copy module-level Decision / Convention /
-//!    Invariant rows that have a cross-module access-log hit to repo scope.
-//!    Source rows stay; user-authored rows are never auto-widened.
-//! 4. **Trust re-scoring** — uses B6 `retrieval_use` rates; each
-//!    recorded verdict is consumed by at most one adjustment. Gated by
-//!    `memory.telemetry.trustAdjustEnabled` (default off).
-//! 5. **KG node-doc refresh** — Tier D1 stub (no-op).
+//! 2. **KG node-doc refresh** — Tier D1 stub (no-op).
 //!
 //! Every operation is logged into `sleeptime_audit` so the Tier C2
 //! `/forget` audit trail can reverse them by hand. `dry_run = true`
@@ -26,7 +17,6 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
-use super::scope::MemoryType;
 use super::store::MemoryStore;
 use super::trust_defaults::MemorySource;
 
@@ -41,16 +31,6 @@ pub struct SleeptimeConfig {
     /// When true, all destructive ops are skipped; audit rows are
     /// still produced (with `dry_run = 1`) for review.
     pub dry_run: bool,
-    /// Master switch for step 4 (trust re-scoring). Default false: the
-    /// B6 classifier is not a validated usefulness signal.
-    pub trust_adjust_enabled: bool,
-    /// Weighting hooks for trust re-scoring (B5 step 4 / B6).
-    pub trust_min_injections: u32,
-    pub trust_adjust_delta: f32,
-    pub utilization_used_threshold: f32,
-    pub utilization_unused_threshold: f32,
-    pub trust_floor: f32,
-    pub trust_ceiling_llm: f32,
     /// C1.4: history rows older than this many days are eligible for
     /// opportunistic zstd compression. Plan default: 90. Set to 0 to
     /// disable the step entirely (storage savings are forfeited).
@@ -76,13 +56,6 @@ impl Default for SleeptimeConfig {
             near_dup_threshold: 0.92,
             first_run_require_confirm: true,
             dry_run: false,
-            trust_adjust_enabled: false,
-            trust_min_injections: 5,
-            trust_adjust_delta: 0.05,
-            utilization_used_threshold: 0.6,
-            utilization_unused_threshold: 0.1,
-            trust_floor: 0.2,
-            trust_ceiling_llm: 0.9,
             compress_history_after_days: 90,
             compress_history_batch: 32,
             prune_summaries_after_days: 365,
@@ -97,9 +70,6 @@ impl SleeptimeConfig {
         serde_json::json!({
             "dry_run": self.dry_run,
             "near_dup_threshold": self.near_dup_threshold,
-            "trust_min_injections": self.trust_min_injections,
-            "trust_adjust_delta": self.trust_adjust_delta,
-            "trust_adjust_enabled": self.trust_adjust_enabled,
         })
     }
 }
@@ -109,11 +79,7 @@ impl SleeptimeConfig {
 pub struct SleeptimeReport {
     pub run_id: String,
     pub dry_run: bool,
-    pub decay_flagged: usize,
     pub near_dup_merged: usize,
-    pub promoted: usize,
-    pub trust_adjusted: usize,
-    pub telemetry_pruned: usize,
     pub kg_doc_refreshed: usize,
     /// C1.4: number of history rows zstd-compressed this pass.
     pub history_compressed: usize,
@@ -123,7 +89,13 @@ pub struct SleeptimeReport {
     /// Records that were copies of History transcripts, soft-deleted
     /// this pass (dry-run: would be).
     pub history_leaks_removed: usize,
+    /// Injection manifests older than [`MANIFEST_RETENTION_DAYS`] deleted
+    /// this pass (0 on a dry run).
+    pub manifests_pruned: usize,
 }
+
+/// Injection manifests (one per chat turn) are kept this long.
+pub const MANIFEST_RETENTION_DAYS: u32 = 90;
 
 /// Per-operation observer. Implementations forward to the TUI panel
 /// (Tier A4) for live display + persist into `sleeptime_audit` for the
@@ -137,33 +109,12 @@ pub trait SleeptimeObserver: Send + Sync {
 /// the audit log; the panel renders one line per operation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SleeptimeOperation {
-    DecayFlagged {
-        memory_id: i64,
-        recency: f32,
-    },
     NearDupMerged {
         keep_id: i64,
         drop_id: i64,
         cosine: f32,
         keep_source: MemorySource,
         drop_source: MemorySource,
-    },
-    Promoted {
-        memory_id: i64,
-        from_scope_level: i32,
-        to_scope_level: i32,
-        memory_type: MemoryType,
-    },
-    TrustAdjusted {
-        memory_id: i64,
-        old_trust: f32,
-        new_trust: f32,
-        utilization_rate: Option<f32>,
-        injections: u32,
-    },
-    TelemetryPruned {
-        cutoff_days: u32,
-        rows_removed: usize,
     },
     KgDocRefreshed {
         module_path: String,
@@ -181,11 +132,7 @@ pub enum SleeptimeOperation {
 impl SleeptimeOperation {
     pub fn kind(&self) -> &'static str {
         match self {
-            Self::DecayFlagged { .. } => "decay_flagged",
             Self::NearDupMerged { .. } => "near_dup_merged",
-            Self::Promoted { .. } => "promoted",
-            Self::TrustAdjusted { .. } => "trust_adjusted",
-            Self::TelemetryPruned { .. } => "telemetry_pruned",
             Self::KgDocRefreshed { .. } => "kg_doc_refreshed",
             Self::HistoryCompressed { .. } => "history_compressed",
         }
@@ -194,12 +141,9 @@ impl SleeptimeOperation {
     /// Memory id this op operated on (or `None` for sweep-level ops).
     pub fn memory_id(&self) -> Option<i64> {
         match self {
-            Self::DecayFlagged { memory_id, .. }
-            | Self::Promoted { memory_id, .. }
-            | Self::TrustAdjusted { memory_id, .. }
-            | Self::HistoryCompressed { memory_id, .. } => Some(*memory_id),
+            Self::HistoryCompressed { memory_id, .. } => Some(*memory_id),
             Self::NearDupMerged { keep_id, .. } => Some(*keep_id),
-            Self::TelemetryPruned { .. } | Self::KgDocRefreshed { .. } => None,
+            Self::KgDocRefreshed { .. } => None,
         }
     }
 
@@ -215,10 +159,6 @@ impl SleeptimeOperation {
     /// panel consumes this verbatim.
     pub fn payload_json(&self) -> serde_json::Value {
         match self {
-            Self::DecayFlagged { memory_id, recency } => serde_json::json!({
-                "memory_id": memory_id,
-                "recency": recency,
-            }),
             Self::NearDupMerged {
                 keep_id,
                 drop_id,
@@ -231,37 +171,6 @@ impl SleeptimeOperation {
                 "cosine": cosine,
                 "keep_source": keep_source.as_str(),
                 "drop_source": drop_source.as_str(),
-            }),
-            Self::Promoted {
-                memory_id,
-                from_scope_level,
-                to_scope_level,
-                memory_type,
-            } => serde_json::json!({
-                "memory_id": memory_id,
-                "from_scope_level": from_scope_level,
-                "to_scope_level": to_scope_level,
-                "memory_type": memory_type.as_str(),
-            }),
-            Self::TrustAdjusted {
-                memory_id,
-                old_trust,
-                new_trust,
-                utilization_rate,
-                injections,
-            } => serde_json::json!({
-                "memory_id": memory_id,
-                "old_trust": old_trust,
-                "new_trust": new_trust,
-                "utilization_rate": utilization_rate,
-                "injections": injections,
-            }),
-            Self::TelemetryPruned {
-                cutoff_days,
-                rows_removed,
-            } => serde_json::json!({
-                "cutoff_days": cutoff_days,
-                "rows_removed": rows_removed,
             }),
             Self::KgDocRefreshed { module_path } => serde_json::json!({
                 "module_path": module_path,
@@ -313,9 +222,10 @@ pub fn pick_merge_winner(
 /// `SleeptimeConfig` resolved from settings.
 ///
 /// The function never panics on failure of an individual sub-step:
-/// decay sweep failures don't block near-dup merge, etc. Failures are
+/// a near-dup merge failure doesn't block history compression, etc. Failures are
 /// logged at `warn` and surfaced via the report's counters staying
-/// at zero for the affected step.
+/// at zero for the affected step. The manifest prune runs last and its
+/// error is returned.
 pub async fn run_sleeptime(
     store: &Arc<MemoryStore>,
     cfg: &SleeptimeConfig,
@@ -334,19 +244,7 @@ pub async fn run_sleeptime(
         ..Default::default()
     };
 
-    // Step 1 — decay sweep. Pull memories whose recency under B4 has
-    // bottomed out, and flag them. We never delete from the sweep.
-    if let Ok(flagged) = store.sleeptime_decay_sweep(cfg.dry_run).await {
-        for op in &flagged {
-            audit(store, &run_id, op, cfg.dry_run).await;
-            if let Some(o) = observer {
-                o.on_operation(op);
-            }
-        }
-        report.decay_flagged = flagged.len();
-    }
-
-    // Step 2 — near-dup merge.
+    // Step 1 — near-dup merge.
     if let Ok(ops) = store
         .sleeptime_near_dup_merge(cfg.near_dup_threshold, cfg.dry_run)
         .await
@@ -360,56 +258,10 @@ pub async fn run_sleeptime(
         report.near_dup_merged = ops.len();
     }
 
-    // Step 3 — cross-scope promotion.
-    if let Ok(ops) = store.sleeptime_promote(cfg.dry_run).await {
-        for op in &ops {
-            audit(store, &run_id, op, cfg.dry_run).await;
-            if let Some(o) = observer {
-                o.on_operation(op);
-            }
-        }
-        report.promoted = ops.len();
-    }
-
-    // Step 4 — trust re-scoring from B6 telemetry. Off unless
-    // `memory.telemetry.trustAdjustEnabled` is set.
-    if cfg.trust_adjust_enabled {
-        if let Ok(ops) = store.sleeptime_trust_rescore(cfg).await {
-            for op in &ops {
-                audit(store, &run_id, op, cfg.dry_run).await;
-                if let Some(o) = observer {
-                    o.on_operation(op);
-                }
-            }
-            report.trust_adjusted = ops.len();
-        }
-    } else {
-        tracing::debug!(
-            target: "memory_sleeptime",
-            "trust re-scoring disabled (memory.telemetry.trustAdjustEnabled = false)"
-        );
-    }
-
-    // Step 5 — telemetry retention prune (90-day default).
-    let prune_cutoff_days: u32 = 90;
-    if !cfg.dry_run
-        && let Ok(rows_removed) = store.sleeptime_prune_telemetry(prune_cutoff_days).await
-    {
-        let op = SleeptimeOperation::TelemetryPruned {
-            cutoff_days: prune_cutoff_days,
-            rows_removed,
-        };
-        audit(store, &run_id, &op, cfg.dry_run).await;
-        if let Some(o) = observer {
-            o.on_operation(&op);
-        }
-        report.telemetry_pruned = rows_removed;
-    }
-
-    // Step 6 — KG node-doc refresh stub (Tier D1).
+    // Step 2 — KG node-doc refresh stub (Tier D1).
     // Intentionally no-op until D1 lands.
 
-    // Step 7 — C1.4 history compression. Pick history rows older than
+    // Step 3 — C1.4 history compression. Pick history rows older than
     // `compress_history_after_days` and zstd-encode them. Never deletes
     // rows; only moves the body from `content` to `content_blob`.
     // Skipped entirely on dry-run (the trigger-disable window must
@@ -460,7 +312,7 @@ pub async fn run_sleeptime(
         }
     }
 
-    // Step 8 — C2.5 summary retention prune. Stale Summary rows are
+    // Step 4 — C2.5 summary retention prune. Stale Summary rows are
     // soft-deleted with `DeletedBy::SleeptimePrune` so the audit trail
     // carries them on the shorter 14-day retention. Records and
     // History are untouched. Skipped on dry-run; the prune-count is
@@ -484,7 +336,7 @@ pub async fn run_sleeptime(
         }
     }
 
-    // Step 9 — remove History copies leaked by pre-fix run triage
+    // Step 5 — remove History copies leaked by pre-fix run triage
     // (`query_by_run` used to return History rows, so `consolidate_run`
     // promoted transcripts into records). No config flag: the rows are
     // unambiguous (`history_leak_ids`) and restorable.
@@ -495,6 +347,14 @@ pub async fn run_sleeptime(
             error = %e,
             "history-leak cleanup failed"
         ),
+    }
+
+    // Step 6 — injection manifest retention (one row per chat turn,
+    // otherwise unbounded). Last, so its error blocks no other step.
+    if !cfg.dry_run {
+        report.manifests_pruned = store
+            .prune_manifests_older_than(MANIFEST_RETENTION_DAYS)
+            .await?;
     }
 
     if let Some(o) = observer {
@@ -575,15 +435,63 @@ mod tests {
 
     #[test]
     fn op_payload_round_trips_kind() {
-        let op = SleeptimeOperation::DecayFlagged {
+        let op = SleeptimeOperation::HistoryCompressed {
             memory_id: 42,
-            recency: 0.05,
+            original_len: 100,
+            compressed_len: 40,
         };
-        assert_eq!(op.kind(), "decay_flagged");
+        assert_eq!(op.kind(), "history_compressed");
         assert_eq!(op.memory_id(), Some(42));
         assert!(op.related_id().is_none());
         let p = op.payload_json();
         assert_eq!(p["memory_id"], 42);
+    }
+
+    /// One manifest 100 days old and one new: a live pass deletes only
+    /// the old one; a dry run deletes nothing.
+    #[tokio::test]
+    async fn sleeptime_prunes_old_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memory.db");
+        let embedder = Arc::new(crate::memory::embedder::NullEmbedder::new(8));
+        let store = Arc::new(MemoryStore::open(&db, embedder).unwrap());
+        let payload = serde_json::json!({ "selected_ids": [] });
+        let old = store
+            .store_injection_manifest("t-old", "s", "chat", &payload)
+            .await
+            .unwrap();
+        store
+            .store_injection_manifest("t-new", "s", "chat", &payload)
+            .await
+            .unwrap();
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "UPDATE injection_manifests SET created_at = datetime('now', '-100 days')
+                 WHERE id = ?1",
+                [old],
+            )
+            .unwrap();
+
+        let mut cfg = SleeptimeConfig {
+            dry_run: true,
+            ..SleeptimeConfig::default()
+        };
+        let report = run_sleeptime(&store, &cfg, None).await.unwrap();
+        assert_eq!(report.manifests_pruned, 0);
+        assert_eq!(store.recent_manifests(10).await.unwrap().len(), 2);
+
+        cfg.dry_run = false;
+        let report = run_sleeptime(&store, &cfg, None).await.unwrap();
+        assert_eq!(report.manifests_pruned, 1);
+        let left: Vec<String> = store
+            .recent_manifests(10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.turn_id)
+            .collect();
+        assert_eq!(left, vec!["t-new".to_string()]);
     }
 
     #[test]
@@ -597,155 +505,5 @@ mod tests {
         };
         assert_eq!(op.memory_id(), Some(5));
         assert_eq!(op.related_id(), Some(6));
-    }
-
-    async fn in_memory_store() -> std::sync::Arc<super::MemoryStore> {
-        use crate::memory::embedder::NullEmbedder;
-        use crate::memory::store::MemoryStore;
-        std::sync::Arc::new(
-            MemoryStore::in_memory(std::sync::Arc::new(NullEmbedder::default())).unwrap(),
-        )
-    }
-
-    #[tokio::test]
-    async fn sleeptime_promote_copies_module_decision_and_keeps_source() {
-        use crate::memory::scope::{MemoryType, StoreResult, WriteMeta, WriteScope, hash_path};
-        use crate::memory::trust_defaults::MemorySource;
-
-        let store = in_memory_store().await;
-        let repo_id = hash_path(std::path::Path::new("/tmp/promo-repo"));
-        let inserted = store
-            .store_scoped(
-                &WriteScope::Module {
-                    repo_id: repo_id.clone(),
-                    module_path: "crates/foo/src".into(),
-                },
-                "decision: use the write gate for every file change",
-                &WriteMeta::for_source(MemorySource::LlmAnnotated).with_type(MemoryType::Decision),
-            )
-            .await
-            .unwrap();
-        let StoreResult::Inserted(id) = inserted else {
-            panic!("expected insert, got {inserted:?}");
-        };
-        store
-            .log_access_for_test(&[id], &repo_id, "crates/bar/src")
-            .await
-            .unwrap();
-
-        let ops = store.sleeptime_promote(false).await.unwrap();
-        assert_eq!(ops.len(), 1);
-        assert!(store.get_memory_row(id).await.unwrap().is_some());
-
-        let again = store
-            .store_scoped(
-                &WriteScope::Repo {
-                    repo_id: repo_id.clone(),
-                },
-                "decision: use the write gate for every file change",
-                &WriteMeta::for_source(MemorySource::LlmAnnotated).with_type(MemoryType::Decision),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(
-                again,
-                StoreResult::Deduplicated(_) | StoreResult::AlreadyCovered
-            ),
-            "repo copy must already exist after promotion, got {again:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn sleeptime_promote_skips_factual_and_user_remember() {
-        use crate::memory::scope::{MemoryType, StoreResult, WriteMeta, WriteScope, hash_path};
-        use crate::memory::trust_defaults::MemorySource;
-
-        let store = in_memory_store().await;
-        let repo_id = hash_path(std::path::Path::new("/tmp/promo-skip"));
-        let factual = store
-            .store_scoped(
-                &WriteScope::Module {
-                    repo_id: repo_id.clone(),
-                    module_path: "crates/foo/src".into(),
-                },
-                "extracted factual about hashing",
-                &WriteMeta::for_source(MemorySource::LlmExtracted).with_type(MemoryType::Factual),
-            )
-            .await
-            .unwrap();
-        let user = store
-            .store_scoped(
-                &WriteScope::Module {
-                    repo_id: repo_id.clone(),
-                    module_path: "crates/foo/src".into(),
-                },
-                "user decided hashing is sha256",
-                &WriteMeta::user_remember().with_type(MemoryType::Decision),
-            )
-            .await
-            .unwrap();
-        let StoreResult::Inserted(fid) = factual else {
-            panic!("{factual:?}");
-        };
-        let StoreResult::Inserted(uid) = user else {
-            panic!("{user:?}");
-        };
-        store
-            .log_access_for_test(&[fid, uid], &repo_id, "crates/bar/src")
-            .await
-            .unwrap();
-        let ops = store.sleeptime_promote(false).await.unwrap();
-        assert!(ops.is_empty());
-    }
-
-    #[tokio::test]
-    async fn sleeptime_promote_dry_run_writes_nothing() {
-        use crate::memory::scope::{MemoryType, StoreResult, WriteMeta, WriteScope, hash_path};
-        use crate::memory::trust_defaults::MemorySource;
-
-        let store = in_memory_store().await;
-        let repo_id = hash_path(std::path::Path::new("/tmp/promo-dry"));
-        let inserted = store
-            .store_scoped(
-                &WriteScope::Module {
-                    repo_id: repo_id.clone(),
-                    module_path: "crates/foo/src".into(),
-                },
-                "convention: rustfmt on save",
-                &WriteMeta::for_source(MemorySource::LlmAnnotated)
-                    .with_type(MemoryType::Convention),
-            )
-            .await
-            .unwrap();
-        let StoreResult::Inserted(id) = inserted else {
-            panic!("{inserted:?}");
-        };
-        store
-            .log_access_for_test(&[id], &repo_id, "crates/bar/src")
-            .await
-            .unwrap();
-        let ops = store.sleeptime_promote(true).await.unwrap();
-        assert_eq!(ops.len(), 1);
-        let again = store
-            .store_scoped(
-                &WriteScope::Repo { repo_id },
-                "convention: rustfmt on save",
-                &WriteMeta::for_source(MemorySource::LlmAnnotated)
-                    .with_type(MemoryType::Convention),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(again, StoreResult::Inserted(_)),
-            "dry_run must not write the repo copy, got {again:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn sleeptime_promote_empty_workspace_is_ok() {
-        let store = in_memory_store().await;
-        let ops = store.sleeptime_promote(false).await.unwrap();
-        assert!(ops.is_empty());
     }
 }
