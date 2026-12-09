@@ -40,6 +40,8 @@ use gaviero_core::memory::{MemoryKind, MemorySource, ScoredMemory};
 #[derive(Debug, Clone)]
 #[allow(dead_code)] // projection populated from DB rows; some fields surface only in future panel views
 pub struct DeletionRow {
+    /// The store holding the audit row: ids are only unique per store.
+    pub store: gaviero_core::memory::StoreKind,
     pub id: i64,
     pub memory_id: i64,
     pub memory_kind: String,
@@ -87,10 +89,6 @@ pub struct MemoryRow {
     pub source: MemorySource,
     pub final_score: f32,
     pub created_at: String,
-    /// Tier B / B6: utilization rate from `retrieval_use`. `None`
-    /// when no telemetry rows exist for this memory yet (or telemetry
-    /// is disabled).
-    pub utilization_rate: Option<f32>,
 }
 
 impl MemoryRow {
@@ -108,7 +106,6 @@ impl MemoryRow {
             source: m.source,
             final_score: m.final_score,
             created_at: m.created_at.clone(),
-            utilization_rate: None,
         }
     }
 }
@@ -751,8 +748,8 @@ impl MemoryPanelState {
                     Span::styled("⛔", Style::default().fg(COLOR_WARN))
                 };
                 let body = format!(
-                    "{cursor} #{aid:>4}  mem={mid:<4}  {kind:<7}  {by:<14}  {at}  {reason}",
-                    aid = d.id,
+                    "{cursor} {aid:>14}  mem={mid:<4}  {kind:<7}  {by:<14}  {at}  {reason}",
+                    aid = format!("{}/{}", d.store.label(), d.id),
                     mid = d.memory_id,
                     kind = d.memory_kind,
                     by = d.deleted_by,
@@ -923,16 +920,8 @@ fn format_memory_row(row: &MemoryRow, selected: bool) -> Line<'static> {
         MemorySource::RawTranscript => "⟂H",
         MemorySource::UnknownLegacy => "⟂?",
     };
-    // B6 utilization indicator: ↑ for highly-used (>0.6), ⟂ for
-    // rarely-used (<0.1), · for in-between, blank when no telemetry.
-    let util_badge = match row.utilization_rate {
-        Some(r) if r > 0.6 => format!(" ↑ {:.2}", r),
-        Some(r) if r < 0.1 => format!(" ⟂ {:.2}", r),
-        Some(r) => format!(" · {:.2}", r),
-        None => String::new(),
-    };
     let line = format!(
-        "{} [{}] {} {} • \"{}\" • {:.2} • t {:.2}{}",
+        "{} [{}] {} {} • \"{}\" • {:.2} • t {:.2}",
         marker,
         &row.scope_label[..row.scope_label.len().min(1)],
         src_badge,
@@ -940,7 +929,6 @@ fn format_memory_row(row: &MemoryRow, selected: bool) -> Line<'static> {
         row.text,
         row.final_score,
         row.trust_score,
-        util_badge,
     );
     let style = if selected {
         Style::default().fg(COLOR_ACCENT)

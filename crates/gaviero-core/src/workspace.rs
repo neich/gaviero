@@ -199,6 +199,8 @@ pub mod settings {
     pub const MEMORY_CHAT_INJECTION_MAX_ITEMS: &str = "memory.chatInjection.maxItems";
     pub const MEMORY_CHAT_INJECTION_TOKEN_BUDGET: &str = "memory.chatInjection.tokenBudget";
     pub const MEMORY_CHAT_INJECTION_MIN_SIM: &str = "memory.chatInjection.minSimilarity";
+    pub const MEMORY_CHAT_INJECTION_MIN_RERANK_SCORE: &str =
+        "memory.chatInjection.minRerankScore";
     pub const MEMORY_CHAT_INJECTION_CONSTITUTION_ONLY: &str =
         "memory.chatInjection.constitutionOnly";
     pub const MEMORY_CHAT_INJECTION_CONSTITUTION_TYPES: &str =
@@ -266,7 +268,6 @@ pub mod settings {
     pub const REPO_MAP_EDGE_WEIGHTS: &str = "repoMap.edges.weights";
 
     // Tier B / B3 — merged multi-scope retrieval mode + per-scope cap
-    pub const MEMORY_RETRIEVAL_MODE: &str = "memory.retrieval.mode";
     pub const MEMORY_RETRIEVAL_PER_SCOPE_TOP_K: &str = "memory.retrieval.perScopeTopK";
     pub const MEMORY_RETRIEVAL_MAX_MERGED_POOL: &str = "memory.retrieval.maxMergedPool";
 
@@ -283,18 +284,6 @@ pub mod settings {
     pub const MEMORY_SLEEPTIME_NEAR_DUP_THRESHOLD: &str = "memory.sleeptime.nearDupThreshold";
     pub const MEMORY_SLEEPTIME_FIRST_RUN_REQUIRE_CONFIRM: &str =
         "memory.sleeptime.firstRunRequireConfirm";
-
-    // Tier B / B6 — retrieval-use telemetry
-    pub const MEMORY_TELEMETRY_ENABLED: &str = "memory.telemetry.enabled";
-    pub const MEMORY_TELEMETRY_USED_THRESHOLD: &str = "memory.telemetry.usedThreshold";
-    pub const MEMORY_TELEMETRY_PARTIAL_THRESHOLD: &str = "memory.telemetry.partialThreshold";
-    pub const MEMORY_TELEMETRY_MIN_INJECTIONS_FOR_TRUST: &str =
-        "memory.telemetry.minInjectionsForTrustAdjust";
-    pub const MEMORY_TELEMETRY_TRUST_ADJUST_DELTA: &str = "memory.telemetry.trustAdjustDelta";
-    /// Master switch for sleeptime trust re-scoring from B6 telemetry.
-    /// Off by default: the classifier is not a validated usefulness signal.
-    pub const MEMORY_TELEMETRY_TRUST_ADJUST_ENABLED: &str = "memory.telemetry.trustAdjustEnabled";
-    pub const MEMORY_TELEMETRY_MIN_RESPONSE_TOKENS: &str = "memory.telemetry.minResponseTokens";
 
     // /remember scope defaults + UX (Tier A / A2)
     pub const MEMORY_REMEMBER_DEFAULT_SCOPE: &str = "memory.remember.defaultScope";
@@ -691,6 +680,15 @@ impl Workspace {
         };
         ws.reload_settings_cache();
         ws
+    }
+
+    /// Drop the user layer (`$GAVIERO_ROOT/.gaviero/settings.json`) so every
+    /// key resolves from this workspace's own files, then the built-in
+    /// defaults. The memory eval harness uses it to measure gaviero's
+    /// defaults, not one user's settings.
+    pub fn without_user_settings(mut self) -> Self {
+        self.user_settings_cache = None;
+        self
     }
 
     /// Ensure the authoritative `.gaviero/settings.json` exists.
@@ -1197,6 +1195,10 @@ impl Workspace {
             .resolve_setting(settings::MEMORY_CHAT_INJECTION_MIN_SIM, root)
             .as_f64()
             .unwrap_or(0.3) as f32;
+        let min_rerank_score = self
+            .resolve_setting(settings::MEMORY_CHAT_INJECTION_MIN_RERANK_SCORE, root)
+            .as_f64()
+            .unwrap_or(0.0) as f32;
         let constitution_only = self
             .resolve_setting(settings::MEMORY_CHAT_INJECTION_CONSTITUTION_ONLY, root)
             .as_bool()
@@ -1221,6 +1223,7 @@ impl Workspace {
             max_items,
             token_budget,
             min_similarity,
+            min_rerank_score,
             constitution_only,
             constitution_types,
         }
@@ -1261,11 +1264,6 @@ impl Workspace {
     /// caps) from `memory.retrieval.*`. The returned struct is what the
     /// central `retrieve_ranked` engine consumes.
     pub fn resolve_retrieval_config(&self, root: Option<&Path>) -> crate::memory::RetrievalConfig {
-        let mode = self
-            .resolve_setting(settings::MEMORY_RETRIEVAL_MODE, root)
-            .as_str()
-            .map(crate::memory::RetrievalMode::parse)
-            .unwrap_or(crate::memory::RetrievalMode::Merged);
         let per_scope_top_k = self
             .resolve_setting(settings::MEMORY_RETRIEVAL_PER_SCOPE_TOP_K, root)
             .as_u64()
@@ -1275,7 +1273,6 @@ impl Workspace {
             .as_u64()
             .unwrap_or(50) as usize;
         crate::memory::RetrievalConfig {
-            mode,
             per_scope_top_k,
             max_merged_pool,
         }
@@ -1380,8 +1377,30 @@ impl Workspace {
         }
     }
 
-    /// Resolve the sleeptime pass configuration (`memory.sleeptime.*`
-    /// plus the trust re-scoring knobs under `memory.telemetry.*`).
+    /// Resolve the scoring configuration (`memory.scoring.*`). Unset keys
+    /// keep [`crate::memory::ScoringCfg::default`].
+    pub fn resolve_scoring_cfg(&self, root: Option<&Path>) -> crate::memory::ScoringCfg {
+        let mut cfg = crate::memory::ScoringCfg::default();
+        if let Some(v) = self
+            .resolve_setting(settings::MEMORY_SCORING_RECENCY_FLOOR, root)
+            .as_f64()
+        {
+            cfg.recency_floor = v as f32;
+        }
+        if let Some(arr) = self
+            .resolve_setting(settings::MEMORY_SCORING_DECAY_EXEMPT_TYPES, root)
+            .as_array()
+        {
+            cfg.decay_exempt_types = arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(crate::memory::MemoryType::parse_str)
+                .collect();
+        }
+        cfg
+    }
+
+    /// Resolve the sleeptime pass configuration (`memory.sleeptime.*`).
     /// Unset keys keep [`crate::memory::SleeptimeConfig::default`].
     pub fn resolve_sleeptime_config(&self, root: Option<&Path>) -> crate::memory::SleeptimeConfig {
         let mut cfg = crate::memory::SleeptimeConfig::default();
@@ -1414,53 +1433,6 @@ impl Workspace {
             .as_bool()
         {
             cfg.first_run_require_confirm = v;
-        }
-        if let Some(v) = self
-            .resolve_setting(settings::MEMORY_TELEMETRY_MIN_INJECTIONS_FOR_TRUST, root)
-            .as_u64()
-        {
-            cfg.trust_min_injections = v as u32;
-        }
-        if let Some(v) = self
-            .resolve_setting(settings::MEMORY_TELEMETRY_TRUST_ADJUST_DELTA, root)
-            .as_f64()
-        {
-            cfg.trust_adjust_delta = v as f32;
-        }
-        if let Some(v) = self
-            .resolve_setting(settings::MEMORY_TELEMETRY_TRUST_ADJUST_ENABLED, root)
-            .as_bool()
-        {
-            cfg.trust_adjust_enabled = v;
-        }
-        cfg
-    }
-
-    /// Resolve the B6 retrieval-use classifier thresholds
-    /// (`memory.telemetry.*`). Unset keys keep
-    /// [`crate::memory::ClassifyConfig::default`].
-    pub fn resolve_telemetry_classify_config(
-        &self,
-        root: Option<&Path>,
-    ) -> crate::memory::ClassifyConfig {
-        let mut cfg = crate::memory::ClassifyConfig::default();
-        if let Some(v) = self
-            .resolve_setting(settings::MEMORY_TELEMETRY_USED_THRESHOLD, root)
-            .as_f64()
-        {
-            cfg.used_threshold = v as f32;
-        }
-        if let Some(v) = self
-            .resolve_setting(settings::MEMORY_TELEMETRY_PARTIAL_THRESHOLD, root)
-            .as_f64()
-        {
-            cfg.partial_threshold = v as f32;
-        }
-        if let Some(v) = self
-            .resolve_setting(settings::MEMORY_TELEMETRY_MIN_RESPONSE_TOKENS, root)
-            .as_u64()
-        {
-            cfg.min_response_tokens = v as u32;
         }
         cfg
     }
@@ -1738,6 +1710,7 @@ fn hardcoded_default(key: &str) -> serde_json::Value {
         settings::MEMORY_CHAT_INJECTION_MAX_ITEMS => serde_json::json!(5),
         settings::MEMORY_CHAT_INJECTION_TOKEN_BUDGET => serde_json::json!(400),
         settings::MEMORY_CHAT_INJECTION_MIN_SIM => serde_json::json!(0.3),
+        settings::MEMORY_CHAT_INJECTION_MIN_RERANK_SCORE => serde_json::json!(0.0),
         settings::MEMORY_CHAT_INJECTION_CONSTITUTION_ONLY => serde_json::json!(true),
         settings::MEMORY_CHAT_INJECTION_CONSTITUTION_TYPES => {
             serde_json::json!(["decision", "convention", "invariant", "preference"])
@@ -1802,7 +1775,6 @@ fn hardcoded_default(key: &str) -> serde_json::Value {
         // "merged" → no 0.70 early-exit, every scope flows into one
         // pool (the new default). "cascade" → legacy kill-switch path,
         // kept one release for debugging.
-        settings::MEMORY_RETRIEVAL_MODE => serde_json::json!("merged"),
         settings::MEMORY_RETRIEVAL_PER_SCOPE_TOP_K => serde_json::json!(20),
         settings::MEMORY_RETRIEVAL_MAX_MERGED_POOL => serde_json::json!(50),
 
@@ -1889,14 +1861,6 @@ fn hardcoded_default(key: &str) -> serde_json::Value {
         settings::MEMORY_SLEEPTIME_NEAR_DUP_THRESHOLD => serde_json::json!(0.92),
         settings::MEMORY_SLEEPTIME_FIRST_RUN_REQUIRE_CONFIRM => serde_json::json!(true),
 
-        // Tier B / B6 — retrieval-use telemetry
-        settings::MEMORY_TELEMETRY_ENABLED => serde_json::json!(true),
-        settings::MEMORY_TELEMETRY_USED_THRESHOLD => serde_json::json!(0.55),
-        settings::MEMORY_TELEMETRY_PARTIAL_THRESHOLD => serde_json::json!(0.35),
-        settings::MEMORY_TELEMETRY_MIN_INJECTIONS_FOR_TRUST => serde_json::json!(5),
-        settings::MEMORY_TELEMETRY_TRUST_ADJUST_DELTA => serde_json::json!(0.05),
-        settings::MEMORY_TELEMETRY_TRUST_ADJUST_ENABLED => serde_json::json!(false),
-        settings::MEMORY_TELEMETRY_MIN_RESPONSE_TOKENS => serde_json::json!(20),
 
         // Remote sidecar. `REMOTE_PORT` deliberately has NO default:
         // absent/null means "derive from the workspace identity". Enabled by
@@ -2394,6 +2358,25 @@ mod tests {
     }
 
     #[test]
+    fn chat_injection_min_rerank_score_resolves() {
+        let with = |settings: serde_json::Value| Workspace {
+            folders: vec![],
+            workspace_settings: settings,
+            workspace_path: None,
+            folder_settings_cache: HashMap::new(),
+            user_settings_cache: None,
+            settings_errors: Vec::new(),
+        };
+        let default = with(serde_json::json!({})).resolve_chat_injection_config(None);
+        assert_eq!(default.min_rerank_score, 0.0);
+        let set = with(serde_json::json!({
+            "memory": { "chatInjection": { "minRerankScore": -3.5 } }
+        }))
+        .resolve_chat_injection_config(None);
+        assert_eq!(set.min_rerank_score, -3.5);
+    }
+
+    #[test]
     fn test_resolve_setting_falls_to_default() {
         let ws = Workspace::single_folder(PathBuf::from("/tmp/test"));
         assert_eq!(
@@ -2459,7 +2442,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ws = Workspace::single_folder(dir.path().to_path_buf());
         let cfg = ws.resolve_sleeptime_config(None);
-        assert!(!cfg.trust_adjust_enabled, "trust adjustment defaults off");
         assert!((cfg.near_dup_threshold - 0.92).abs() < 1e-6);
 
         let gaviero_dir = dir.path().join(".gaviero");
@@ -2467,35 +2449,13 @@ mod tests {
         fs::write(
             gaviero_dir.join("settings.json"),
             r#"{ "memory": {
-                "telemetry": { "trustAdjustEnabled": true, "trustAdjustDelta": 0.02,
-                               "minInjectionsForTrustAdjust": 9 },
-                "sleeptime": { "nearDupThreshold": 0.8 } } }"#,
+                "sleeptime": { "nearDupThreshold": 0.8, "minIdleMinutes": 3 } } }"#,
         )
         .unwrap();
         let ws = Workspace::single_folder(dir.path().to_path_buf());
         let cfg = ws.resolve_sleeptime_config(None);
-        assert!(cfg.trust_adjust_enabled);
-        assert!((cfg.trust_adjust_delta - 0.02).abs() < 1e-6);
-        assert_eq!(cfg.trust_min_injections, 9);
+        assert_eq!(cfg.min_idle_minutes, 3);
         assert!((cfg.near_dup_threshold - 0.8).abs() < 1e-6);
-    }
-
-    #[test]
-    fn resolve_telemetry_classify_config_reads_settings() {
-        let dir = tempfile::tempdir().unwrap();
-        let gaviero_dir = dir.path().join(".gaviero");
-        fs::create_dir_all(&gaviero_dir).unwrap();
-        fs::write(
-            gaviero_dir.join("settings.json"),
-            r#"{ "memory": { "telemetry": {
-                "usedThreshold": 0.7, "partialThreshold": 0.5, "minResponseTokens": 40 } } }"#,
-        )
-        .unwrap();
-        let ws = Workspace::single_folder(dir.path().to_path_buf());
-        let cfg = ws.resolve_telemetry_classify_config(None);
-        assert!((cfg.used_threshold - 0.7).abs() < 1e-6);
-        assert!((cfg.partial_threshold - 0.5).abs() < 1e-6);
-        assert_eq!(cfg.min_response_tokens, 40);
     }
 
     #[test]

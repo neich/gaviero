@@ -1,13 +1,9 @@
-//! Memory consolidation: run triage and upward promotion.
+//! Memory consolidation: run triage.
 //!
 //! **Run memory triage** ([`Consolidator::consolidate_run`]) runs after a
 //! swarm execution or when a chat conversation closes: it promotes durable
-//! run-level memories to module or repo scope, then deletes the run's
-//! run-scope rows.
-//!
-//! **Upward promotion** ([`Consolidator::promote_frequent_cross_scope`]) is
-//! an on-demand helper: module memories accessed across multiple modules
-//! get promoted to repo scope.
+//! run-level memories to module or repo scope, then retires (soft-deletes)
+//! the run-scope rows it promoted or skipped; rows it could not promote stay.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,8 +22,8 @@ use super::writer::{WriteResult, WriterConfig, WriterHandle, spawn_writer_task};
 /// unbounded number of rows, so without a shared deadline its worst case
 /// is `rows × ACK_TIMEOUT_MS`. Once the budget is spent the remaining
 /// promotions are enqueued without waiting: the writer is FIFO, so they
-/// still land, and still land ahead of the `DeleteRun` that follows them
-/// — only the acks (and therefore the per-row counters) are given up.
+/// still land, but they are unconfirmed, so their run rows are kept
+/// (a later pass for the same run promotes them again and dedups).
 const CONSOLIDATION_BUDGET: Duration = Duration::from_secs(90);
 
 /// Slice of [`CONSOLIDATION_BUDGET`] spent draining writes that were
@@ -118,15 +114,17 @@ impl Consolidator {
     /// Without LLM: promotes all run memories with importance >= 0.4 to
     /// module scope (if module_path is set) or repo scope.
     ///
-    /// After promotion, deletes all run-level memories.
+    /// Then retires (soft-deletes, restorable) the run rows it is done
+    /// with: those skipped for low importance and those whose promotion
+    /// the writer confirmed. A row whose promotion failed or was not
+    /// confirmed stays at run scope.
     ///
     /// Always terminates: the drain-and-promote phase spends at most
-    /// [`CONSOLIDATION_BUDGET`], the prune at most one
+    /// [`CONSOLIDATION_BUDGET`], the retire at most one
     /// [`super::writer::ACK_TIMEOUT_MS`]. Best-effort throughout — a
-    /// promotion or prune that cannot be *confirmed* is logged, never
-    /// propagated, because the writer commits it regardless. The only
-    /// error this returns is a failed read of the run set, which leaves
-    /// nothing to report on.
+    /// promotion or retire that cannot be *confirmed* is logged, never
+    /// propagated. The only error this returns is a failed read of the
+    /// run set, which leaves nothing to report on.
     pub async fn consolidate_run(
         &self,
         run_id: &str,
@@ -167,9 +165,13 @@ impl Consolidator {
         );
 
         let mut unconfirmed = 0usize;
+        // Run rows triage is done with: skipped for low importance, or
+        // promoted with a confirmed ack.
+        let mut retire: Vec<i64> = Vec::new();
         for mem in &run_memories {
             // Only promote memories with meaningful importance
             if mem.importance < 0.4 {
+                retire.push(mem.id);
                 continue;
             }
 
@@ -206,9 +208,7 @@ impl Consolidator {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining < MIN_ACK_BUDGET {
                 // Budget spent. Enqueue without waiting rather than drop
-                // the promotion: FIFO keeps it ahead of the `DeleteRun`
-                // below, so the row is still promoted before its
-                // run-scope original is removed.
+                // the promotion. It is unconfirmed, so the run row stays.
                 if self
                     .writer
                     .swarm_consolidate(target, mem.content.clone(), meta)
@@ -219,32 +219,36 @@ impl Consolidator {
                 continue;
             }
 
-            match self
+            let confirmed = match self
                 .writer
                 .swarm_consolidate_wait_within(target, mem.content.clone(), meta, remaining)
                 .await
             {
                 Ok(WriteResult::Inserted(_)) => {
                     report.promoted += 1;
+                    true
                 }
                 Ok(WriteResult::Deduplicated(_)) => {
                     report.reinforced += 1;
+                    true
                 }
-                Ok(WriteResult::AlreadyCovered) => {
-                    // Already exists at broader scope — skip
-                }
-                Ok(WriteResult::Skipped) => {}
+                // Already exists at broader scope.
+                Ok(WriteResult::AlreadyCovered) | Ok(WriteResult::Skipped) => true,
                 // `SwarmConsolidate` is applied inline by the writer and
                 // never defers, so this is unreachable in practice; count
                 // it as not-yet-promoted rather than silently as success.
-                Ok(WriteResult::Queued) => {}
+                Ok(WriteResult::Queued) => false,
                 Err(e) => {
                     tracing::warn!(
                         error = %e,
                         memory_id = mem.id,
-                        "consolidation: failed to promote run memory"
+                        "consolidation: failed to promote run memory; it stays at run scope"
                     );
+                    false
                 }
+            };
+            if confirmed {
+                retire.push(mem.id);
             }
         }
 
@@ -257,21 +261,22 @@ impl Consolidator {
             );
         }
 
-        // Delete all run-level memories. Best-effort: a failure here
-        // leaves the rows at run scope until a later `consolidate_run`
-        // for the same `run_id` deletes them (nothing ages them out
-        // automatically), and must not mask the promotions that did land.
-        match self.writer.delete_run(run_id).await {
-            Ok(WriteResult::Inserted(deleted)) => {
-                report.pruned = deleted as usize;
-            }
-            Ok(_) => {}
-            Err(e) => {
-                tracing::warn!(
-                    run_id,
-                    error = %e,
-                    "consolidation: run-row prune unconfirmed; rows stay at run scope"
-                );
+        // Retire the rows triage is done with. Best-effort: a failure
+        // leaves them at run scope until a later `consolidate_run` for
+        // the same `run_id`, and must not mask the promotions that landed.
+        if !retire.is_empty() {
+            match self.writer.retire_run_memories(run_id, retire).await {
+                Ok(WriteResult::Inserted(retired)) => {
+                    report.pruned = retired as usize;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        run_id,
+                        error = %e,
+                        "consolidation: run-row retire unconfirmed; rows stay at run scope"
+                    );
+                }
             }
         }
 
@@ -285,85 +290,6 @@ impl Consolidator {
         );
 
         Ok(report)
-    }
-
-    /// Promote module memories accessed across multiple modules.
-    ///
-    /// If a module-level memory is accessed by agents in 3+ different modules,
-    /// promote a copy to repo scope with boosted importance.
-    ///
-    /// Step 7: scans every opened folder store independently. Module →
-    /// repo promotion is intra-folder (both scopes live in the same
-    /// folder DB), so per-store iteration is the natural shape.
-    pub async fn promote_frequent_cross_scope(&self, min_cross_hits: i64) -> Result<usize> {
-        let _ = self.stores.open_all_folders().await;
-        let mut candidates = Vec::new();
-        for store in self.stores.opened_folder_stores().await {
-            candidates.extend(store.find_promotion_candidates(min_cross_hits).await?);
-        }
-        let mut promoted = 0;
-
-        for mem in &candidates {
-            let Some(repo_id) = &mem.repo_id else {
-                continue;
-            };
-
-            // Preserve the source promoted memories were authored under;
-            // promotion only boosts importance, not trust or origin.
-            let meta = WriteMeta::for_source(mem.source)
-                .with_trust_score(mem.trust_score)
-                .with_importance((mem.importance * 1.2).min(1.0))
-                .with_type(mem.memory_type)
-                .with_tag(format!("promotion:module_to_repo:{}", mem.id));
-
-            match self
-                .writer
-                .swarm_consolidate_wait(
-                    WriteScope::Repo {
-                        repo_id: repo_id.clone(),
-                    },
-                    mem.content.clone(),
-                    meta,
-                )
-                .await
-            {
-                Ok(WriteResult::Inserted(_)) => {
-                    promoted += 1;
-                    tracing::debug!(memory_id = mem.id, "promotion: module → repo");
-                }
-                Ok(_) => {} // deduplicated or already covered
-                Err(e) => {
-                    tracing::warn!(error = %e, "promotion: failed");
-                }
-            }
-        }
-
-        Ok(promoted)
-    }
-
-    /// Check if a new entry should be deduplicated against existing entries.
-    ///
-    /// Returns `Some(existing_id)` if the entry was reinforced (similarity > 0.85),
-    /// or `None` if the entry should be inserted normally.
-    pub async fn check_dedup(
-        &self,
-        namespace: &str,
-        content: &str,
-        _limit: usize,
-    ) -> Result<Option<i64>> {
-        // Legacy namespace-keyed dedup runs against the workspace store
-        // (the only store that holds legacy namespace rows today).
-        let results = self
-            .stores
-            .workspace()
-            .search(namespace, content, 1)
-            .await?;
-        if let Some(top) = results.first()
-            && top.score > 2.5
-        {
-            return Ok(Some(top.entry.id));
-        }
-        Ok(None)
     }
 }
 

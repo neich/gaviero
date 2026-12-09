@@ -78,6 +78,9 @@ pub enum DeletedBy {
     /// promoted into a record. Restorable, but the next pass removes it
     /// again unless its tag changes.
     SleeptimeHistoryLeak,
+    /// Run triage retiring a run-scope row it promoted (confirmed) or
+    /// skipped for low importance. Restorable.
+    RunTriage,
 }
 
 impl DeletedBy {
@@ -90,6 +93,7 @@ impl DeletedBy {
             Self::UserRedaction => "user_redaction",
             Self::ConsolidationRollback => "consolidation_rollback",
             Self::SleeptimeHistoryLeak => "sleeptime_history_leak",
+            Self::RunTriage => "run_triage",
         }
     }
 
@@ -102,6 +106,7 @@ impl DeletedBy {
             "user_redaction" => Some(Self::UserRedaction),
             "consolidation_rollback" => Some(Self::ConsolidationRollback),
             "sleeptime_history_leak" => Some(Self::SleeptimeHistoryLeak),
+            "run_triage" => Some(Self::RunTriage),
             _ => None,
         }
     }
@@ -139,6 +144,7 @@ mod tests {
             DeletedBy::UserRedaction,
             DeletedBy::ConsolidationRollback,
             DeletedBy::SleeptimeHistoryLeak,
+            DeletedBy::RunTriage,
         ] {
             assert_eq!(DeletedBy::parse_str(v.as_str()), Some(v));
         }

@@ -317,6 +317,9 @@ pub(crate) fn overview_key(key: &HostKey) -> Option<super::overview::OverviewKey
         KeyCode::Char('n') => OverviewKey::Note,
         KeyCode::Char('r') => OverviewKey::Refresh,
         KeyCode::Char('s') => OverviewKey::Recap,
+        KeyCode::Char('f') => OverviewKey::FollowUps,
+        KeyCode::Char('p') => OverviewKey::Pin,
+        KeyCode::Char('x') => OverviewKey::NotDone,
         KeyCode::Esc => OverviewKey::Back,
         _ => return None,
     })
@@ -447,6 +450,19 @@ mod tests {
         assert_eq!(
             route(&view, &ev(KeyCode::Char('n'), none)),
             HostRoute::Overview(OverviewKey::Note)
+        );
+        // The follow-ups keys.
+        assert_eq!(
+            same_route(view, rec(0x46, 'f' as u16, 0), ev(KeyCode::Char('f'), none)),
+            HostRoute::Overview(OverviewKey::FollowUps)
+        );
+        assert_eq!(
+            same_route(view, rec(0x50, 'p' as u16, 0), ev(KeyCode::Char('p'), none)),
+            HostRoute::Overview(OverviewKey::Pin)
+        );
+        assert_eq!(
+            same_route(view, rec(0x58, 'x' as u16, 0), ev(KeyCode::Char('x'), none)),
+            HostRoute::Overview(OverviewKey::NotDone)
         );
         // Anything else is dropped, never forwarded: no session is shown.
         assert_eq!(route(&view, &ev(KeyCode::Char('z'), none)), HostRoute::Drop);

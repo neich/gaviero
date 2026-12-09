@@ -395,24 +395,19 @@ pub(super) fn handle_event(app: &mut App, event: Event) {
                                     None,
                                 )
                             };
-                        // Memory scope root: the focused folder the planner
-                        // used at dispatch time, else the workspace primary.
-                        // Reads (planner) and writes (here) must hash the
-                        // same path so they land in the same per-folder DB.
-                        let scope_root = focused_folder.as_ref().unwrap_or(&workspace_root);
-                        let repo_id = gaviero_core::memory::hash_path(scope_root);
+                        // Memory scope root: the focused folder captured at
+                        // dispatch, else the workspace primary. Chat
+                        // injection resolves its read folder with the same
+                        // helper, so reads and writes hash the same path.
+                        let scope_root = super::chat_memory::memory_scope_folder(
+                            focused_folder.as_deref(),
+                            &workspace_root,
+                        );
+                        let repo_id = gaviero_core::memory::repo_id_for_folder(scope_root);
                         let extractor_enabled = app
                             .workspace
                             .resolve_setting(
                                 gaviero_core::workspace::settings::MEMORY_EXTRACTOR_ENABLED,
-                                Some(scope_root),
-                            )
-                            .as_bool()
-                            .unwrap_or(true);
-                        let telemetry_enabled = app
-                            .workspace
-                            .resolve_setting(
-                                gaviero_core::workspace::settings::MEMORY_TELEMETRY_ENABLED,
                                 Some(scope_root),
                             )
                             .as_bool()
@@ -427,12 +422,7 @@ pub(super) fn handle_event(app: &mut App, event: Event) {
                                 run_id: &conv_id,
                                 transcript,
                                 annotations: annotations_value,
-                                response_text: visible_content.clone(),
                                 extractor_enabled,
-                                telemetry_enabled,
-                                telemetry_cfg: app
-                                    .workspace
-                                    .resolve_telemetry_classify_config(Some(scope_root)),
                             },
                         );
                     }
@@ -808,7 +798,15 @@ pub(super) fn handle_event(app: &mut App, event: Event) {
             pool_size,
             tokens_used,
             token_budget,
+            error,
         } => {
+            if let Some(error) = error {
+                let message = format!("Memory unavailable this turn: {error}");
+                match app.chat_state.find_conv_idx(&conv_id) {
+                    Some(idx) => app.chat_state.add_system_message_at(idx, &message),
+                    None => app.chat_state.add_system_message(&message),
+                }
+            }
             tracing::info!(
                 target: "memory_chat",
                 conv_id = %conv_id,
@@ -1182,46 +1180,11 @@ pub(super) fn handle_event(app: &mut App, event: Event) {
             );
             let writer = services.writer.clone();
 
-            // B4: apply recency-floor / decay-exempt-types overrides
-            // from workspace settings to every store in the registry.
-            // Settings are per-MemoryStore (not registry-level), so
-            // fan out across global + workspace + every opened folder.
-            let recency_floor = app
-                .workspace
-                .resolve_setting(
-                    gaviero_core::workspace::settings::MEMORY_SCORING_RECENCY_FLOOR,
-                    Some(&workspace_root),
-                )
-                .as_f64()
-                .map(|v| v as f32);
-            let exempt_types = app
-                .workspace
-                .resolve_setting(
-                    gaviero_core::workspace::settings::MEMORY_SCORING_DECAY_EXEMPT_TYPES,
-                    Some(&workspace_root),
-                )
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str())
-                        .map(gaviero_core::memory::MemoryType::parse_str)
-                        .collect::<Vec<_>>()
-                });
-            if recency_floor.is_some() || exempt_types.is_some() {
-                let stores_for_cfg = stores.clone();
-                let recency = recency_floor;
-                let types = exempt_types;
-                tokio::spawn(async move {
-                    for store in stores_for_cfg.opened_stores().await {
-                        if let Some(floor) = recency {
-                            store.set_recency_floor(floor);
-                        }
-                        if let Some(ref t) = types {
-                            store.set_decay_exempt_types(t.clone());
-                        }
-                    }
-                });
-            }
+            // B4: recency floor / decay-exempt types from workspace
+            // settings, for every store the registry has or opens later.
+            let scoring_cfg = app.workspace.resolve_scoring_cfg(Some(&workspace_root));
+            let stores_for_cfg = stores.clone();
+            tokio::spawn(async move { stores_for_cfg.set_scoring_cfg(scoring_cfg).await });
 
             // B2: spin up the cross-encoder reranker when settings ask
             // for it. Loading the ONNX model is blocking + downloads

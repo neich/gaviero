@@ -10,8 +10,9 @@
 //! `open_questions` come from the `<turn_annotations>` block kept in
 //! `turn_end.assistant_excerpt`), SWARM run records
 //! (`<root>/.gaviero/swarm-runs/`), pending turn reviews
-//! (`<state root>/.gaviero/turns/pending/`) and the user's note
-//! (`<card dir>/.gaviero/standing.md`).
+//! (`<state root>/.gaviero/turns/pending/`), the user's note
+//! (`<card dir>/.gaviero/standing.md`) and pinned follow-ups
+//! (`<card dir>/.gaviero/follow-ups.json`, [`read_follow_ups`]).
 //!
 //! **Cards.** One per opened workspace: the `.gaviero-workspace` file, else
 //! the folder. A card is shown while something runs there or it saw
@@ -33,6 +34,7 @@
 //! machine-locally per segment.
 
 mod build;
+mod follow_ups;
 mod history_tail;
 mod recap;
 pub mod summary;
@@ -43,6 +45,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 pub use build::OverviewCache;
+pub use follow_ups::{
+    DismissedQuestion, FollowUpEdit, FollowUpsFile, MAX_PINNED, PinnedFollowUp, edit_follow_ups,
+    follow_ups_path, read_follow_ups, render_follow_ups_block,
+};
 pub use history_tail::{HistoryTail, TAIL_BYTES, TurnDigest};
 pub use recap::{
     RECAP_MAX_ITEMS, RECAP_MAX_SEGMENTS, RECAP_MAX_TURNS, RECAP_TAIL_BYTES, Recap,
@@ -105,6 +111,18 @@ pub struct ProjectCard {
     /// When the newest turn response arrived (a turn's end, from HISTORY or
     /// a beacon); 0 when none in the window. The board's sort key.
     pub last_response_ms: i64,
+    /// The user's pinned follow-ups, in pinned order.
+    pub follow_ups: Vec<FollowUp>,
+}
+
+/// One pinned follow-up on a card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowUp {
+    pub id: String,
+    pub text: String,
+    /// A turn newer than the pin (or the user's last "not done") lists the
+    /// id in `follow_ups_done`. Only the user removes the pin.
+    pub done_claimed: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

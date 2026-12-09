@@ -18,11 +18,10 @@ use tokio::sync::Mutex;
 
 use super::embedder::Embedder;
 use super::schema;
-use super::scope::{
-    StoreKind, StoreResult, WriteMeta, WriteScope, hash_path, store_kind_for_scope,
-};
+use super::repo_id::repo_id_for_folder;
+use super::scope::{StoreKind, StoreResult, WriteMeta, WriteScope};
 use super::scoring::{ScoredMemory, SearchConfig};
-use super::store::{MemoryStore, embedding_to_blob_pub};
+use super::store::{MemoryStore, ScoringCfg, embedding_to_blob_pub};
 use crate::workspace::Workspace;
 
 /// One mismatched embedder stamp (per DB).
@@ -53,6 +52,10 @@ pub struct MemoryStores {
     /// so legacy single-DB call sites keep working without registering
     /// folders.
     single_store_fallback: bool,
+    /// Scoring config (`memory.scoring.*`) for every store: applied to the
+    /// opened ones by [`Self::set_scoring_cfg`] and to each folder store
+    /// [`Self::get_folder`] opens later.
+    scoring_cfg: std::sync::RwLock<ScoringCfg>,
 }
 
 impl std::fmt::Debug for MemoryStores {
@@ -132,11 +135,23 @@ impl MemoryStores {
         let global = Arc::new(MemoryStore::open(global_path, embedder.clone())?);
         let workspace_store = Arc::new(MemoryStore::open(&workspace_path, embedder.clone())?);
 
+        // Pin each folder's `.gaviero/repo-id` and move rows written under
+        // its other ids (other paths, other machines) to it. Never fails the
+        // open. The backup goes beside the global DB: machine-local, outside
+        // every workspace folder.
+        let folder_list: Vec<PathBuf> =
+            workspace.folders().iter().map(|f| f.path.clone()).collect();
+        let backup_dir = global_path
+            .parent()
+            .map(|p| p.join("memory-backups"))
+            .unwrap_or_else(|| PathBuf::from("memory-backups"));
+        super::repo_id::settle_repo_ids(&folder_list, &backup_dir);
+
         let workspace_canonical = canonicalize(workspace_root);
         let mut folder_paths = HashMap::new();
         for folder in workspace.folders() {
             let canonical = canonicalize(&folder.path);
-            let repo_id = hash_path(&folder.path);
+            let repo_id = repo_id_for_folder(&folder.path);
             folder_paths.insert(repo_id, canonical);
         }
 
@@ -168,6 +183,7 @@ impl MemoryStores {
             folder_paths,
             folders: Mutex::new(HashMap::new()),
             single_store_fallback: false,
+            scoring_cfg: Default::default(),
         }))
     }
 
@@ -235,6 +251,7 @@ impl MemoryStores {
             folder_paths: HashMap::new(),
             folders: Mutex::new(HashMap::new()),
             single_store_fallback: true,
+            scoring_cfg: Default::default(),
         }))
     }
 
@@ -256,6 +273,7 @@ impl MemoryStores {
             folder_paths: HashMap::new(),
             folders: Mutex::new(HashMap::new()),
             single_store_fallback: false,
+            scoring_cfg: Default::default(),
         }))
     }
 
@@ -275,6 +293,7 @@ impl MemoryStores {
             folder_paths: HashMap::new(),
             folders: Mutex::new(HashMap::new()),
             single_store_fallback: true,
+            scoring_cfg: Default::default(),
         })
     }
 
@@ -317,14 +336,24 @@ impl MemoryStores {
     }
 
     async fn get_folder(&self, repo_id: &str) -> Result<Arc<MemoryStore>> {
-        let folder_path = match self.folder_paths.get(repo_id).cloned() {
-            Some(p) => p,
+        let (key, folder_path) = match self.folder_paths.get(repo_id) {
+            Some(p) => (repo_id.to_string(), p.clone()),
             None if self.single_store_fallback => return Ok(self.workspace.clone()),
-            None => {
-                return Err(anyhow::anyhow!(
-                    "unknown repo_id `{repo_id}` — not registered in workspace"
-                ));
-            }
+            // The folder's `.gaviero/repo-id` may have arrived (sync client)
+            // after the registry opened: resolve it to the folder's
+            // registered key so its DB is opened once.
+            None => match self
+                .folder_paths
+                .iter()
+                .find(|(_, path)| repo_id_for_folder(path) == repo_id)
+            {
+                Some((key, path)) => (key.clone(), path.clone()),
+                None => {
+                    return Err(anyhow::anyhow!(
+                        "unknown repo_id `{repo_id}` — not registered in workspace"
+                    ));
+                }
+            },
         };
 
         // Aliasing: folder canonical path matches workspace canonical path
@@ -335,17 +364,35 @@ impl MemoryStores {
             return Ok(self.workspace.clone());
         }
 
-        let mut folders = self.folders.lock().await;
-        if let Some(existing) = folders.get(repo_id) {
+        if let Some(existing) = self.folders.lock().await.get(&key) {
             return Ok(existing.clone());
         }
+        // Open with the `folders` lock released: opening runs the schema
+        // migrations, and other folders' lookups must not wait on it.
         let db_path = folder_path.join(".gaviero/memory.db");
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
         let store = Arc::new(MemoryStore::open(&db_path, self.embedder.clone())?);
-        folders.insert(repo_id.to_string(), store.clone());
+        let mut folders = self.folders.lock().await;
+        // A concurrent open of the same folder may have won: keep its store.
+        if let Some(existing) = folders.get(&key) {
+            return Ok(existing.clone());
+        }
+        // Read under the `folders` lock, so a concurrent
+        // `set_scoring_cfg` either reaches this store or is read here.
+        apply_scoring_cfg(&store, &self.scoring_cfg.read().expect("scoring cfg poisoned"));
+        folders.insert(key, store.clone());
         Ok(store)
+    }
+
+    /// Set the scoring config for every store: the opened ones now, and
+    /// each folder store opened later.
+    pub async fn set_scoring_cfg(&self, cfg: ScoringCfg) {
+        *self.scoring_cfg.write().expect("scoring cfg poisoned") = cfg.clone();
+        for store in self.opened_stores().await {
+            apply_scoring_cfg(&store, &cfg);
+        }
     }
 
     /// Cross-DB-aware scoped write.
@@ -371,6 +418,28 @@ impl MemoryStores {
         content: &str,
         meta: &WriteMeta,
     ) -> Result<StoreResult> {
+        self.store_scoped_replacing(scope, content, meta, None).await
+    }
+
+    /// [`Self::store_scoped`] for a row that replaces `replaced` (the
+    /// physical store that owns it, and its id): the replaced row never counts as
+    /// a near-duplicate or as broader-scope coverage, so a panel edit or
+    /// a move to a narrower scope is not absorbed by the row it replaces
+    /// ([`MemoryStore::store_scoped_replacing`]).
+    pub async fn store_scoped_replacing(
+        &self,
+        scope: &WriteScope,
+        content: &str,
+        meta: &WriteMeta,
+        replaced: Option<(&Arc<MemoryStore>, i64)>,
+    ) -> Result<StoreResult> {
+        // Compared by physical store: aliased kinds share one DB.
+        let ignore_in = |store: &Arc<MemoryStore>| -> Vec<i64> {
+            match replaced {
+                Some((owner, id)) if Arc::ptr_eq(owner, store) => vec![id],
+                _ => Vec::new(),
+            }
+        };
         let target_kind = scope.target_store();
         let hash = schema::content_hash(content);
         for (level, path, ancestor_kind) in scope.ancestors() {
@@ -381,7 +450,10 @@ impl MemoryStores {
                 continue;
             }
             let ancestor_store = self.get(&ancestor_kind).await?;
-            if ancestor_store.has_content_hash(level, &path, &hash).await? {
+            if ancestor_store
+                .has_content_hash(level, &path, &hash, &ignore_in(&ancestor_store))
+                .await?
+            {
                 tracing::debug!(
                     target: "memory_writer",
                     %path,
@@ -393,7 +465,9 @@ impl MemoryStores {
             }
         }
         let target = self.get(&target_kind).await?;
-        target.store_scoped(scope, content, meta).await
+        target
+            .store_scoped_replacing(scope, content, meta, &ignore_in(&target))
+            .await
     }
 
     /// Cross-DB-aware multi-scope retrieval (Step 5).
@@ -401,13 +475,10 @@ impl MemoryStores {
     /// Embeds the query once, then walks `config.scope.levels()` —
     /// for each level, looks up the owning store via
     /// [`super::scope::ScopeFilter::target_store`] and runs the
-    /// per-level vec + FTS search on that store. Candidates are merged
+    /// per-level vector search on that store. Candidates are merged
     /// into a single pool with cross-scope dedup-by-content_hash
     /// (narrower scope wins on ties), then sorted and truncated.
-    ///
-    /// After the merge, access-logging (`last_accessed_at` +
-    /// `retrieval_use`) is dispatched per-store using the row's
-    /// scope_level / repo_id to recover its owning store.
+    /// Retrieval is read-only: it writes no access log.
     pub async fn multi_scope_retrieve(&self, config: &SearchConfig) -> Result<Vec<ScoredMemory>> {
         let query_embedding = self
             .embedder
@@ -428,7 +499,7 @@ impl MemoryStores {
             let kind = level.target_store();
             let store = self.get(&kind).await?;
             let level_results = store
-                .retrieve_at_level(&config.query, &query_blob, &level, config)
+                .retrieve_at_level(&query_blob, &level, config)
                 .await?;
 
             for mem in level_results {
@@ -454,22 +525,6 @@ impl MemoryStores {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         accumulated.truncate(config.max_results);
-
-        // Access logging — group ids by which store they live in so
-        // each store touches only its own rows.
-        let mut by_kind: HashMap<StoreKind, Vec<i64>> = HashMap::new();
-        for mem in &accumulated {
-            let repo_id_ref = mem.repo_id.as_deref();
-            if let Some(kind) = store_kind_for_scope(mem.scope_level, repo_id_ref) {
-                by_kind.entry(kind).or_default().push(mem.id);
-            }
-        }
-        for (kind, ids) in by_kind {
-            if let Ok(store) = self.get(&kind).await {
-                let _ = store.record_access(&ids, &config.scope).await;
-            }
-        }
-
         Ok(accumulated)
     }
 
@@ -507,12 +562,188 @@ impl MemoryStores {
         out
     }
 
+    /// [`Self::opened_stores`] with the kind each store is addressed by.
+    /// An alias (a folder DB that is the workspace DB, or a single-store
+    /// registry) is listed once, under the first kind that reaches it.
+    /// Call [`Self::open_all_folders`] first when every store is needed.
+    pub async fn opened_stores_with_kind(&self) -> Vec<(StoreKind, Arc<MemoryStore>)> {
+        let mut out: Vec<(StoreKind, Arc<MemoryStore>)> = Vec::new();
+        let mut push = |kind: StoreKind, store: &Arc<MemoryStore>| {
+            if !out.iter().any(|(_, s)| Arc::ptr_eq(s, store)) {
+                out.push((kind, store.clone()));
+            }
+        };
+        push(StoreKind::Global, &self.global);
+        push(StoreKind::Workspace, &self.workspace);
+        let folders = self.folders.lock().await;
+        let mut keys: Vec<&String> = folders.keys().collect();
+        keys.sort();
+        for repo_id in keys {
+            push(
+                StoreKind::Folder {
+                    repo_id: repo_id.clone(),
+                },
+                &folders[repo_id],
+            );
+        }
+        out
+    }
+
+    /// Every store of the workspace, each listed once: opens every
+    /// registered folder first and fails when one cannot be opened, so an
+    /// operation meant for all stores never silently skips one.
+    pub async fn every_store(&self) -> Result<Vec<(StoreKind, Arc<MemoryStore>)>> {
+        self.open_all_folders().await?;
+        Ok(self.opened_stores_with_kind().await)
+    }
+
+    /// Pending deletions of every store, newest first, at most `limit`.
+    pub async fn recent_deletions_all(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(StoreKind, super::deletions::DeletedRow)>> {
+        let mut all = Vec::new();
+        for (kind, store) in self.every_store().await? {
+            for row in store.recent_deletions(limit).await? {
+                all.push((kind.clone(), row));
+            }
+        }
+        all.sort_by(|(_, a), (_, b)| b.deleted_at.cmp(&a.deleted_at).then(b.id.cmp(&a.id)));
+        all.truncate(limit);
+        Ok(all)
+    }
+
+    /// The stores holding a pending deletion with audit id `deletion_id`
+    /// (audit ids are per store, so several can).
+    pub async fn find_deletion(&self, deletion_id: i64) -> Result<Vec<StoreKind>> {
+        let mut found = Vec::new();
+        for (kind, store) in self.every_store().await? {
+            if store.get_deletion(deletion_id).await?.is_some() {
+                found.push(kind);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Resolve a deletion reference typed by the user: `<label>/<id>`
+    /// ([`StoreKind::label`]) or a bare `<id>`. A bare id must name a
+    /// pending deletion in exactly one store; otherwise the error lists
+    /// the qualified forms, or says it was not found.
+    pub async fn resolve_deletion_ref(&self, arg: &str) -> Result<(StoreKind, i64)> {
+        let arg = arg.trim();
+        if let Some((label, id)) = arg.rsplit_once('/') {
+            let kind = StoreKind::parse_label(label)
+                .ok_or_else(|| anyhow::anyhow!("unknown store `{label}` in `{arg}`"))?;
+            let id = id
+                .parse()
+                .map_err(|_| anyhow::anyhow!("`{id}` is not a deletion id"))?;
+            return Ok((kind, id));
+        }
+        let id: i64 = arg
+            .parse()
+            .map_err(|_| anyhow::anyhow!("expected `<id>` or `<store>/<id>`, got `{arg}`"))?;
+        let mut found = self.find_deletion(id).await?;
+        match found.len() {
+            0 => Err(anyhow::anyhow!("deletion {id} not found")),
+            1 => Ok((found.remove(0), id)),
+            _ => Err(anyhow::anyhow!(
+                "deletion {id} exists in several stores; use one of: {}",
+                found
+                    .iter()
+                    .map(|k| format!("{}/{id}", k.label()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
+    }
+
+    /// Restore every still-pending deletion newer than `since_sql_offset`
+    /// in every store.
+    pub async fn restore_deletions_since_all(
+        &self,
+        since_sql_offset: &str,
+    ) -> Result<Vec<super::store::RestoreOutcome>> {
+        let mut out = Vec::new();
+        for (_, store) in self.every_store().await? {
+            out.extend(store.restore_deletions_since(since_sql_offset).await?);
+        }
+        Ok(out)
+    }
+
+    /// [`MemoryStore::bulk_forget`] in every store, reports merged.
+    pub async fn bulk_forget_all(
+        &self,
+        filter: &super::store::ForgetFilter,
+        dry_run: bool,
+        reason: Option<&str>,
+        deleted_by: super::deletions::DeletedBy,
+    ) -> Result<super::store::BulkForgetReport> {
+        let mut merged = super::store::BulkForgetReport {
+            dry_run,
+            ..Default::default()
+        };
+        for (_, store) in self.every_store().await? {
+            let report = store.bulk_forget(filter, dry_run, reason, deleted_by).await?;
+            merged.candidates.extend(report.candidates);
+            for (k, n) in report.kind_breakdown {
+                *merged.kind_breakdown.entry(k).or_default() += n;
+            }
+            for (k, n) in report.scope_breakdown {
+                *merged.scope_breakdown.entry(k).or_default() += n;
+            }
+            merged.deleted += report.deleted;
+        }
+        Ok(merged)
+    }
+
     /// Snapshot of every folder store currently materialised. Used by
     /// promotion analysis (module → repo) which only operates on
     /// folder DBs.
     pub async fn opened_folder_stores(&self) -> Vec<Arc<MemoryStore>> {
         let folders = self.folders.lock().await;
         folders.values().cloned().collect()
+    }
+
+    /// `/consolidate history` across every store: session consolidation
+    /// audits land in the workspace store, a turn's memory replacements in
+    /// the store of the memories they retire. Opens every registered
+    /// folder first (a failure only narrows the list). Runs with the same
+    /// batch id in several stores are merged; newest first, at most
+    /// `limit`.
+    pub async fn recent_consolidation_runs(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<super::store::consolidation_ops::ConsolidationRun>> {
+        if let Err(e) = self.open_all_folders().await {
+            tracing::warn!(
+                target: "memory_consolidator",
+                error = %e,
+                "could not open every folder store; history covers the opened ones"
+            );
+        }
+        let mut runs: Vec<super::store::consolidation_ops::ConsolidationRun> = Vec::new();
+        for store in self.opened_stores().await {
+            for run in store.recent_consolidation_runs(limit).await? {
+                match runs.iter_mut().find(|r| r.batch_id == run.batch_id) {
+                    Some(r) => {
+                        r.ops += run.ops;
+                        r.applied += run.applied;
+                        if run.started_at < r.started_at {
+                            r.started_at = run.started_at;
+                        }
+                        r.rolled_back |= run.rolled_back;
+                    }
+                    None => runs.push(run),
+                }
+            }
+        }
+        runs.sort_by(|a, b| {
+            b.started_at
+                .cmp(&a.started_at)
+                .then_with(|| b.batch_id.cmp(&a.batch_id))
+        });
+        runs.truncate(limit);
+        Ok(runs)
     }
 
     /// Eagerly open every registered folder store. Useful for
@@ -839,6 +1070,11 @@ fn migrate_one_folder(workspace_db: &Path, folder_db: &Path, repo_id: &str) -> R
     Ok(rows.len())
 }
 
+fn apply_scoring_cfg(store: &MemoryStore, cfg: &ScoringCfg) {
+    store.set_recency_floor(cfg.recency_floor);
+    store.set_decay_exempt_types(cfg.decay_exempt_types.clone());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -876,6 +1112,62 @@ mod tests {
 
     fn test_embedder() -> Arc<dyn Embedder> {
         Arc::new(MockEmbedder) as Arc<dyn Embedder>
+    }
+
+    #[tokio::test]
+    async fn aliased_folder_is_listed_once() {
+        // Single-folder workspace: the folder DB is the workspace DB.
+        let global = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        let ws = crate::workspace::Workspace::single_folder(root.path().to_path_buf());
+        let stores = MemoryStores::open_with_paths(
+            root.path(),
+            &ws,
+            test_embedder(),
+            "mock".to_string(),
+            &global.path().join("global.db"),
+        )
+        .unwrap();
+        stores.open_all_folders().await.unwrap();
+        let kinds: Vec<StoreKind> = stores
+            .opened_stores_with_kind()
+            .await
+            .into_iter()
+            .map(|(kind, _)| kind)
+            .collect();
+        assert_eq!(kinds, vec![StoreKind::Global, StoreKind::Workspace]);
+    }
+
+    /// `memory.scoring.*` reaches the stores already open and a folder
+    /// store opened after it was set.
+    #[tokio::test]
+    async fn folder_opened_later_gets_the_scoring_config() {
+        use crate::memory::{MemoryType, ScoringCfg};
+        let dirs: Vec<tempfile::TempDir> =
+            (0..3).map(|_| tempfile::TempDir::new().unwrap()).collect();
+        let mut ws = Workspace::single_folder(dirs[1].path().to_path_buf());
+        ws.add_root(dirs[2].path().to_path_buf(), Some("library".into()));
+        let stores = MemoryStores::open_with_paths(
+            dirs[1].path(),
+            &ws,
+            test_embedder(),
+            "mock".to_string(),
+            &dirs[0].path().join("global.db"),
+        )
+        .unwrap();
+        let cfg = ScoringCfg {
+            recency_floor: 0.9,
+            decay_exempt_types: vec![MemoryType::Factual],
+        };
+        stores.set_scoring_cfg(cfg).await;
+        assert_eq!(stores.global().scoring_cfg().recency_floor, 0.9);
+
+        let repo_id = repo_id_for_folder(dirs[2].path());
+        let folder = stores.get(&StoreKind::Folder { repo_id }).await.unwrap();
+        assert!(!Arc::ptr_eq(&folder, stores.workspace()), "a separate folder DB");
+        let got = folder.scoring_cfg();
+        assert_eq!(got.recency_floor, 0.9);
+        assert_eq!(got.decay_exempt_types, vec![MemoryType::Factual]);
     }
 
     #[tokio::test]
@@ -918,6 +1210,7 @@ mod tests {
             folder_paths: HashMap::new(),
             folders: Mutex::new(HashMap::new()),
             single_store_fallback: false,
+            scoring_cfg: Default::default(),
         });
         let res = strict
             .get(&StoreKind::Folder {

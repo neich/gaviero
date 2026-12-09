@@ -63,10 +63,33 @@ pub struct AnnotationFlag {
     pub scope: String,
     #[serde(default)]
     pub refs: Vec<String>,
+    /// Short refs (8 hex characters, see `retrieval::memory_ref`) of stored
+    /// memories this flag shows to be wrong or out of date; the writer
+    /// retires them in favour of this one. A malformed value is read as
+    /// empty, never as a parse error.
+    #[serde(default, deserialize_with = "string_or_list")]
+    pub supersedes: Vec<String>,
 }
 
 fn default_scope() -> String {
     "repo".to_string()
+}
+
+/// A string → one item; an array → its string items; anything else →
+/// empty. Never fails, so one odd field cannot cost the whole block.
+pub(crate) fn string_or_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::String(s) => vec![s],
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    })
 }
 
 /// Parsed `<turn_annotations>` envelope. `v` is the schema version —
@@ -81,6 +104,14 @@ pub struct TurnAnnotations {
     pub session_thread: Option<String>,
     #[serde(default)]
     pub open_questions: Vec<String>,
+    /// Ids of pinned follow-ups (`f3`) the agent says it finished. Only
+    /// marks them "done?" on the Overview; the user confirms.
+    #[serde(
+        default,
+        deserialize_with = "string_or_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub follow_ups_done: Vec<String>,
 }
 
 fn default_version() -> u32 {
@@ -113,7 +144,7 @@ pub struct ParsedResponse {
 /// A trailing, unfenced, standalone opener without a matching close is
 /// also stripped. This quarantines truncated sidecars and leaked
 /// provider/tool markup so neither reaches the user nor flows into the
-/// safety-net memory extractor.
+/// memory extractor, which runs only for turns without a parseable block.
 pub fn parse_and_strip(response: &str) -> ParsedResponse {
     let (start, end) = match find_annotation_span(response) {
         Some(span) => span,
@@ -315,6 +346,39 @@ fn is_inside_fence(response: &str, position: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn block(flag_extra: &str) -> String {
+        format!(
+            "Done.\n<turn_annotations>\n{{\"v\": 1, \"flags\": [{{\"type\": \"decision\", \
+             \"importance\": 0.8, \"scope\": \"repo\", \"text\": \"use the gate\"{flag_extra}}}]}}\n\
+             </turn_annotations>"
+        )
+    }
+
+    #[test]
+    fn supersedes_accepts_string_or_list() {
+        let one = parse_and_strip(&block(r#", "supersedes": "a1b2c3d4""#));
+        assert_eq!(one.annotations.unwrap().flags[0].supersedes, ["a1b2c3d4"]);
+        let list = parse_and_strip(&block(r#", "supersedes": ["a1b2c3d4", 7, "0f0f0f0f"]"#));
+        assert_eq!(
+            list.annotations.unwrap().flags[0].supersedes,
+            ["a1b2c3d4", "0f0f0f0f"]
+        );
+        let none = parse_and_strip(&block(""));
+        assert!(none.annotations.unwrap().flags[0].supersedes.is_empty());
+    }
+
+    #[test]
+    fn malformed_supersedes_keeps_the_block() {
+        for odd in [r#", "supersedes": 42"#, r#", "supersedes": {"x": 1}"#, r#", "supersedes": null"#] {
+            let parsed = parse_and_strip(&block(odd));
+            assert!(parsed.parse_error.is_none(), "{odd}: {:?}", parsed.parse_error);
+            let ann = parsed.annotations.expect("block still parsed");
+            assert_eq!(ann.flags.len(), 1, "{odd}");
+            assert!(ann.flags[0].supersedes.is_empty(), "{odd}");
+            assert_eq!(parsed.stripped, "Done.");
+        }
+    }
 
     #[test]
     fn parse_and_strip_happy_path() {
@@ -531,6 +595,7 @@ Visible reply."#;
             importance: 0.95,
             scope: "repo".to_string(),
             refs: vec![],
+            supersedes: vec![],
         }];
         apply_short_turn_cap(&mut flags, 10_000);
         assert!((flags[0].importance - SHORT_TURN_IMPORTANCE_CAP).abs() < 1e-6);
@@ -542,6 +607,7 @@ Visible reply."#;
             importance: 0.95,
             scope: "repo".to_string(),
             refs: vec![],
+            supersedes: vec![],
         }];
         apply_short_turn_cap(&mut flags2, 60_000);
         assert!((flags2[0].importance - 0.95).abs() < 1e-6);

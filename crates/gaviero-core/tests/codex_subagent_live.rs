@@ -96,6 +96,7 @@ async fn a_codex_turn_waits_for_its_sub_agent() {
                 graph_budget: 0,
                 is_first_turn: true,
                 continuity_mode: None,
+                memory_error: None,
             },
         },
         TransportContext {

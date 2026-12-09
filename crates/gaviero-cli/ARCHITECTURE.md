@@ -88,8 +88,9 @@ parse Cli
   │
   ├─ one-shot admin modes (require a discovered workspace; exit before agents):
   │     --remember / --graph[--enrich]
-  │     --manifest-* / --eval-* / --seed-corpus-from-paths
-  │     --sleep / --utilization-* / --deletions-* / --restore-*
+  │     --manifest-* / --eval-* (except a bare --eval-fixture, which
+  │       runs the eval harness on temp stores before discovery)
+  │     --sleep / --deletions-* / --restore-*
   │     --forget-* / --forget-history-id / --mcp-reach-probe
   ├─ --cleanup-branches (run root, git only)
   │
@@ -174,7 +175,7 @@ Binary only — no library API. Public surface is the CLI:
 --namespace --read-ns --accept-c1-migration
 --remember [--remember-scope]
 --manifest-last / --manifest-turn
---sleep [--sleep-dry-run] --utilization-*
+--sleep [--sleep-dry-run]
 --deletions-last --restore-id --restore-since
 --forget-query|scope|type|source [--forget-dry-run|--forget-yes] [--forget-reason]
 --forget-history-id --redact-confirm --redact-reason
@@ -185,11 +186,9 @@ Binary only — no library API. Public surface is the CLI:
 ```
 --eval-fixture [--eval-tolerance] [--eval-report-out]
   [--eval-update-baseline] [--eval-allow-missing-baseline]
-  [--eval-rerank-ablation] [--eval-embedder-ablation]
-  [--eval-budget-sweep] [--eval-anchor-ab]
---eval-from-manifests --eval-bootstrap-from-manifests
---eval-scope-matrix [--eval-scope-matrix-scopes]
---seed-corpus-from-paths [--seed-corpus-doc-chars]
+  (memory::eval_harness on temp stores; --repo = source root)
+--eval-fixture --eval-budget-sweep | --eval-anchor-ab   (workspace)
+--eval-bootstrap-from-manifests                          (workspace)
 ```
 
 Re-read [`Cli`](src/main.rs) before adding flag docs. Dependencies: `gaviero-core`, `gaviero-dsl`, clap, tokio, serde_json, miette, anyhow, tracing.

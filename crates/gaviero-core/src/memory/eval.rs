@@ -1,25 +1,23 @@
-//! Tier B / T0: Tier 1 retrieval smoke test harness.
+//! Retrieval eval: fixture format, report and metrics.
 //!
-//! A small, deterministic eval runner that replays a set of pinned
-//! `(query, expected_memory_id)` pairs against a workspace `memory.db`
-//! and reports recall@K and MRR. Two modes:
+//! A fixture is JSONL: one [`EvalCase`] per line, plus optional
+//! `{"seed": …}` lines ([`EvalSeed`]) and `#` comments. Cases carry gold
+//! sets (`gold_must` / `gold_neutral` / `gold_forbid`, as file paths,
+//! symbols, memory ids or memory tags); [`build_report_with_pools`] turns
+//! the retrieved pools into nDCG / precision / under- and over-retrieval /
+//! forbid hit rate. The legacy `expected_memory_id` drives recall@K / MRR.
 //!
-//! - `Live`: runs the actual retrieval pipeline (embedder + hybrid +
-//!   scoring + B2 reranker if enabled) and ranks the candidate pool.
-//! - `FromManifests`: reads persisted S4 `injection_manifests` rows and
-//!   reranks their stored candidate pools under the current scoring
-//!   formula — no embedding, no LLM, just rescoring. Cheap.
+//! `memory::eval_harness` runs a fixture on the chat retrieval path
+//! (`gaviero-cli --eval-fixture`). The S1.3 budget sweep and the anchor A/B
+//! (`--eval-budget-sweep`, `--eval-anchor-ab`) live here too.
 //!
-//! Used by `gaviero-cli memory eval` to gate retrieval changes (B1, B2,
-//! B3, B4) against regressions.
-//!
-//! Fixture format (`tier1.jsonl`, one JSON object per line):
+//! Case line:
 //! ```json
 //! { "id": "q-001",
 //!   "query": "how do we handle worktree cleanup races",
-//!   "expected_memory_id": 4321,
 //!   "scope": "repo",
-//!   "tags": ["worktrees", "swarm"] }
+//!   "tags": ["worktrees", "swarm"],
+//!   "gold_must": [{"kind": "file", "value": "crates/x/src/worktree.rs"}] }
 //! ```
 
 use std::collections::{BTreeMap, HashMap};
@@ -30,10 +28,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::store::MemoryStore;
-use super::{
-    MemoryScope, RerankConfig, Reranker, RetrievalConfig, ScopeFilter, ScoredMemory,
-    retrieve_ranked,
-};
+use super::{MemoryScope, RerankConfig, Reranker, RetrievalConfig, ScoredMemory};
 
 /// One pinned eval case.
 ///
@@ -57,8 +52,8 @@ pub struct EvalCase {
     /// reduce to a single memory id).
     #[serde(default)]
     pub expected_memory_id: Option<i64>,
-    /// Scope hint passed to retrieval. Free-form string parsed by
-    /// [`parse_scope_hint`]; any unparsable value falls back to `Repo`.
+    /// Scope hint (`"repo"`, `"module"`, …). Informational: retrieval
+    /// considers every scope level.
     #[serde(default)]
     pub scope: String,
     #[serde(default)]
@@ -203,51 +198,74 @@ pub struct TagStats {
     pub recall_at_5: f32,
 }
 
-/// Load fixture cases from a JSONL file (one object per line).
-pub fn load_fixture(path: &Path) -> Result<Vec<EvalCase>> {
+/// A memory the eval harness writes before running a fixture's cases.
+/// Fixture line form: `{"seed": {"tag": "…", "content": "…", …}}`. Cases
+/// refer to seeds with `GoldRef::MemoryTag`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalSeed {
+    pub tag: String,
+    pub content: String,
+    /// `"global"`, `"workspace"` or `"repo"` (default).
+    #[serde(default)]
+    pub scope: String,
+    /// `MemoryKind` name (`record`, `summary`, `history`); default record.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// `MemoryType` name (`decision`, `preference`, …).
+    #[serde(default)]
+    pub memory_type: Option<String>,
+    /// Tag of the seed that replaces this one (same store).
+    #[serde(default)]
+    pub superseded_by: Option<String>,
+    /// Soft-delete the row after seeding.
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+/// Non-empty, non-comment fixture lines, parsed as JSON objects.
+fn fixture_lines(path: &Path) -> Result<Vec<serde_json::Value>> {
     let body = std::fs::read_to_string(path)
         .with_context(|| format!("reading fixture {}", path.display()))?;
-    let mut cases = Vec::new();
+    let mut out = Vec::new();
     for (idx, line) in body.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let case: EvalCase = serde_json::from_str(line)
+        let value: serde_json::Value = serde_json::from_str(line)
             .with_context(|| format!("parsing fixture line {}: {}", idx + 1, line))?;
+        out.push(value);
+    }
+    Ok(out)
+}
+
+/// Load fixture cases from a JSONL file (one object per line). Seed lines
+/// (`{"seed": …}`) are skipped; [`load_seeds`] reads them.
+pub fn load_fixture(path: &Path) -> Result<Vec<EvalCase>> {
+    let mut cases = Vec::new();
+    for value in fixture_lines(path)? {
+        if value.get("seed").is_some() {
+            continue;
+        }
+        let case: EvalCase = serde_json::from_value(value.clone())
+            .with_context(|| format!("parsing fixture case: {value}"))?;
         cases.push(case);
     }
     Ok(cases)
 }
 
-/// Map a free-form scope hint (`"run"|"module"|"repo"|"workspace"|"global"`)
-/// onto a [`ScopeFilter`] using the supplied workspace context. Falls
-/// back to `Repo` for unknown values.
-pub fn parse_scope_hint(hint: &str, scope_ctx: &MemoryScope) -> ScopeFilter {
-    let repo_id = scope_ctx.repo_id.clone().unwrap_or_default();
-    match hint.to_ascii_lowercase().as_str() {
-        "global" => ScopeFilter::Global,
-        "workspace" => ScopeFilter::Workspace,
-        "module" => match scope_ctx.module_path.clone() {
-            Some(m) => ScopeFilter::Module {
-                repo_id: repo_id.clone(),
-                module_path: m,
-            },
-            None => ScopeFilter::Repo {
-                repo_id: repo_id.clone(),
-            },
-        },
-        "run" => match scope_ctx.run_id.clone() {
-            Some(r) => ScopeFilter::Run {
-                repo_id: repo_id.clone(),
-                run_id: r,
-            },
-            None => ScopeFilter::Repo {
-                repo_id: repo_id.clone(),
-            },
-        },
-        _ => ScopeFilter::Repo { repo_id },
+/// Load only the seed lines (`{"seed": …}`) of a fixture.
+pub fn load_seeds(path: &Path) -> Result<Vec<EvalSeed>> {
+    let mut seeds = Vec::new();
+    for value in fixture_lines(path)? {
+        let Some(seed) = value.get("seed") else {
+            continue;
+        };
+        let seed: EvalSeed = serde_json::from_value(seed.clone())
+            .with_context(|| format!("parsing fixture seed: {seed}"))?;
+        seeds.push(seed);
     }
+    Ok(seeds)
 }
 
 /// Convert a ranked pool of `ScoredMemory`s into a `CaseOutcome` for
@@ -589,92 +607,6 @@ pub fn parent_scopes(path: &str) -> Vec<String> {
     out
 }
 
-/// T1.3: scope-tightening matrix runner.
-///
-/// For each scope label in `scopes` (e.g. `["repo", "module", "run"]`),
-/// runs the same `cases` against `store` with that scope label
-/// substituted into every case's `scope`. Returns one
-/// `(scope_label, EvalReport)` pair per scope so callers can compare
-/// Precision@K across scope tightening — the central composite-scoring
-/// hypothesis ("does narrower scope improve Precision@k?").
-///
-/// Differs from [`run_live`] in that the report is built with
-/// `build_report_with_pools`, so the new T1.3 metrics are populated
-/// when cases carry gold sets.
-pub async fn run_scope_matrix(
-    store: &Arc<MemoryStore>,
-    scope_ctx: &MemoryScope,
-    cases: &[EvalCase],
-    scopes: &[String],
-    retrieval_cfg: Option<&RetrievalConfig>,
-    reranker: Option<&dyn Reranker>,
-    rerank_cfg: Option<&RerankConfig>,
-) -> Result<Vec<(String, EvalReport)>> {
-    let default_cfg = RetrievalConfig::default();
-    let cfg = retrieval_cfg.unwrap_or(&default_cfg);
-    let stores = super::stores::MemoryStores::from_single_store(store.clone());
-    let mut out = Vec::with_capacity(scopes.len());
-    for hint in scopes {
-        let mut pools: Vec<Vec<ScoredMemory>> = Vec::with_capacity(cases.len());
-        let mut adjusted: Vec<EvalCase> = Vec::with_capacity(cases.len());
-        for case in cases {
-            let mut adj = case.clone();
-            adj.scope = hint.clone();
-            let scope = scope_for_eval(&adj.scope, scope_ctx);
-            let result =
-                retrieve_ranked(&stores, &scope, &adj.query, 50, cfg, reranker, rerank_cfg)
-                    .await
-                    .with_context(|| format!("retrieving for case {} at scope `{hint}`", adj.id))?;
-            pools.push(result.items);
-            adjusted.push(adj);
-        }
-        let report = build_report_with_pools(&adjusted, &pools);
-        out.push((hint.clone(), report));
-    }
-    Ok(out)
-}
-
-/// Run a Tier 1 eval against a live `MemoryStore`. Each case routes
-/// through the same central [`retrieve_ranked`] entry point as chat
-/// injection, MCP `memory_search`, and the TUI memory panel — so eval
-/// numbers reflect what production retrieval actually does, including
-/// B2 rerank when the harness is run with one.
-///
-/// `retrieval_cfg` defaults to [`RetrievalConfig::default`] (merged
-/// mode); pass `None` to use defaults. `reranker` + `rerank_cfg` are
-/// optional — supply both to gate the B2 ablation.
-pub async fn run_live(
-    store: &Arc<MemoryStore>,
-    scope_ctx: &MemoryScope,
-    cases: &[EvalCase],
-    retrieval_cfg: Option<&RetrievalConfig>,
-    reranker: Option<&dyn Reranker>,
-    rerank_cfg: Option<&RerankConfig>,
-) -> Result<EvalReport> {
-    let default_cfg = RetrievalConfig::default();
-    let cfg = retrieval_cfg.unwrap_or(&default_cfg);
-    // Retain each case's retrieved pool so the report carries the T1.3
-    // gold-set metrics (precision/ndcg/leakage) — not just the legacy
-    // `expected_memory_id` Recall@K. Code fixtures (`code_prompts.jsonl`)
-    // express ground truth via `gold_must`/`gold_neutral` only, so a
-    // reranker ablation that scored Recall@K alone would report Δ0; the
-    // gold-set metrics are where a rerank change actually shows up.
-    let mut pools = Vec::with_capacity(cases.len());
-    for case in cases {
-        // The eval scope hint biases the scope chain but doesn't gate
-        // retrieval — the merged engine considers every level. We fold
-        // the hint into a `MemoryScope` derived from `scope_ctx` so the
-        // run-id / module-path carry through.
-        let scope = scope_for_eval(&case.scope, scope_ctx);
-        let stores = super::stores::MemoryStores::from_single_store(store.clone());
-        let out = retrieve_ranked(&stores, &scope, &case.query, 50, cfg, reranker, rerank_cfg)
-            .await
-            .with_context(|| format!("retrieving for case {}", case.id))?;
-        pools.push(out.items);
-    }
-    Ok(build_report_with_pools(cases, &pools))
-}
-
 /// Construct a `MemoryScope` for an eval case. The case's `scope`
 /// string ("global"|"workspace"|"repo"|"module"|"run") is already
 /// honored by retrieve_ranked via the cascade through every level —
@@ -682,112 +614,6 @@ pub async fn run_live(
 /// so ScopeFilter::Module / Run hits the right partition.
 fn scope_for_eval(_hint: &str, scope_ctx: &MemoryScope) -> MemoryScope {
     scope_ctx.clone()
-}
-
-/// Tier B / T0 `--from-manifests` rescore mode.
-///
-/// Walks the most recent `n` persisted `injection_manifests` and, for
-/// each fixture case, finds the *first* manifest whose `query_text`
-/// matches the case's `query` (case-insensitive trim) and replays the
-/// stored `candidate_pool` to compute the rank of `expected_memory_id`.
-/// The rank is taken from the pool's existing ordering — entries are
-/// pre-sorted by the writer in production, but to be safe we re-sort
-/// by `blended_score` (when present) or `composite_score` here.
-///
-/// No embedder, no reranker, no LLM: this is a cheap regression replay
-/// that asks "given the candidate pool we historically saw for this
-/// query, did the right answer rank well?" Useful for B4 / B3 scoring
-/// changes that don't require new candidate retrieval.
-///
-/// Cases without a matching manifest contribute a `None` rank
-/// (`absent`) — the recall denominator still counts them, so a fixture
-/// case that was never observed in production just lowers the metric
-/// instead of being silently skipped.
-pub async fn run_from_manifests(
-    store: &Arc<MemoryStore>,
-    cases: &[EvalCase],
-    n: usize,
-) -> Result<EvalReport> {
-    let rows = store
-        .recent_manifests(n.max(1))
-        .await
-        .context("reading recent manifests for rescore")?;
-
-    let parsed: Vec<(String, serde_json::Value)> = rows
-        .iter()
-        .filter_map(|r| {
-            let payload: serde_json::Value = serde_json::from_str(&r.payload).ok()?;
-            let q = payload
-                .get("query_text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            if q.is_empty() {
-                None
-            } else {
-                Some((q, payload))
-            }
-        })
-        .collect();
-
-    let mut outcomes = Vec::with_capacity(cases.len());
-    for case in cases {
-        let needle = case.query.trim().to_ascii_lowercase();
-        let manifest = parsed.iter().find(|(q, _)| *q == needle).map(|(_, p)| p);
-        let outcome = match manifest {
-            Some(p) => outcome_from_manifest_pool(case, p),
-            None => CaseOutcome {
-                id: case.id.clone(),
-                query: case.query.clone(),
-                expected_memory_id: case.expected_memory_id,
-                rank: None,
-                pool_size: 0,
-                tags: case.tags.clone(),
-            },
-        };
-        outcomes.push(outcome);
-    }
-    Ok(build_report(outcomes))
-}
-
-/// Parse a manifest payload's `candidate_pool` array into a ranked
-/// list, find `case.expected_memory_id`, return its 1-indexed rank.
-fn outcome_from_manifest_pool(case: &EvalCase, payload: &serde_json::Value) -> CaseOutcome {
-    let pool = payload
-        .get("candidate_pool")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    // Re-sort defensively. Production manifests are written in selection
-    // order; rescore mode wants a score-sorted view so `rank=1` always
-    // means top of the pool by current scoring formula.
-    let mut entries: Vec<(i64, f64)> = pool
-        .iter()
-        .filter_map(|c| {
-            let id = c.get("memory_id").and_then(|v| v.as_i64())?;
-            let score = c
-                .get("blended_score")
-                .and_then(|v| v.as_f64())
-                .or_else(|| c.get("composite_score").and_then(|v| v.as_f64()))
-                .unwrap_or(0.0);
-            Some((id, score))
-        })
-        .collect();
-    entries.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    let pool_size = entries.len();
-    let rank = case
-        .expected_memory_id
-        .and_then(|id| entries.iter().position(|(eid, _)| *eid == id))
-        .map(|i| i + 1);
-    CaseOutcome {
-        id: case.id.clone(),
-        query: case.query.clone(),
-        expected_memory_id: case.expected_memory_id,
-        rank,
-        pool_size,
-        tags: case.tags.clone(),
-    }
 }
 
 /// Bootstrap a Tier 1 fixture from persisted S4 `injection_manifests`.
@@ -857,23 +683,6 @@ pub fn cases_to_jsonl(cases: &[EvalCase]) -> Result<String> {
         out.push('\n');
     }
     Ok(out)
-}
-
-/// Compare two reports and return the largest per-tag drop in recall@5.
-/// Used to gate against regressions: if any tag drops more than
-/// `tolerance` (e.g. 0.02 = 2 points), CI fails.
-pub fn worst_recall5_drop(baseline: &EvalReport, current: &EvalReport) -> f32 {
-    let mut worst = 0.0_f32;
-    for (tag, base) in &baseline.per_tag {
-        if let Some(cur) = current.per_tag.get(tag) {
-            let drop = base.recall_at_5 - cur.recall_at_5;
-            if drop > worst {
-                worst = drop;
-            }
-        }
-    }
-    let global_drop = baseline.recall_at_5 - current.recall_at_5;
-    worst.max(global_drop)
 }
 
 // ── S1.3 budget sweep (kb-efficiency) ───────────────────────────────
@@ -1476,8 +1285,8 @@ mod tests {
             trust_score: 0.75,
             kind: crate::memory::MemoryKind::Record,
             raw_similarity: 0.8,
-            fts_rank: None,
             final_score: 0.5,
+            rerank_score: None,
         }
     }
 
@@ -1785,10 +1594,9 @@ mod tests {
 
     #[test]
     fn tier1_fixture_loads_seedable_gold_set_cases() {
-        // PR-6 (v2 §8): the checked-in tier1.jsonl carries the
-        // embedder-ablation corpus — ≥30 gold-set cases, each seedable
-        // via `--seed-corpus-from-paths` (i.e. at least one gold_must
-        // File ref), with unique ids. (NaN-safety of empty reports is
+        // PR-6 (v2 §8): the checked-in tier1.jsonl carries ≥30 gold-set
+        // cases, each seedable by the eval harness (i.e. at least one
+        // gold_must File ref), with unique ids. (NaN-safety of empty reports is
         // covered by `build_report_with_pools_zero_cases_is_safe`.)
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("eval")
@@ -1862,39 +1670,6 @@ mod tests {
         let t1 = r.per_tag.get("t1").unwrap();
         assert_eq!(t1.total, 2);
         assert_eq!(t1.recall_at_5, 0.5);
-    }
-
-    #[test]
-    fn regression_detection_picks_worst_drop() {
-        let mut base = build_report(vec![CaseOutcome {
-            id: "a".into(),
-            query: "".into(),
-            expected_memory_id: Some(1),
-            rank: Some(1),
-            pool_size: 1,
-            tags: vec!["x".into()],
-        }]);
-        base.per_tag.insert(
-            "x".into(),
-            TagStats {
-                total: 10,
-                recall_at_5: 0.9,
-            },
-        );
-        base.recall_at_5 = 0.9;
-
-        let mut cur = base.clone();
-        cur.per_tag.insert(
-            "x".into(),
-            TagStats {
-                total: 10,
-                recall_at_5: 0.85,
-            },
-        );
-        cur.recall_at_5 = 0.88;
-
-        let drop = worst_recall5_drop(&base, &cur);
-        assert!((drop - 0.05).abs() < 1e-6);
     }
 
     // ── PUSH→PULL Phase 0 harness ───────────────────────────────────

@@ -12,16 +12,14 @@ pub mod manifest;
 pub mod outcome_ops;
 pub mod panel_ops;
 pub mod search;
-pub mod search_legacy;
 pub mod sleeptime_ops;
-pub mod telemetry_ops;
 pub mod write;
 
 pub use deletions_ops::{BulkForgetReport, ForgetFilter, RestoreOutcome};
 pub use manifest::InjectionManifestRow;
 pub use outcome_ops::OutcomeLabelRow;
 pub use panel_ops::MemoryRow;
-pub use telemetry_ops::{MemoryUtilization, RETRIEVAL_USE_LEGACY, RETRIEVAL_USE_ROUTED};
+pub use write::RefMatch;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -149,15 +147,6 @@ fn pre_c1_backup_if_needed(db_path: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
-/// Privacy filter for memory search operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PrivacyFilter {
-    /// Return all entries — for local-only agents.
-    IncludeAll,
-    /// Exclude entries with privacy: local_only — for API-bound contexts.
-    ExcludeLocalOnly,
-}
-
 /// Options for storing a memory entry.
 #[derive(Debug, Clone)]
 pub struct StoreOptions {
@@ -195,13 +184,6 @@ pub struct MemoryEntry {
     pub last_accessed_at: Option<String>,
 }
 
-/// A search result with composite retrieval score.
-#[derive(Debug, Clone)]
-pub struct SearchResult {
-    pub entry: MemoryEntry,
-    pub score: f32,
-}
-
 /// A row from the `session_ledger_turns` table (Tier A / A1).
 #[derive(Debug, Clone)]
 pub struct SessionLedgerTurn {
@@ -237,8 +219,8 @@ impl SessionLedgerTurn {
     }
 }
 
-/// V9 §4 `MemoryCandidate`: structured memory record returned by
-/// [`MemoryStore::search_candidates`] for the planner to consume.
+/// V9 §4 `MemoryCandidate`: structured memory record for the planner
+/// to consume, built from ranked retrieval output.
 ///
 /// M3 type. Lives in this module (not `context_planner/`) because
 /// `MemoryStore` constructs it directly — placing it under `context_planner`
@@ -254,23 +236,6 @@ pub struct MemoryCandidate {
     pub content: String,
     pub source_hash: Option<String>,
     pub updated_at: Option<String>,
-}
-
-impl From<&SearchResult> for MemoryCandidate {
-    fn from(r: &SearchResult) -> Self {
-        Self {
-            id: r.entry.id,
-            namespace: r.entry.namespace.clone(),
-            // M3 placeholder: namespace is the closest proxy to a scope
-            // label until M4 lifts it from the actual MemoryScope.
-            scope_label: r.entry.namespace.clone(),
-            score: r.score,
-            trust: None,
-            content: r.entry.content.clone(),
-            source_hash: None,
-            updated_at: Some(r.entry.updated_at.clone()),
-        }
-    }
 }
 
 impl MemoryCandidate {
@@ -648,51 +613,10 @@ impl MemoryStore {
         Ok(count as u64)
     }
 
-    /// Delete all run-level memories for a specific run.
-    pub async fn delete_by_run(&self, run_id: &str) -> Result<u64> {
-        let conn = self.conn.lock().await;
-
-        // C1: history rows are append-only — they outlive their owning
-        // run by design (provenance for every derived record). Filter
-        // them out of both the id-collection (so we don't try to delete
-        // their vec_memories rows either) and the final DELETE.
-        let ids: Vec<i64> = conn
-            .prepare(
-                "SELECT id FROM memories
-                   WHERE run_id = ?1 AND memory_kind != 'history'",
-            )?
-            .query_map(rusqlite::params![run_id], |row| row.get(0))?
-            .filter_map(|r| r.ok())
-            .collect();
-
-        for id in &ids {
-            let _ = conn.execute(
-                "DELETE FROM vec_memories_scoped WHERE memory_id = ?1",
-                rusqlite::params![id],
-            );
-            let _ = conn.execute(
-                "DELETE FROM vec_memories WHERE memory_id = ?1",
-                rusqlite::params![id],
-            );
-            let _ = conn.execute(
-                "DELETE FROM memory_access_log WHERE memory_id = ?1",
-                rusqlite::params![id],
-            );
-        }
-
-        let count = conn.execute(
-            "DELETE FROM memories
-               WHERE run_id = ?1 AND memory_kind != 'history'",
-            rusqlite::params![run_id],
-        )?;
-
-        Ok(count as u64)
-    }
-
     /// Query all memories for a given run (for consolidation).
     ///
     /// History rows are excluded: they are append-only provenance and must
-    /// never be promoted (mirrors `delete_by_run`).
+    /// never be promoted (`retire_run_memories` skips them too).
     pub async fn query_by_run(&self, run_id: &str) -> Result<Vec<ScoredMemory>> {
         let conn = self.conn.lock().await;
 
@@ -738,8 +662,8 @@ impl MemoryStore {
                         .parse()
                         .unwrap_or(crate::memory::kind::MemoryKind::Record),
                     raw_similarity: 0.0,
-                    fts_rank: None,
                     final_score: 0.0,
+                    rerank_score: None,
                 })
             })?
             .filter_map(|r| r.ok())
@@ -747,158 +671,6 @@ impl MemoryStore {
 
         Ok(results)
     }
-
-    // ── Maintenance ───────────────────────────────────────────────
-
-    /// Find module-level memories accessed from other modules (promotion candidates).
-    pub async fn find_promotion_candidates(
-        &self,
-        min_cross_hits: i64,
-    ) -> Result<Vec<ScoredMemory>> {
-        let conn = self.conn.lock().await;
-
-        let mut stmt = conn.prepare(
-            "SELECT m.id, m.content, m.content_hash, m.scope_level, m.scope_path,
-                    m.repo_id, m.module_path, m.memory_type, m.trust, m.importance,
-                    m.access_count, m.created_at, m.updated_at, m.last_accessed_at,
-                    m.tag, m.namespace, m.key, m.source, m.trust_score, m.memory_kind,
-                    COUNT(DISTINCT a.module_path) as cross_module_hits
-             FROM memories m
-             JOIN memory_access_log a ON a.memory_id = m.id
-             WHERE m.scope_level = 3
-             AND a.module_path != m.module_path
-             GROUP BY m.id
-             HAVING cross_module_hits >= ?1",
-        )?;
-
-        let results: Vec<ScoredMemory> = stmt
-            .query_map(rusqlite::params![min_cross_hits], |row| {
-                let trust_str: String = row.get(8)?;
-                let type_str: String = row.get(7)?;
-                let source_str: String = row.get(17)?;
-                let trust_score: f32 = row.get(18)?;
-                Ok(ScoredMemory {
-                    id: row.get(0)?,
-                    content: row.get(1)?,
-                    content_hash: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    scope_level: row.get(3)?,
-                    scope_path: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                    repo_id: row.get(5)?,
-                    module_path: row.get(6)?,
-                    memory_type: MemoryType::parse_str(&type_str),
-                    trust: Trust::parse_str(&trust_str),
-                    importance: row.get(9)?,
-                    access_count: row.get(10)?,
-                    created_at: row.get(11)?,
-                    updated_at: row.get(12)?,
-                    accessed_at: row.get(13)?,
-                    tag: row.get(14)?,
-                    namespace: row.get(15)?,
-                    key: row.get(16)?,
-                    source: super::trust_defaults::MemorySource::parse_str(&source_str),
-                    trust_score,
-                    kind: row
-                        .get::<_, String>(19)?
-                        .parse()
-                        .unwrap_or(crate::memory::kind::MemoryKind::Record),
-                    raw_similarity: 0.0,
-                    fts_rank: None,
-                    final_score: 0.0,
-                })
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
-
-        Ok(results)
-    }
-}
-
-// ── Retrieval scoring (Stanford Generative Agents) ─────────────
-
-/// Composite retrieval score combining recency, importance, and relevance.
-///
-/// Formula: (α·recency + β·importance + γ·relevance) × reinforcement
-/// - Recency: exponential decay 0.995^hours
-/// - Importance: [0,1] normalized
-/// - Relevance: cosine similarity from sqlite-vec
-/// - Reinforcement: (1.0 + access_count × 0.1), capped at 3×
-pub(crate) fn retrieval_score(
-    recency_hours: f64,
-    importance: f32,
-    relevance: f32,
-    access_count: i32,
-) -> f32 {
-    let recency = 0.995_f64.powf(recency_hours) as f32;
-    let reinforcement = (1.0 + access_count as f32 * 0.1).min(3.0);
-    // α = β = γ = 1.0
-    (recency + importance + relevance) * reinforcement
-}
-
-/// Compute hours elapsed since the given timestamp (or fallback).
-pub(crate) fn hours_since(last_accessed: &Option<String>, updated_at: &str, now: &str) -> f64 {
-    let ts = last_accessed.as_deref().unwrap_or(updated_at);
-    // Parse SQLite datetime format: "YYYY-MM-DD HH:MM:SS"
-    // On parse failure, assume 24 hours (reasonable default)
-    parse_sqlite_datetime_diff_hours(ts, now).unwrap_or(24.0)
-}
-
-/// Parse two SQLite datetime strings and return the difference in hours.
-fn parse_sqlite_datetime_diff_hours(from: &str, to: &str) -> Option<f64> {
-    // SQLite datetime format: "YYYY-MM-DD HH:MM:SS"
-    let parse = |s: &str| -> Option<i64> {
-        let parts: Vec<&str> = s.split(['-', ' ', ':']).collect();
-        if parts.len() < 6 {
-            return None;
-        }
-        let year: i64 = parts[0].parse().ok()?;
-        let month: i64 = parts[1].parse().ok()?;
-        let day: i64 = parts[2].parse().ok()?;
-        let hour: i64 = parts[3].parse().ok()?;
-        let min: i64 = parts[4].parse().ok()?;
-        let sec: i64 = parts[5].parse().ok()?;
-        // Approximate: seconds since epoch (good enough for hour differences)
-        Some(((year * 365 + month * 30 + day) * 86400) + hour * 3600 + min * 60 + sec)
-    };
-    let from_secs = parse(from)?;
-    let to_secs = parse(to)?;
-    let diff_secs = (to_secs - from_secs).max(0);
-    Some(diff_secs as f64 / 3600.0)
-}
-
-/// Get current UTC datetime in SQLite format.
-pub(crate) fn chrono_now_utc() -> String {
-    // Use SQLite's own datetime function via a simple formatted string
-    // We can't call SQLite here (no connection), so use std::time
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = now.as_secs();
-    // Convert to date components (simplified UTC)
-    let days = secs / 86400;
-    let time_of_day = secs % 86400;
-    let hours = time_of_day / 3600;
-    let minutes = (time_of_day % 3600) / 60;
-    let seconds = time_of_day % 60;
-
-    // Calculate year/month/day from days since epoch (1970-01-01)
-    let (year, month, day) = days_to_ymd(days as i64);
-    format!("{year:04}-{month:02}-{day:02} {hours:02}:{minutes:02}:{seconds:02}")
-}
-
-/// Convert days since Unix epoch to (year, month, day).
-fn days_to_ymd(days: i64) -> (i64, i64, i64) {
-    // Algorithm from http://howardhinnant.github.io/date_algorithms.html
-    let z = days + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m as i64, d as i64)
 }
 
 // ── Staleness detection ────────────────────────────────────────
@@ -942,28 +714,21 @@ pub(crate) fn blob_to_embedding(blob: &[u8]) -> Option<Vec<f32>> {
 /// when parsing fails so the caller treats the row as "fresh" rather
 /// than panicking on a bad column.
 pub(crate) fn days_since_iso(stamp: &str) -> f64 {
-    use chrono::{NaiveDateTime, Utc};
+    days_between(stamp, chrono::Utc::now().naive_utc())
+}
+
+/// [`days_since_iso`] against an explicit `now`.
+fn days_between(stamp: &str, now: chrono::NaiveDateTime) -> f64 {
+    use chrono::NaiveDateTime;
     let parsed = NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S")
         .or_else(|_| NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H:%M:%S"))
         .or_else(|_| NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d"));
     let Ok(dt) = parsed else {
         return 0.0;
     };
-    let now = Utc::now().naive_utc();
     let delta = now.signed_duration_since(dt);
     let secs = delta.num_milliseconds() as f64 / 1000.0;
     (secs / 86_400.0).max(0.0)
-}
-
-/// Tiny shim around `Connection::prepare` so call sites can use a
-/// cleaner `?` chain. The error message includes the SQL prefix to
-/// make debugging dynamic queries easier.
-pub(crate) fn stmt_or_err<'a>(
-    conn: &'a rusqlite::Connection,
-    sql: &str,
-) -> Result<rusqlite::Statement<'a>> {
-    conn.prepare(sql)
-        .with_context(|| format!("preparing SQL: {}", sql.lines().next().unwrap_or("")))
 }
 
 pub(crate) fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
@@ -1059,98 +824,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_search() {
-        let store = MemoryStore::in_memory(mock_embedder()).unwrap();
-        store
-            .store("ns", "rust", "Rust programming language", None)
-            .await
-            .unwrap();
-        store
-            .store("ns", "python", "Python scripting language", None)
-            .await
-            .unwrap();
-        store
-            .store("ns", "cooking", "How to make pasta", None)
-            .await
-            .unwrap();
-
-        let results = store.search("ns", "Rust language", 2).await.unwrap();
-        assert_eq!(results.len(), 2);
-        // First result should have highest composite score
-        assert!(results[0].score >= results[1].score);
-    }
-
-    #[tokio::test]
-    async fn search_filters_out_stale_model_id_rows() {
-        // C5/B4 regression: rows written by a previous embedder must not
-        // surface when a newer embedder is active. Without the model_id
-        // filter, these rows would either return garbage similarities
-        // (same-dim) or panic the JOIN (different-dim).
-        let store = MemoryStore::in_memory(mock_embedder()).unwrap();
-        store
-            .store("ns", "current", "current model row", None)
-            .await
-            .unwrap();
-        store
-            .store("ns", "soon-stale", "soon-to-be-stale row", None)
-            .await
-            .unwrap();
-
-        // Mark one row as if it had been written by an older embedder.
-        {
-            let conn = store.conn.lock().await;
-            conn.execute(
-                "UPDATE memories SET model_id = 'previous-embedder' WHERE key = 'soon-stale'",
-                [],
-            )
-            .unwrap();
-        }
-
-        let results = store.search("ns", "row", 10).await.unwrap();
-        let keys: Vec<&str> = results.iter().map(|r| r.entry.key.as_str()).collect();
-        assert!(
-            keys.contains(&"current"),
-            "active-model row must surface: {keys:?}"
-        );
-        assert!(
-            !keys.contains(&"soon-stale"),
-            "stale-model row must be filtered out: {keys:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn m3_search_candidates_returns_structured_records() {
-        // V9 §11 M3 acceptance: planner gets structured `MemoryCandidate`s
-        // with id, namespace, score, content. Pins the From<&SearchResult>
-        // mapping and verifies search_candidates threads through correctly.
-        let store = MemoryStore::in_memory(mock_embedder()).unwrap();
-        let id1 = store
-            .store("ws", "rust", "Rust programming language", None)
-            .await
-            .unwrap();
-        let id2 = store
-            .store("ws", "python", "Python scripting language", None)
-            .await
-            .unwrap();
-
-        let candidates = store
-            .search_candidates(&["ws".to_string()], "Rust language", 5)
-            .await;
-        assert!(candidates.len() >= 2);
-        // All returned ids must be among the stored ones.
-        let ids: Vec<i64> = candidates.iter().map(|c| c.id).collect();
-        for c in &candidates {
-            assert_eq!(c.namespace, "ws");
-            assert_eq!(c.scope_label, "ws");
-            assert!(!c.content.is_empty());
-            assert!(c.score >= 0.0);
-            // updated_at populated from MemoryEntry.
-            assert!(c.updated_at.is_some());
-        }
-        assert!(ids.contains(&id1) || ids.contains(&id2));
-    }
-
-    #[tokio::test]
     async fn test_list_keys() {
         let store = MemoryStore::in_memory(mock_embedder()).unwrap();
         store.store("ns", "b", "content b", None).await.unwrap();
@@ -1205,44 +878,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_search_context_filtered_excludes_local_only() {
-        let store = MemoryStore::in_memory(mock_embedder()).unwrap();
-
-        // Store entries with different privacy levels
-        store
-            .store_with_privacy("ns", "public1", "Rust programming", "public", None)
-            .await
-            .unwrap();
-        store
-            .store_with_privacy("ns", "private1", "Secret clinical data", "local_only", None)
-            .await
-            .unwrap();
-        store
-            .store_with_privacy("ns", "public2", "Python scripting", "public", None)
-            .await
-            .unwrap();
-
-        // ExcludeLocalOnly should not return the local_only entry
-        let namespaces = vec!["ns".to_string()];
-        let ctx = store
-            .search_context_filtered(
-                &namespaces,
-                "programming",
-                10,
-                PrivacyFilter::ExcludeLocalOnly,
-            )
-            .await;
-        assert!(!ctx.contains("Secret clinical data"));
-        assert!(ctx.contains("Rust programming") || ctx.contains("Python scripting"));
-
-        // IncludeAll should return all entries
-        let ctx_all = store
-            .search_context_filtered(&namespaces, "programming", 10, PrivacyFilter::IncludeAll)
-            .await;
-        assert!(ctx_all.contains("Secret clinical data") || ctx_all.contains("Rust programming"));
-    }
-
-    #[tokio::test]
     async fn test_store_with_privacy_upserts() {
         let store = MemoryStore::in_memory(mock_embedder()).unwrap();
         store
@@ -1275,46 +910,6 @@ mod tests {
         let entry = store.get("ns", "k").await.unwrap().unwrap();
         assert_eq!(entry.content, "important content");
         assert!((entry.importance - 0.9).abs() < 0.01);
-    }
-
-    #[tokio::test]
-    async fn test_importance_scoring_affects_ranking() {
-        let store = MemoryStore::in_memory(mock_embedder()).unwrap();
-
-        // Store two similar entries with different importance
-        let opts_low = StoreOptions {
-            importance: 0.1,
-            ..Default::default()
-        };
-        let opts_high = StoreOptions {
-            importance: 1.0,
-            ..Default::default()
-        };
-        store
-            .store_with_options("ns", "low", "test content alpha", &opts_low)
-            .await
-            .unwrap();
-        store
-            .store_with_options("ns", "high", "test content alpha beta", &opts_high)
-            .await
-            .unwrap();
-
-        let results = store.search("ns", "test content alpha", 2).await.unwrap();
-        assert_eq!(results.len(), 2);
-        // High-importance entry should rank first (assuming similar relevance)
-        assert!(
-            results[0].entry.importance > results[1].entry.importance
-                || results[0].score >= results[1].score
-        );
-    }
-
-    #[tokio::test]
-    async fn test_retrieval_score_function() {
-        // Recent, important, relevant → high score
-        let high = retrieval_score(0.0, 1.0, 1.0, 5);
-        // Old, unimportant, irrelevant → low score
-        let low = retrieval_score(720.0, 0.1, 0.1, 0);
-        assert!(high > low);
     }
 
     // ── Scoped store tests ────────────────────────────────────
@@ -1479,11 +1074,131 @@ mod tests {
             run_id: None,
         };
 
-        let config = SearchConfig::new("Rust programming", scope).with_fts(false);
+        let config = SearchConfig::new("Rust programming", scope);
         let results = store.search_scoped(&config).await.unwrap();
 
         assert!(!results.is_empty(), "should find at least one result");
         // Results should be scored — module-level should have higher scope weight
+    }
+
+    /// The scope conditions moved from a per-id post-filter into the
+    /// KNN SQL. Repo, module and run rows of two repos, plus another
+    /// module and run in the first: each filter returns exactly its rows.
+    #[tokio::test]
+    async fn scope_filter_sql_matches_old_semantics() {
+        use super::super::scope::{ScopeFilter, WriteScope};
+        let store = MemoryStore::in_memory(mock_embedder()).unwrap();
+        let meta = WriteMeta::for_source(MemorySource::UserRemember);
+        let repo = |r: &str| WriteScope::Repo { repo_id: r.into() };
+        let module = |r: &str, m: &str| WriteScope::Module {
+            repo_id: r.into(),
+            module_path: m.into(),
+        };
+        let run = |r: &str, id: &str| WriteScope::Run {
+            repo_id: r.into(),
+            run_id: id.into(),
+        };
+        let rows = [
+            ("ra-repo", repo("ra"), "quartz harbor lantern"),
+            ("ra-mod", module("ra", "src/m"), "violet engine meadow"),
+            ("ra-mod-other", module("ra", "src/other"), "copper falcon riddle"),
+            ("ra-run", run("ra", "r1"), "silent glacier orbit"),
+            ("ra-run-other", run("ra", "r2"), "amber canyon whistle"),
+            ("rb-repo", repo("rb"), "quartz harbor lantern"),
+            ("rb-mod", module("rb", "src/m"), "violet engine meadow"),
+            ("rb-run", run("rb", "r1"), "silent glacier orbit"),
+        ];
+        let mut ids = std::collections::HashMap::new();
+        for (name, scope, text) in &rows {
+            match store.store_scoped(scope, text, &meta).await.unwrap() {
+                StoreResult::Inserted(id) => ids.insert(*name, id),
+                other => panic!("{name}: expected insert, got {other:?}"),
+            };
+        }
+        let blob = embedding_to_blob(&store.embedder.embed_query("lantern").await.unwrap());
+        let conn = store.conn.lock().await;
+        let cases = [
+            (ScopeFilter::Repo { repo_id: "ra".into() }, "ra-repo"),
+            (ScopeFilter::Repo { repo_id: "rb".into() }, "rb-repo"),
+            (
+                ScopeFilter::Module {
+                    repo_id: "ra".into(),
+                    module_path: "src/m".into(),
+                },
+                "ra-mod",
+            ),
+            (
+                ScopeFilter::Module {
+                    repo_id: "rb".into(),
+                    module_path: "src/m".into(),
+                },
+                "rb-mod",
+            ),
+            (
+                ScopeFilter::Run {
+                    repo_id: "ra".into(),
+                    run_id: "r1".into(),
+                },
+                "ra-run",
+            ),
+            (
+                ScopeFilter::Run {
+                    repo_id: "rb".into(),
+                    run_id: "r1".into(),
+                },
+                "rb-run",
+            ),
+        ];
+        for (filter, want) in &cases {
+            let got: Vec<i64> = store
+                .vec_search_at_level(&conn, &blob, filter.level_int(), filter, 50)
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            assert_eq!(got, vec![ids[want]], "{filter:?}");
+        }
+    }
+
+    /// An unknown `memory_kind` fails the search with the row's id
+    /// instead of being read as a record.
+    #[tokio::test]
+    async fn unknown_kind_is_an_error() {
+        let store = MemoryStore::in_memory(mock_embedder()).unwrap();
+        let meta = WriteMeta::for_source(MemorySource::UserRemember);
+        let id = match store
+            .store_scoped(&WriteScope::Workspace, "widgets are blue", &meta)
+            .await
+            .unwrap()
+        {
+            StoreResult::Inserted(id) => id,
+            other => panic!("expected insert, got {other:?}"),
+        };
+        {
+            let conn = store.conn.lock().await;
+            conn.execute_batch("PRAGMA ignore_check_constraints = ON;")
+                .unwrap();
+            conn.execute(
+                "UPDATE memories SET memory_kind = 'bogus' WHERE id = ?1",
+                [id],
+            )
+            .unwrap();
+        }
+        let scope = MemoryScope {
+            global_db: std::path::PathBuf::new(),
+            workspace_db: std::path::PathBuf::new(),
+            repo_db: None,
+            workspace_id: "ws1".into(),
+            repo_id: None,
+            module_path: None,
+            run_id: None,
+        };
+        let err = store
+            .search_scoped(&SearchConfig::new("widgets are blue", scope))
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains(&format!("memory {id}")) && msg.contains("bogus"), "{msg}");
     }
 
     /// B3 acceptance regression: under the merged-multi-scope retrieval
@@ -1491,7 +1206,7 @@ mod tests {
     /// even when a Run-scope memory already exists with passable
     /// similarity. Pre-B3 the cascade would early-exit at Run as soon
     /// as `best_score ≥ 0.70` and the Repo memory would never be
-    /// considered. This test fails on `search_scoped_cascade` and
+    /// considered. This test failed on the removed cascade path and
     /// passes on `multi_scope_retrieve`.
     ///
     /// We additionally assert that the scope-multiplier gap is gentle
@@ -1533,7 +1248,7 @@ mod tests {
             run_id: Some("rn1".into()),
         };
 
-        let config = SearchConfig::new("canonical answer about widgets", scope).with_fts(false);
+        let config = SearchConfig::new("canonical answer about widgets", scope);
         let results = store.search_scoped(&config).await.unwrap();
 
         // Structural B3 fix: Repo candidate is in the pool.
@@ -1589,29 +1304,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_delete_by_run() {
+    async fn retire_run_memories_takes_only_that_runs_rows() {
         let store = MemoryStore::in_memory(mock_embedder()).unwrap();
 
-        let run_scope = WriteScope::Run {
+        let run_scope = |run: &str| WriteScope::Run {
             repo_id: "r1".into(),
-            run_id: "run_abc".into(),
+            run_id: run.into(),
         };
         let meta = WriteMeta::agent_observation("agent1");
-        store
-            .store_scoped(&run_scope, "observation 1", &meta)
+        let id_of = |r: StoreResult| match r {
+            StoreResult::Inserted(id) => id,
+            other => panic!("expected an insert, got {other:?}"),
+        };
+        let a = id_of(store.store_scoped(&run_scope("run_abc"), "observation 1", &meta).await.unwrap());
+        let b = id_of(store.store_scoped(&run_scope("run_abc"), "observation 2", &meta).await.unwrap());
+        let other = id_of(store.store_scoped(&run_scope("run_other"), "observation 3", &meta).await.unwrap());
+
+        // `other` belongs to another run and 9999 does not exist: skipped.
+        let retired = store
+            .retire_run_memories("run_abc", &[a, b, other, 9999])
             .await
             .unwrap();
-        store
-            .store_scoped(&run_scope, "observation 2", &meta)
-            .await
-            .unwrap();
-
-        let deleted = store.delete_by_run("run_abc").await.unwrap();
-        assert_eq!(deleted, 2);
-
-        // Verify empty
-        let remaining = store.query_by_run("run_abc").await.unwrap();
-        assert!(remaining.is_empty());
+        assert_eq!(retired, 2);
+        assert!(store.query_by_run("run_abc").await.unwrap().is_empty());
+        assert_eq!(store.query_by_run("run_other").await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -1637,254 +1353,7 @@ mod tests {
         assert!(memories.iter().all(|m| m.scope_level == 4));
     }
 
-    // ── Tier B / B5 + B6 round-trip ─────────────────────────────
-
-    /// B6 acceptance: a `retrieval_use` row inserted for a memory
-    /// surfaces in `memory_utilization` and `top_utilization_in_scope`.
-    #[tokio::test]
-    async fn b6_retrieval_use_aggregates_into_utilization() {
-        let store = MemoryStore::in_memory(mock_embedder()).unwrap();
-        let meta = WriteMeta::default();
-        let scope = WriteScope::Repo {
-            repo_id: "r1".into(),
-        };
-        let id = match store
-            .store_scoped(&scope, "the canonical answer", &meta)
-            .await
-            .unwrap()
-        {
-            StoreResult::Inserted(id) | StoreResult::Deduplicated(id) => id,
-            _ => panic!("store failed"),
-        };
-        // Two used + one unused → 0.66 utilization rate.
-        for (rank, class) in [(1, "used"), (2, "used"), (3, "unused")] {
-            store
-                .record_retrieval_use(id, "turn-x", Some("conv-x"), rank, class, 0.6, false)
-                .await
-                .unwrap();
-        }
-        let utils = store.memory_utilization(&[id]).await.unwrap();
-        assert_eq!(utils.len(), 1);
-        assert_eq!(utils[0].times_injected, 3);
-        assert_eq!(utils[0].times_used, 2);
-        assert_eq!(utils[0].times_unused, 1);
-        assert!((utils[0].utilization_rate - (2.0 / 3.0)).abs() < 1e-6);
-
-        let top = store.top_utilization_in_scope(2, false, 5).await.unwrap();
-        assert!(!top.is_empty());
-    }
-
-    /// B5 trust re-scoring: a memory with high utilization gets a
-    /// trust bump; user-authored memories are never adjusted.
-    #[tokio::test]
-    async fn b5_trust_rescore_respects_user_authorship() {
-        let store = Arc::new(MemoryStore::in_memory(mock_embedder()).unwrap());
-        let scope = WriteScope::Repo {
-            repo_id: "r1".into(),
-        };
-        // Plant one LLM-authored row + one user_remember row, both
-        // with the same usage signal.
-        let llm_id = match store
-            .store_scoped(
-                &scope,
-                "llm row",
-                &WriteMeta::for_source(MemorySource::LlmExtracted).with_trust_score(0.6),
-            )
-            .await
-            .unwrap()
-        {
-            StoreResult::Inserted(id) | StoreResult::Deduplicated(id) => id,
-            _ => panic!("store failed"),
-        };
-        let user_id = match store
-            .store_scoped(
-                &scope,
-                "user row",
-                &WriteMeta::for_source(MemorySource::UserRemember).with_trust_score(1.0),
-            )
-            .await
-            .unwrap()
-        {
-            StoreResult::Inserted(id) | StoreResult::Deduplicated(id) => id,
-            _ => panic!("store failed"),
-        };
-        for id in [llm_id, user_id] {
-            for rank in 1..=6 {
-                store
-                    .record_retrieval_use(id, "t", None, rank, "used", 0.7, false)
-                    .await
-                    .unwrap();
-            }
-        }
-        let cfg = crate::memory::sleeptime::SleeptimeConfig::default();
-        let ops = store.sleeptime_trust_rescore(&cfg).await.unwrap();
-        // The user row must NOT appear in the adjustment list.
-        assert!(ops.iter().all(|op| match op {
-            crate::memory::sleeptime::SleeptimeOperation::TrustAdjusted { memory_id, .. } => {
-                *memory_id != user_id
-            }
-            _ => true,
-        }));
-        // The LLM row must have been bumped exactly once.
-        assert!(ops.iter().any(|op| matches!(
-            op,
-            crate::memory::sleeptime::SleeptimeOperation::TrustAdjusted {
-                memory_id, new_trust, ..
-            } if *memory_id == llm_id && *new_trust > 0.6
-        )));
-    }
-
-    /// One LLM-extracted repo row at trust 0.6.
-    async fn llm_row_for_rescore(store: &MemoryStore) -> i64 {
-        match store
-            .store_scoped(
-                &WriteScope::Repo {
-                    repo_id: "r1".into(),
-                },
-                "an llm row that keeps getting injected",
-                &WriteMeta::for_source(MemorySource::LlmExtracted).with_trust_score(0.6),
-            )
-            .await
-            .unwrap()
-        {
-            StoreResult::Inserted(id) | StoreResult::Deduplicated(id) => id,
-            _ => panic!("store failed"),
-        }
-    }
-
-    async fn record_used(store: &MemoryStore, id: i64, n: i32, routing_version: i32) {
-        for rank in 1..=n {
-            store
-                .record_retrieval_use_versioned(
-                    id,
-                    "t",
-                    None,
-                    rank,
-                    "used",
-                    0.7,
-                    false,
-                    routing_version,
-                )
-                .await
-                .unwrap();
-        }
-    }
-
-    async fn trust_of(store: &MemoryStore, id: i64) -> f32 {
-        store.get_memory_row(id).await.unwrap().unwrap().trust_score
-    }
-
-    /// Each recorded verdict feeds at most one adjustment: a second pass
-    /// with no new telemetry must not bump trust again.
-    #[tokio::test]
-    async fn trust_rescore_consumes_its_evidence() {
-        let store = Arc::new(MemoryStore::in_memory(mock_embedder()).unwrap());
-        let id = llm_row_for_rescore(&store).await;
-        record_used(&store, id, 6, RETRIEVAL_USE_ROUTED).await;
-        let cfg = crate::memory::sleeptime::SleeptimeConfig::default();
-
-        let first = store.sleeptime_trust_rescore(&cfg).await.unwrap();
-        assert_eq!(first.len(), 1, "first pass adjusts once: {first:?}");
-        let after_first = trust_of(&store, id).await;
-        assert!((after_first - 0.65).abs() < 1e-4, "got {after_first}");
-
-        let second = store.sleeptime_trust_rescore(&cfg).await.unwrap();
-        assert!(second.is_empty(), "no new evidence, no adjustment: {second:?}");
-        assert!((trust_of(&store, id).await - after_first).abs() < 1e-6);
-
-        record_used(&store, id, 6, RETRIEVAL_USE_ROUTED).await;
-        let third = store.sleeptime_trust_rescore(&cfg).await.unwrap();
-        assert_eq!(third.len(), 1, "fresh evidence adjusts again: {third:?}");
-    }
-
-    /// Legacy rows may name a different memory (workspace-only lookup),
-    /// so they never move trust.
-    #[tokio::test]
-    async fn trust_rescore_ignores_legacy_routing_rows() {
-        let store = Arc::new(MemoryStore::in_memory(mock_embedder()).unwrap());
-        let id = llm_row_for_rescore(&store).await;
-        record_used(&store, id, 6, RETRIEVAL_USE_LEGACY).await;
-        let cfg = crate::memory::sleeptime::SleeptimeConfig::default();
-        let ops = store.sleeptime_trust_rescore(&cfg).await.unwrap();
-        assert!(ops.is_empty(), "legacy rows must be ignored: {ops:?}");
-        assert!((trust_of(&store, id).await - 0.6).abs() < 1e-6);
-    }
-
-    /// Dry-run neither moves trust nor consumes the evidence.
-    #[tokio::test]
-    async fn trust_rescore_dry_run_does_not_consume() {
-        let store = Arc::new(MemoryStore::in_memory(mock_embedder()).unwrap());
-        let id = llm_row_for_rescore(&store).await;
-        record_used(&store, id, 6, RETRIEVAL_USE_ROUTED).await;
-        let cfg = crate::memory::sleeptime::SleeptimeConfig {
-            dry_run: true,
-            ..Default::default()
-        };
-        for pass in 0..2 {
-            let ops = store.sleeptime_trust_rescore(&cfg).await.unwrap();
-            assert_eq!(ops.len(), 1, "dry-run pass {pass} should report the op");
-        }
-        assert!((trust_of(&store, id).await - 0.6).abs() < 1e-6);
-    }
-
-    /// A manifest without `selected` (pre-routing) can only be resolved
-    /// against the workspace store, so its verdicts are tagged legacy and
-    /// never feed trust re-scoring.
-    #[tokio::test]
-    async fn telemetry_legacy_manifest_writes_routing_version_1() {
-        let store = Arc::new(MemoryStore::in_memory(mock_embedder()).unwrap());
-        let id = llm_row_for_rescore(&store).await;
-        let payload = serde_json::json!({ "query_text": "q", "selected_ids": [id] });
-        store
-            .store_injection_manifest("turn-legacy", "conv-legacy", "chat", &payload)
-            .await
-            .unwrap();
-        let response = "an llm row that keeps getting injected shows up in this reply \
-                        often enough to clear the minimum response length check";
-        crate::memory::telemetry::classify_turn(
-            &store,
-            "turn-legacy",
-            Some("conv-legacy"),
-            response,
-            &crate::memory::telemetry::ClassifyConfig::default(),
-        )
-        .await
-        .unwrap();
-        let conn = store.conn.lock().await;
-        let routing: i64 = conn
-            .query_row(
-                "SELECT routing_version FROM retrieval_use WHERE turn_id = 'turn-legacy'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(routing, i64::from(RETRIEVAL_USE_LEGACY));
-    }
-
-    /// Trust re-scoring is off unless `trust_adjust_enabled` is set.
-    #[tokio::test]
-    async fn sleeptime_skips_trust_rescore_unless_enabled() {
-        let store = Arc::new(MemoryStore::in_memory(mock_embedder()).unwrap());
-        let id = llm_row_for_rescore(&store).await;
-        record_used(&store, id, 6, RETRIEVAL_USE_ROUTED).await;
-
-        let off = crate::memory::sleeptime::SleeptimeConfig::default();
-        let report = crate::memory::sleeptime::run_sleeptime(&store, &off, None)
-            .await
-            .unwrap();
-        assert_eq!(report.trust_adjusted, 0);
-        assert!((trust_of(&store, id).await - 0.6).abs() < 1e-6);
-
-        let on = crate::memory::sleeptime::SleeptimeConfig {
-            trust_adjust_enabled: true,
-            ..Default::default()
-        };
-        let report = crate::memory::sleeptime::run_sleeptime(&store, &on, None)
-            .await
-            .unwrap();
-        assert_eq!(report.trust_adjusted, 1);
-        assert!(trust_of(&store, id).await > 0.6);
-    }
+    // ── Tier B / B5 sleeptime ───────────────────────────────────
 
     /// B5 acceptance: dry-run audit rows land but no destructive
     /// writes occur. Specifically, a near-dup pair must NOT be
@@ -2015,7 +1484,7 @@ mod tests {
             module_path: None,
             run_id: None,
         };
-        let config = SearchConfig::new("guidance about widgets", memory_scope).with_fts(true);
+        let config = SearchConfig::new("guidance about widgets", memory_scope);
         let results = store.search_scoped(&config).await.unwrap();
         let ids: Vec<i64> = results.iter().map(|m| m.id).collect();
         assert!(
@@ -2109,44 +1578,19 @@ mod tests {
         assert!(store.detect_embedder_mismatch().await.is_none());
     }
 
-    /// H2 regression: FTS-only candidates (no vec hit at all) must
-    /// surface in the candidate pool. Pre-fix, when vec returned
-    /// nothing the code dropped FTS too; when both returned, FTS-only
-    /// RRF entries arrived with raw_sim=0 and got filtered by the
-    /// similarity threshold.
-    #[tokio::test]
-    async fn h2_fts_only_candidates_survive_filter() {
-        let store = MemoryStore::in_memory(mock_embedder()).unwrap();
-        let scope = WriteScope::Repo {
-            repo_id: "r1".into(),
-        };
-        // Distinctive lexical content so FTS hits even though the
-        // mock embedder won't make this similar to the query.
-        store
-            .store_scoped(
-                &scope,
-                "the zxqyzz token marker for fts hit testing",
-                &WriteMeta::default(),
-            )
-            .await
+    /// Recency spans month ends with real calendar arithmetic (the old
+    /// 30-day-month approximation read Feb 27 → Mar 2 as 5 days).
+    #[test]
+    fn days_since_iso_spans_month_boundary() {
+        let now = chrono::NaiveDateTime::parse_from_str("2026-03-02 12:00:00", "%Y-%m-%d %H:%M:%S")
             .unwrap();
-
-        let memory_scope = MemoryScope {
-            global_db: std::path::PathBuf::new(),
-            workspace_db: std::path::PathBuf::new(),
-            repo_db: None,
-            workspace_id: "ws1".into(),
-            repo_id: Some("r1".into()),
-            module_path: None,
-            run_id: None,
-        };
-        let config = SearchConfig::new("zxqyzz", memory_scope).with_fts(true);
-        let results = store.search_scoped(&config).await.unwrap();
-        let texts: Vec<&str> = results.iter().map(|m| m.content.as_str()).collect();
-        assert!(
-            texts.iter().any(|t| t.contains("zxqyzz")),
-            "FTS-only candidate dropped from pool: {texts:?}"
-        );
+        let days = days_between("2026-02-27 12:00:00", now);
+        assert!((days - 3.0).abs() < 0.01, "got {days}");
+        let dec = chrono::NaiveDateTime::parse_from_str("2026-12-01 12:00:00", "%Y-%m-%d %H:%M:%S")
+            .unwrap();
+        let days = days_between("2026-11-28T12:00:00", dec);
+        assert!((days - 3.0).abs() < 0.01, "got {days}");
+        assert_eq!(days_between("not a date", now), 0.0);
     }
 
     /// H3 regression: `recent_memories_for_run` must filter strictly by
@@ -2371,7 +1815,7 @@ mod tests {
         let store = Arc::new(MemoryStore::in_memory(mock_embedder()).unwrap());
         let payload = serde_json::json!({"hello": "world"}).to_string();
         store
-            .log_sleeptime_audit("run-1", "decay_flagged", Some(7), None, &payload, true)
+            .log_sleeptime_audit("run-1", "near_dup_merged", Some(7), None, &payload, true)
             .await
             .unwrap();
         let conn = store.conn.lock().await;
@@ -2383,7 +1827,7 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
-        assert_eq!(kind, "decay_flagged");
+        assert_eq!(kind, "near_dup_merged");
         assert_eq!(dry, 1);
         assert_eq!(mid, 7);
     }
@@ -3395,7 +2839,9 @@ mod tests {
 
     #[tokio::test]
     async fn change_scope_keeps_provenance() {
-        let store = MemoryStore::in_memory(mock_embedder()).unwrap();
+        use crate::memory::writer::{PanelEditOp, WriteResult, WriterConfig, spawn_writer_task};
+
+        let store = Arc::new(MemoryStore::in_memory(mock_embedder()).unwrap());
         let scope = WriteScope::Repo {
             repo_id: "r".into(),
         };
@@ -3405,10 +2851,28 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let new_id = store
-            .change_memory_scope(id, &WriteScope::Workspace)
-            .await
+        let writer = spawn_writer_task(WriterConfig {
+            stores: crate::memory::MemoryStores::from_single_store(store.clone()),
+            llm: None,
+            observer: None,
+            manifest_observer: None,
+        });
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        writer
+            .enqueue(crate::memory::WriterMessage::PanelEdit {
+                op: PanelEditOp::SetScope {
+                    memory_id: id,
+                    new_scope: WriteScope::Workspace,
+                },
+                scope_level: crate::memory::scope::SCOPE_REPO,
+                repo_id: Some("r".into()),
+                ack: Some(tx),
+            })
             .unwrap();
+        let new_id = match rx.await.unwrap().unwrap() {
+            WriteResult::Inserted(n) => n,
+            other => panic!("expected the moved row's id, got {other:?}"),
+        };
         assert_ne!(new_id, id);
         assert_eq!(
             store.provenance_for(new_id).await.unwrap(),

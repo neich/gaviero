@@ -110,6 +110,32 @@ pub enum StoreKind {
     Folder { repo_id: String },
 }
 
+impl StoreKind {
+    /// Stable label for qualifying a per-store id (`global`, `workspace`,
+    /// `repo:<repo_id>`): ids are only unique within one physical DB.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Global => "global".to_string(),
+            Self::Workspace => "workspace".to_string(),
+            Self::Folder { repo_id } => format!("repo:{repo_id}"),
+        }
+    }
+
+    /// Inverse of [`Self::label`].
+    pub fn parse_label(s: &str) -> Option<Self> {
+        match s {
+            "global" => Some(Self::Global),
+            "workspace" => Some(Self::Workspace),
+            _ => s
+                .strip_prefix("repo:")
+                .filter(|id| !id.is_empty())
+                .map(|id| Self::Folder {
+                    repo_id: id.to_string(),
+                }),
+        }
+    }
+}
+
 /// Derive the [`StoreKind`] that owns a row given its persisted
 /// `(scope_level, repo_id)`. Mirrors the routing in
 /// [`WriteScope::target_store`] / [`ScopeFilter::target_store`] so the
@@ -397,7 +423,7 @@ impl MemoryScope {
         let workspace_db = workspace_root.join(".gaviero/memory.db");
         let workspace_id = hash_path(workspace_root);
 
-        let repo_id = folder.map(hash_path);
+        let repo_id = folder.map(super::repo_id::repo_id_for_folder);
         let repo_db = folder.map(|f| f.join(".gaviero/memory.db"));
 
         // Module = longest common prefix of owned_paths
@@ -785,6 +811,21 @@ impl WriteMeta {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn label_round_trips() {
+        for kind in [
+            StoreKind::Global,
+            StoreKind::Workspace,
+            StoreKind::Folder {
+                repo_id: "ab12cd34".into(),
+            },
+        ] {
+            assert_eq!(StoreKind::parse_label(&kind.label()), Some(kind));
+        }
+        assert_eq!(StoreKind::parse_label("repo:"), None);
+        assert_eq!(StoreKind::parse_label("folder"), None);
+    }
 
     #[test]
     fn with_refs_sanitises() {

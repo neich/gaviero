@@ -183,8 +183,6 @@ impl E2eEnv {
             max_results: 16,
             per_level_limit: 16,
             similarity_threshold: 0.0,
-            confidence_threshold: 0.0,
-            use_fts: true,
             scope: MemoryScope::from_context(&self.repo, Some(&self.repo), None, None),
             level_restriction: None,
         };
@@ -499,6 +497,7 @@ pub fn empty_selections() -> PlannerSelections {
             graph_budget: 0,
             is_first_turn: true,
             continuity_mode: Some(ContinuityMode::NativeResume),
+            memory_error: None,
         },
     }
 }

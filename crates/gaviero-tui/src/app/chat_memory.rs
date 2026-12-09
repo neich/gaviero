@@ -2,7 +2,7 @@
 //! conversation-run consolidation through the memory writer.
 
 use gaviero_core::memory::consolidation::Consolidator;
-use gaviero_core::memory::hash_path;
+use gaviero_core::memory::repo_id_for_folder;
 
 use super::App;
 use crate::panels::agent_chat::ChatRole;
@@ -41,6 +41,19 @@ pub(crate) fn build_turn_transcript(
     Some(format!("USER: {user_text}\n\nASSISTANT: {assistant_text}"))
 }
 
+/// The folder whose repo (and module) memories a chat turn reads and
+/// writes: the focused editor tab's workspace folder, else the primary
+/// one. Chat injection (reads, at dispatch) and the post-turn writer
+/// (writes, at turn end) both call this so they hash the same folder; a
+/// turn with no tab inside a folder used to write repo rows it could
+/// never read back.
+pub(crate) fn memory_scope_folder<'a>(
+    focused: Option<&'a std::path::Path>,
+    primary: &'a std::path::Path,
+) -> &'a std::path::Path {
+    focused.unwrap_or(primary)
+}
+
 /// Run `Consolidator::consolidate_run` for the given conversation id.
 ///
 /// Mirrors the post-swarm consolidation pass: promotes durable turns up-scope
@@ -67,7 +80,7 @@ pub(crate) fn consolidate_conversation(
         return;
     };
 
-    let repo_id = hash_path(&workspace_root);
+    let repo_id = repo_id_for_folder(&workspace_root);
     let run_id = conv_id.to_string();
     let mem = memory.clone();
     let writer = writer.clone();
@@ -110,4 +123,23 @@ pub(crate) fn consolidate_conversation(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::memory_scope_folder;
+    use std::path::Path;
+
+    #[test]
+    fn memory_scope_folder_prefers_the_focused_folder() {
+        let primary = Path::new("/ws/gaviero");
+        let focused = Path::new("/ws/gaviero-flutter");
+        assert_eq!(memory_scope_folder(Some(focused), primary), focused);
+    }
+
+    #[test]
+    fn memory_scope_folder_falls_back_to_the_primary_folder() {
+        let primary = Path::new("/ws/gaviero");
+        assert_eq!(memory_scope_folder(None, primary), primary);
+    }
 }

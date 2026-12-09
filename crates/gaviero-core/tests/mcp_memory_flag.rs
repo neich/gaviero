@@ -14,7 +14,7 @@ use anyhow::Result;
 use tempfile::TempDir;
 
 use gaviero_core::mcp::{MemoryFlagRequest, MemorySignalSink};
-use gaviero_core::memory::scope::{SCOPE_GLOBAL, SCOPE_REPO, SCOPE_WORKSPACE};
+use gaviero_core::memory::scope::{SCOPE_GLOBAL, SCOPE_REPO, SCOPE_RUN, SCOPE_WORKSPACE};
 use gaviero_core::memory::{
     Embedder, MemorySource, MemoryStores, MemoryType, StoreKind, StoreResult, WriteMeta,
     WriteScope, WriterConfig, WriterSignalSink, spawn_writer_task,
@@ -295,20 +295,52 @@ async fn flag_with_unresolvable_scope_errors() {
     )
     .await;
 
-    // Repo scope with no repo_id → no owning store.
-    let err = h
-        .sink
-        .flag(request(id, SCOPE_REPO, "wrong"))
-        .await
-        .expect_err("unresolvable scope must error");
-    assert!(
-        err.to_string().contains("memory_flag"),
-        "unexpected error: {err}"
-    );
+    // Repo scope with no repo_id, or with a repo id the workspace does
+    // not register → no owning store.
+    let unregistered = MemoryFlagRequest {
+        repo_id: Some("not-a-registered-repo".into()),
+        ..request(id, SCOPE_REPO, "wrong")
+    };
+    for req in [request(id, SCOPE_REPO, "wrong"), unregistered] {
+        let err = h
+            .sink
+            .flag(req)
+            .await
+            .expect_err("unresolvable scope must error");
+        assert!(
+            err.to_string().contains("memory_flag") || err.to_string().contains("unknown repo_id"),
+            "unexpected error: {err}"
+        );
+    }
     assert_eq!(
         trust_of(&h.stores, &StoreKind::Workspace, id).await,
         MemorySource::LlmAnnotated.default_trust(),
         "no fallback write may have happened"
+    );
+}
+
+/// Workspace and run rows share the workspace DB: a flag naming the
+/// right id at the wrong level is refused, and nothing is demoted.
+#[tokio::test]
+async fn flag_with_wrong_scope_level_is_refused() {
+    let h = harness();
+    let id = plant(
+        &h.stores,
+        &WriteScope::Workspace,
+        "a workspace memory",
+        MemorySource::LlmAnnotated,
+    )
+    .await;
+    let err = h
+        .sink
+        .flag(request(id, SCOPE_RUN, "wrong level"))
+        .await
+        .expect_err("a level mismatch must error");
+    assert!(err.to_string().contains("scope level"), "unexpected error: {err}");
+    assert_eq!(
+        trust_of(&h.stores, &StoreKind::Workspace, id).await,
+        MemorySource::LlmAnnotated.default_trust(),
+        "nothing may be demoted"
     );
 }
 

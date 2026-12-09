@@ -168,6 +168,9 @@ pub enum Event {
         pool_size: usize,
         tokens_used: usize,
         token_budget: usize,
+        /// Retrieval failed: the turn has no memory, and the
+        /// conversation gets a "Memory unavailable this turn" line.
+        error: Option<String>,
     },
 
     /// Measured gaviero bootstrap tokens for the turn about to be sent

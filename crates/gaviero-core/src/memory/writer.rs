@@ -47,6 +47,17 @@ use super::writer_session::{
 /// and redact paths already use for the same reason.
 pub const ACK_TIMEOUT_MS: u64 = 30_000;
 
+/// Upper bound on one extractor call. The writer task handles messages
+/// one at a time, so a hung LLM would otherwise stall every later write;
+/// a timeout takes the extractor's error path (Run-scope fallback row).
+/// Short under `cfg(test)` so the timeout test runs in real time
+/// (`tokio::time::pause` needs tokio's `test-util`, not enabled here).
+const EXTRACTOR_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(120)
+};
+
 /// Outcome of a processed write message.
 #[derive(Debug, Clone)]
 pub enum WriteResult {
@@ -144,10 +155,12 @@ pub enum WriterMessage {
         meta: WriteMeta,
         ack: Option<oneshot::Sender<Result<WriteResult, String>>>,
     },
-    /// Delete all run-scope memories for a completed run after
-    /// consolidation has promoted durable entries.
-    DeleteRun {
+    /// Run triage retiring the run-scope rows it is done with: each id
+    /// that belongs to `run_id` and is not history is soft-deleted
+    /// (`DeletedBy::RunTriage`, restorable); other ids are skipped.
+    RetireRunMemories {
         run_id: String,
+        ids: Vec<i64>,
         ack: Option<oneshot::Sender<Result<WriteResult, String>>>,
     },
     /// TUI memory panel edit (Tier A / A4). `op` distinguishes delete,
@@ -234,18 +247,9 @@ pub enum WriterMessage {
         kind: String,
         error: String,
     },
-    /// Tier B / B6: post-turn retrieval-use telemetry. Reads the S4
-    /// manifest for `turn_id`, embeds the response, classifies each
-    /// injected memory as Used / Partial / Unused, and persists rows
-    /// to `retrieval_use`. Fire-and-forget; never blocks the user.
-    TelemetryClassify {
-        turn_id: String,
-        session_id: String,
-        response: String,
-        /// Resolved `memory.telemetry.*` classifier thresholds.
-        cfg: crate::memory::telemetry::ClassifyConfig,
-    },
-    /// Tier C / C2.2: restore a single audit row by id. The handler
+    /// Tier C / C2.2: restore a single audit row by id, in `store` (audit
+    /// ids are per store; resolve a user's reference with
+    /// [`MemoryStores::resolve_deletion_ref`]). The handler
     /// reconstructs the original `WriteScope` + `WriteMeta` + content
     /// from `original_row_json` and replays them through
     /// [`MemoryStore::store_scoped`] so dedup decides whether the
@@ -253,18 +257,21 @@ pub enum WriterMessage {
     /// already covered at a broader scope. Audit row is consumed on
     /// success.
     Restore {
+        store: super::scope::StoreKind,
         deletion_id: i64,
         ack: Option<oneshot::Sender<Result<super::store::RestoreOutcome, String>>>,
     },
     /// Tier C / C2.2: restore every still-pending deletion newer than
     /// `since_sql_offset` (a SQLite relative-datetime spec like
-    /// `"-7 days"`). Each row goes through the dedup pipeline; the
-    /// per-id outcome is returned so the caller can summarise.
+    /// `"-7 days"`), in every store. Each row goes through the dedup
+    /// pipeline; the per-id outcome is returned so the caller can
+    /// summarise.
     RestoreSince {
         since_sql_offset: String,
         ack: Option<oneshot::Sender<Result<Vec<super::store::RestoreOutcome>, String>>>,
     },
-    /// Tier C / C2.3: bulk soft-delete by [`super::store::ForgetFilter`].
+    /// Tier C / C2.3: bulk soft-delete by [`super::store::ForgetFilter`],
+    /// in every store (reports merged).
     /// `dry_run = true` returns a populated report without writing —
     /// the caller (TUI / CLI) shows the count, the user confirms, and
     /// the live call goes back through the writer task. `deleted_by`
@@ -322,20 +329,21 @@ pub enum WriterMessage {
 /// Discrete operation for `WriterMessage::PanelEdit` (Tier A / A4).
 #[derive(Debug, Clone)]
 pub enum PanelEditOp {
-    /// Remove the memory row from the store. No soft-delete here — the
-    /// audit trail lives on Tier C2's `/forget`.
+    /// Soft-delete the row (`DeletedBy::Panel`; `/restore` brings it back).
     Delete { memory_id: i64 },
     /// Raise `trust_score` on the row. Panel's `p` action sets it to
     /// 1.0; a user override can pass any [0.0, 1.0].
     Pin { memory_id: i64, trust_score: f32 },
-    /// Migrate the row to a new scope. Reinserts at the new scope and
-    /// deletes the original — cheaper than a bare UPDATE because of
-    /// sqlite-vec's scope_level partition key.
+    /// Move the row to a new scope: the copy is written first, in the
+    /// store that owns `new_scope`, then the original is soft-deleted.
+    /// Acks `Inserted(new id)`.
     SetScope {
         memory_id: i64,
         new_scope: WriteScope,
     },
-    /// Replace the row's content (and re-embed / re-hash).
+    /// Replace the row's content: the new text is written first at the
+    /// row's scope, then the original is soft-deleted. Acks
+    /// `Inserted(new id)`.
     UpdateText { memory_id: i64, new_text: String },
 }
 
@@ -347,7 +355,7 @@ impl WriterMessage {
             WriterMessage::Store { .. } => "Store",
             WriterMessage::TurnComplete { .. } => "TurnComplete",
             WriterMessage::SwarmConsolidate { .. } => "SwarmConsolidate",
-            WriterMessage::DeleteRun { .. } => "DeleteRun",
+            WriterMessage::RetireRunMemories { .. } => "RetireRunMemories",
             WriterMessage::PanelEdit { .. } => "PanelEdit",
             WriterMessage::InjectionManifest { .. } => "InjectionManifest",
             WriterMessage::OutcomeLabel { .. } => "OutcomeLabel",
@@ -355,7 +363,6 @@ impl WriterMessage {
             WriterMessage::SessionConsolidate { .. } => "SessionConsolidate",
             WriterMessage::SessionConsolidateApply { .. } => "SessionConsolidateApply",
             WriterMessage::SessionConsolidateAbort { .. } => "SessionConsolidateAbort",
-            WriterMessage::TelemetryClassify { .. } => "TelemetryClassify",
             WriterMessage::Restore { .. } => "Restore",
             WriterMessage::RestoreSince { .. } => "RestoreSince",
             WriterMessage::BulkForget { .. } => "BulkForget",
@@ -637,11 +644,17 @@ impl WriterHandle {
         Self::await_ack_within(rx, budget).await
     }
 
-    /// Delete all memories associated with a run through the writer task.
-    pub async fn delete_run(&self, run_id: impl Into<String>) -> Result<WriteResult> {
+    /// Retire the given run-scope rows through the writer task
+    /// ([`WriterMessage::RetireRunMemories`]). `Inserted(n)` = n retired.
+    pub async fn retire_run_memories(
+        &self,
+        run_id: impl Into<String>,
+        ids: Vec<i64>,
+    ) -> Result<WriteResult> {
         let (tx, rx) = oneshot::channel();
-        self.enqueue(WriterMessage::DeleteRun {
+        self.enqueue(WriterMessage::RetireRunMemories {
             run_id: run_id.into(),
+            ids,
             ack: Some(tx),
         })?;
         Self::await_ack(rx).await
@@ -652,9 +665,14 @@ impl WriterHandle {
     /// to hold the store mutex; ack timeout is bumped to 30s because
     /// re-embedding restored content can dwarf the default 500ms used
     /// for hash-only writes.
-    pub async fn restore_deletion(&self, deletion_id: i64) -> Result<super::store::RestoreOutcome> {
+    pub async fn restore_deletion(
+        &self,
+        store: super::scope::StoreKind,
+        deletion_id: i64,
+    ) -> Result<super::store::RestoreOutcome> {
         let (tx, rx) = oneshot::channel();
         self.enqueue(WriterMessage::Restore {
+            store,
             deletion_id,
             ack: Some(tx),
         })?;
@@ -814,23 +832,6 @@ impl WriterHandle {
     /// caller observes progress via [`SleeptimeObserver`] events.
     pub fn sleeptime(&self, payload: JsonValue) -> Result<()> {
         self.enqueue(WriterMessage::Sleeptime { payload })
-    }
-
-    /// Tier B / B6: enqueue a post-turn telemetry classification.
-    /// Fire-and-forget; never blocks the user.
-    pub fn telemetry_classify(
-        &self,
-        turn_id: impl Into<String>,
-        session_id: impl Into<String>,
-        response: impl Into<String>,
-        cfg: crate::memory::telemetry::ClassifyConfig,
-    ) -> Result<()> {
-        self.enqueue(WriterMessage::TelemetryClassify {
-            turn_id: turn_id.into(),
-            session_id: session_id.into(),
-            response: response.into(),
-            cfg,
-        })
     }
 
     /// Record how a chat turn or swarm unit ended (`turn_outcomes`).
@@ -1031,10 +1032,10 @@ async fn process_message(
             send_ack(ack, &res);
             res
         }
-        WriterMessage::DeleteRun { run_id, ack } => {
+        WriterMessage::RetireRunMemories { run_id, ids, ack } => {
             // Run rows live in the workspace store (per StoreKind routing).
             let store = stores.workspace().clone();
-            let res = store.delete_by_run(&run_id).await.map(|deleted| {
+            let res = store.retire_run_memories(&run_id, &ids).await.map(|deleted| {
                 if deleted == 0 {
                     WriteResult::Skipped
                 } else {
@@ -1056,7 +1057,7 @@ async fn process_message(
             // in another DB.
             let res = match store_kind_for_scope(scope_level, repo_id.as_deref()) {
                 Some(kind) => match stores.get(&kind).await {
-                    Ok(store) => process_panel_edit(&store, op).await,
+                    Ok(store) => process_panel_edit(stores, &store, op).await,
                     Err(e) => Err(e),
                 },
                 None => Err(anyhow!(
@@ -1164,11 +1165,8 @@ async fn process_message(
                             target: "memory_sleeptime",
                             run_id = %report.run_id,
                             dry_run = report.dry_run,
-                            decay_flagged = report.decay_flagged,
                             near_dup_merged = report.near_dup_merged,
-                            promoted = report.promoted,
-                            trust_adjusted = report.trust_adjusted,
-                            telemetry_pruned = report.telemetry_pruned,
+                            manifests_pruned = report.manifests_pruned,
                             "sleeptime complete"
                         );
                         last_report = Some(report);
@@ -1198,13 +1196,11 @@ async fn process_message(
             transcript,
             ack,
         } => {
-            // Session consolidation reads run rows from workspace, may
-            // promote into folder-scoped rows. Step 7 wires the cross-DB
-            // promotion path; for now both stay in the workspace store
-            // (legacy single-DB behaviour).
-            let store = stores.workspace().clone();
+            // Run rows come from the workspace store; the repo / module
+            // memories it works on live in the folder store
+            // (`writer_session::session_stores`).
             let res = start_session_consolidate(
-                &store,
+                stores,
                 llm,
                 reenqueue,
                 in_flight,
@@ -1227,12 +1223,11 @@ async fn process_message(
             parsed,
             ack,
         } => {
-            let store = stores.workspace().clone();
             // Release the in-flight slot whatever happens, so a failed
             // run never wedges the conversation out of consolidating
             // again.
             let res = apply_session_consolidate(
-                &store,
+                stores,
                 repo_id,
                 module_path,
                 &run_id,
@@ -1260,26 +1255,21 @@ async fn process_message(
             }
             res
         }
-        WriterMessage::TelemetryClassify {
-            turn_id,
-            session_id,
-            response,
-            cfg,
-        } => process_telemetry_classify(stores, &turn_id, &session_id, &response, &cfg).await,
         WriterMessage::ConsolidationRollback { run_id, ack } => {
-            // Consolidation writes land in the workspace store, so its
-            // audit trail and the rows to reverse are both there.
-            let store = stores.workspace().clone();
-            let res = process_consolidation_rollback(&store, &run_id).await;
+            let res = rollback_in_every_store(stores, &run_id).await;
             send_ack_typed(Some(ack), &res);
             res.map(|_| WriteResult::Skipped)
         }
-        WriterMessage::Restore { deletion_id, ack } => {
-            // C2.2: deletions audit is per-DB, and current soft-delete
-            // call sites only land into workspace. Step 7 generalises
-            // by walking opened stores; today workspace is sufficient.
-            let store = stores.workspace().clone();
-            let res = store.restore_deletion(deletion_id).await;
+        WriterMessage::Restore {
+            store,
+            deletion_id,
+            ack,
+        } => {
+            // The audit row lives in the store that owned the memory.
+            let res = match stores.get(&store).await {
+                Ok(owner) => owner.restore_deletion(deletion_id).await,
+                Err(e) => Err(e),
+            };
             send_ack_typed(ack, &res);
             res.map(|outcome| match outcome {
                 super::store::RestoreOutcome::Inserted { new_memory_id, .. } => {
@@ -1297,8 +1287,7 @@ async fn process_message(
             since_sql_offset,
             ack,
         } => {
-            let store = stores.workspace().clone();
-            let res = store.restore_deletions_since(&since_sql_offset).await;
+            let res = stores.restore_deletions_since_all(&since_sql_offset).await;
             send_ack_typed(ack, &res);
             res.map(|_| WriteResult::Skipped)
         }
@@ -1325,9 +1314,8 @@ async fn process_message(
             reason,
             ack,
         } => {
-            let store = stores.workspace().clone();
-            let res = store
-                .bulk_forget(
+            let res = stores
+                .bulk_forget_all(
                     &filter,
                     dry_run,
                     reason.as_deref(),
@@ -1370,39 +1358,20 @@ fn parse_sleeptime_payload(payload: &JsonValue) -> super::sleeptime::SleeptimeCo
     if let Some(t) = payload.get("near_dup_threshold").and_then(|v| v.as_f64()) {
         cfg.near_dup_threshold = t as f32;
     }
-    if let Some(n) = payload.get("trust_min_injections").and_then(|v| v.as_u64()) {
-        cfg.trust_min_injections = n as u32;
-    }
-    if let Some(d) = payload.get("trust_adjust_delta").and_then(|v| v.as_f64()) {
-        cfg.trust_adjust_delta = d as f32;
-    }
-    if let Some(b) = payload.get("trust_adjust_enabled").and_then(|v| v.as_bool()) {
-        cfg.trust_adjust_enabled = b;
-    }
     cfg
 }
 
-async fn process_telemetry_classify(
-    stores: &Arc<MemoryStores>,
-    turn_id: &str,
-    session_id: &str,
-    response: &str,
-    cfg: &super::telemetry::ClassifyConfig,
-) -> Result<WriteResult> {
-    if response.split_whitespace().count() < cfg.min_response_tokens as usize {
-        return Ok(WriteResult::Skipped);
-    }
-    super::telemetry::classify_turn_routed(stores, turn_id, Some(session_id), response, cfg)
-        .await?;
-    Ok(WriteResult::Skipped)
-}
-
-/// Dispatch a TUI panel edit through the store (Tier A / A4).
+/// Dispatch a TUI panel edit through the store (Tier A / A4). `store`
+/// is the one that owns the row.
 ///
 /// All four ops enforce the Tier S2 single-consumer invariant — the
 /// panel hands the op to the writer task, never calls `MemoryStore`
 /// directly.
-async fn process_panel_edit(store: &Arc<MemoryStore>, op: PanelEditOp) -> Result<WriteResult> {
+async fn process_panel_edit(
+    stores: &MemoryStores,
+    store: &Arc<MemoryStore>,
+    op: PanelEditOp,
+) -> Result<WriteResult> {
     // C1: the panel cannot mutate history rows. Guard at the writer
     // task before the operation reaches the DB; the SQL immutability
     // trigger added in C1.3 is the second line of defense.
@@ -1454,18 +1423,55 @@ async fn process_panel_edit(store: &Arc<MemoryStore>, op: PanelEditOp) -> Result
         PanelEditOp::SetScope {
             memory_id,
             new_scope,
-        } => {
-            let id = store.change_memory_scope(memory_id, &new_scope).await?;
-            Ok(WriteResult::Inserted(id))
-        }
+        } => rewrite_panel_row(stores, store, memory_id, Some(new_scope), None).await,
         PanelEditOp::UpdateText {
             memory_id,
             new_text,
-        } => {
-            store.update_memory_text(memory_id, &new_text).await?;
-            Ok(WriteResult::Inserted(memory_id))
-        }
+        } => rewrite_panel_row(stores, store, memory_id, None, Some(new_text)).await,
     }
+}
+
+/// Panel set-scope / edit-text (C4). Writes the replacement **first**,
+/// through the registry so it lands in the store that owns its scope,
+/// and only then soft-deletes the old row (`DeletedBy::Panel`,
+/// restorable). A write that fails or is refused leaves the old row as
+/// it was. The old row never counts as a duplicate or as coverage of
+/// its own replacement, except that an unchanged row at an unchanged
+/// scope deduplicates onto itself, which is a no-op.
+async fn rewrite_panel_row(
+    stores: &MemoryStores,
+    owner: &Arc<MemoryStore>,
+    memory_id: i64,
+    new_scope: Option<WriteScope>,
+    new_text: Option<String>,
+) -> Result<WriteResult> {
+    let (scope, content, meta) = owner.rewrite_source(memory_id).await?;
+    let scope = new_scope.unwrap_or(scope);
+    let content = new_text.unwrap_or(content);
+    let target = stores.get(&scope.target_store()).await?;
+    let same_store = Arc::ptr_eq(&target, owner);
+
+    let new_id = match stores
+        .store_scoped_replacing(&scope, &content, &meta, Some((owner, memory_id)))
+        .await?
+    {
+        StoreResult::Deduplicated(n) if same_store && n == memory_id => {
+            return Ok(WriteResult::Inserted(memory_id));
+        }
+        StoreResult::Inserted(n) | StoreResult::Deduplicated(n) => n,
+        StoreResult::AlreadyCovered => {
+            return Err(anyhow!("already covered at a broader scope; nothing changed"));
+        }
+    };
+    owner
+        .soft_delete_memory(
+            memory_id,
+            super::deletions::DeletedBy::Panel,
+            None,
+            same_store.then_some(new_id),
+        )
+        .await?;
+    Ok(WriteResult::Inserted(new_id))
 }
 
 /// Audit `kind` recorded in `sleeptime_audit` for an applied agent flag.
@@ -1499,6 +1505,15 @@ async fn process_agent_flag(
         .get_memory_row(memory_id)
         .await?
         .ok_or_else(|| anyhow!("memory_flag: no memory {memory_id} in the {kind:?} store"))?;
+    // Workspace and run rows share a DB (and an aliased folder DB is the
+    // workspace DB): the id must name a row at the requested level.
+    if row.scope_level != scope_level {
+        return Err(anyhow!(
+            "memory_flag: memory {memory_id} in the {kind:?} store is at scope level {}, \
+             not {scope_level}",
+            row.scope_level
+        ));
+    }
 
     if !is_agent_flaggable(row.source) {
         return Ok(AgentFlagOutcome {
@@ -1556,7 +1571,13 @@ async fn process_agent_flag(
     })
 }
 
-/// Per-turn extractor path (Tier S / S3).
+/// Per-turn memory path (Tier S / S3).
+///
+/// The History row and, for an annotated turn, the session-ledger row and
+/// the block's flags are written first. A `<turn_annotations>` block that
+/// parses — even with no flags — ends the turn there: `Inserted(last flag
+/// id)` or `Skipped`, with no extractor call and no raw fallback row. Only
+/// a turn without a parseable block runs the extractor:
 ///
 /// Flow:
 /// 1. Invoke the configured `ConsolidationLlm` against the version-pinned
@@ -1603,8 +1624,8 @@ async fn process_turn_complete(
     // the verbatim transcript at Run scope. The row is the source of
     // truth for every derived record. Plan §C1: "History-write failure
     // does not lose records and vice versa." We capture errors but
-    // never propagate — the extractor path below still runs even if
-    // this write fails.
+    // never propagate — the annotations and extractor paths below still
+    // run even if this write fails.
     //
     // History rows are Run scope, which routes to the workspace store by
     // definition (`store_kind_for_scope`), so this one stays store-local.
@@ -1648,13 +1669,16 @@ async fn process_turn_complete(
     //      `store_scoped` (SHA-256 + cosine dedup lives inside the
     //      store, so same-content-at-broader-scope is still a no-op).
     //
-    // The block's presence does **not** short-circuit the extractor —
-    // plan §A1 calls for the extractor as a safety net, with the store-
-    // level dedup taking care of cross-source overlap.
+    // A block that parses — even one with no flags — is the agent's own
+    // account of what the turn taught, so it replaces the extractor: no
+    // LLM call and no raw fallback row (early return below). Only a
+    // missing or unparseable block runs the extractor.
     let mut annotated_ids: Vec<i64> = Vec::new();
+    let mut annotations_parsed = false;
     if let Some(raw) = &annotations {
         match serde_json::from_value::<ann_mod::TurnAnnotations>(raw.clone()) {
             Ok(parsed) => {
+                annotations_parsed = true;
                 // Persist session ledger row (best-effort). The ledger is
                 // workspace-level bookkeeping, not a scoped memory.
                 let annotations_json = serde_json::to_string(&parsed).ok();
@@ -1686,16 +1710,32 @@ async fn process_turn_complete(
                         importance: f.importance,
                         refs: f.refs.clone(),
                     };
+                    let mut meta = super::extractor::build_annotated_write_meta(&ext_shape);
+                    if let Some(t) = &source_turn {
+                        meta = meta.with_source_turn(t.clone());
+                    }
+                    // A flag that names memories it corrects replaces them;
+                    // when none of its refs resolves it is stored as usual.
+                    if !f.supersedes.is_empty()
+                        && let Some(inserted) = store_replacing_flag(
+                            stores,
+                            f,
+                            &meta,
+                            &repo_id,
+                            &session_id,
+                            &turn_id,
+                        )
+                        .await
+                    {
+                        annotated_ids.extend(inserted);
+                        continue;
+                    }
                     let scope = extractor::resolve_scope(
                         &f.scope,
                         &repo_id,
                         module_path.as_deref(),
                         &run_id,
                     );
-                    let mut meta = super::extractor::build_annotated_write_meta(&ext_shape);
-                    if let Some(t) = &source_turn {
-                        meta = meta.with_source_turn(t.clone());
-                    }
                     match stores.store_scoped(&scope, &f.text, &meta).await {
                         Ok(super::scope::StoreResult::Inserted(id)) => {
                             annotated_ids.push(id);
@@ -1724,10 +1764,31 @@ async fn process_turn_complete(
             }
         }
     }
+    if annotations_parsed {
+        tracing::debug!(
+            target: "memory_annotations",
+            turn_id = %turn_id,
+            inserted = annotated_ids.len(),
+            "annotated turn — extractor skipped"
+        );
+        return Ok(annotated_ids
+            .last()
+            .map_or(WriteResult::Skipped, |id| WriteResult::Inserted(*id)));
+    }
 
     // ── 1. LLM extraction (or fallback) ──────────────────────────────
     let extractions = match llm {
-        Some(llm) => match extractor::extract(llm.as_ref(), &transcript).await {
+        Some(llm) => match tokio::time::timeout(
+            EXTRACTOR_TIMEOUT,
+            extractor::extract(llm.as_ref(), &transcript),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow!(
+                "extractor timed out after {} ms",
+                EXTRACTOR_TIMEOUT.as_millis()
+            ))
+        }) {
             Ok(items) => {
                 tracing::info!(
                     target: "memory_extractor",
@@ -1820,6 +1881,243 @@ async fn process_turn_complete(
     );
 
     Ok(last_result)
+}
+
+/// Batch-id prefix of the audit rows a `supersedes` flag writes
+/// (`replace-<turn_id>`). They share the consolidation audit trail so
+/// `/consolidate rollback` can undo them, but they are not consolidator
+/// runs: the consolidator's own history leaves them out.
+pub(crate) const REPLACE_BATCH_PREFIX: &str = "replace-";
+
+/// Undo one consolidation batch wherever its audit rows are. Session
+/// consolidation writes to the workspace store, but a turn's replacements
+/// (`replace-<turn_id>`) land in the store of each memory they retire, so
+/// every store that holds rows for the batch is rolled back and the
+/// outcomes are merged.
+async fn rollback_in_every_store(
+    stores: &Arc<MemoryStores>,
+    batch_key: &str,
+) -> Result<RollbackOutcome> {
+    if let Err(e) = stores.open_all_folders().await {
+        tracing::warn!(
+            target: "memory_consolidator",
+            error = %e,
+            "could not open every folder store; rolling back in the opened ones"
+        );
+    }
+    let mut merged: Option<RollbackOutcome> = None;
+    let mut errors: Vec<anyhow::Error> = Vec::new();
+    for store in stores.opened_stores().await {
+        match store.consolidation_audit_for_batch(batch_key).await {
+            Ok(rows) if rows.is_empty() => continue,
+            Ok(_) => {}
+            Err(e) => {
+                errors.push(e);
+                continue;
+            }
+        }
+        match process_consolidation_rollback(&store, batch_key).await {
+            Ok(outcome) => match merged.as_mut() {
+                None => merged = Some(outcome),
+                Some(m) => {
+                    m.reversed += outcome.reversed;
+                    m.skipped += outcome.skipped;
+                    m.failed.extend(outcome.failed);
+                }
+            },
+            Err(e) => errors.push(e),
+        }
+    }
+    match merged {
+        Some(mut outcome) => {
+            outcome.failed.extend(errors.iter().map(|e| format!("{e:#}")));
+            Ok(outcome)
+        }
+        None => match errors.into_iter().next() {
+            Some(e) => Err(e),
+            None => Err(anyhow!(
+                "no consolidation run '{batch_key}' found in the audit trail"
+            )),
+        },
+    }
+}
+
+/// Store a flag that names the memories it corrects (`supersedes`) and
+/// retire them in its favour.
+///
+/// Each ref is looked up in the global, workspace, turn-folder and every
+/// opened store; a ref whose matches carry different content is ambiguous
+/// and ignored. `None` when no ref resolves — the caller stores the flag as
+/// usual. Otherwise the new fact is written at the **first** match's scope,
+/// in that match's store, so `superseded_by` stays inside one DB; matches in
+/// other stores are left in place. Returns the id of a newly inserted row.
+///
+/// Every retired (or not retired) memory gets one audit row in batch
+/// `replace-<turn_id>`, so `/consolidate rollback replace-<turn_id>` undoes
+/// the turn's replacements. Only the first applied row of a flag names the
+/// new row, and only when it was inserted: rollback walks rows in reverse,
+/// reinstates every retired memory first and then deletes the replacement —
+/// never a row that existed before.
+async fn store_replacing_flag(
+    stores: &Arc<MemoryStores>,
+    flag: &super::annotations::AnnotationFlag,
+    meta: &WriteMeta,
+    repo_id: &str,
+    session_id: &str,
+    turn_id: &str,
+) -> Option<Option<i64>> {
+    use super::scope::StoreKind;
+    use super::store::RefMatch;
+    use super::store::consolidation_ops::ConsolidationAuditRow;
+
+    let mut candidates: Vec<Arc<MemoryStore>> =
+        vec![stores.global().clone(), stores.workspace().clone()];
+    if let Ok(folder) = stores
+        .get(&StoreKind::Folder {
+            repo_id: repo_id.to_string(),
+        })
+        .await
+    {
+        candidates.push(folder);
+    }
+    candidates.extend(stores.opened_stores().await);
+    let mut searched: Vec<Arc<MemoryStore>> = Vec::new();
+    for store in candidates {
+        if !searched.iter().any(|s| Arc::ptr_eq(s, &store)) {
+            searched.push(store);
+        }
+    }
+
+    let mut olds: Vec<(Arc<MemoryStore>, RefMatch)> = Vec::new();
+    for memory_ref in &flag.supersedes {
+        let memory_ref = memory_ref.trim();
+        let mut hits: Vec<(Arc<MemoryStore>, RefMatch)> = Vec::new();
+        for store in &searched {
+            match store.find_by_ref(memory_ref).await {
+                Ok(found) => hits.extend(found.into_iter().map(|m| (store.clone(), m))),
+                Err(e) => tracing::warn!(
+                    target: "memory_annotations",
+                    turn_id,
+                    memory_ref,
+                    error = %e,
+                    "supersedes lookup failed in one store"
+                ),
+            }
+        }
+        let contents: std::collections::HashSet<&str> =
+            hits.iter().map(|(_, m)| m.content_hash.as_str()).collect();
+        if contents.len() > 1 {
+            tracing::warn!(
+                target: "memory_annotations",
+                turn_id,
+                memory_ref,
+                matches = contents.len(),
+                "supersedes ref names several different memories; ignored"
+            );
+            continue;
+        }
+        for hit in hits {
+            if !olds
+                .iter()
+                .any(|(s, m)| Arc::ptr_eq(s, &hit.0) && m.id == hit.1.id)
+            {
+                olds.push(hit);
+            }
+        }
+    }
+    let (target, scope) = {
+        let (store, first) = olds.first()?;
+        (store.clone(), first.write_scope()?)
+    };
+
+    let ignore: Vec<i64> = olds
+        .iter()
+        .filter(|(s, _)| Arc::ptr_eq(s, &target))
+        .map(|(_, m)| m.id)
+        .collect();
+    let (new_id, inserted, failure) = match target
+        .store_scoped_replacing(&scope, &flag.text, meta, &ignore)
+        .await
+    {
+        Ok(StoreResult::Inserted(id)) => (Some(id), true, None),
+        Ok(StoreResult::Deduplicated(id)) => (Some(id), false, None),
+        Ok(StoreResult::AlreadyCovered) => (
+            None,
+            false,
+            Some("the new text is already covered at a broader scope".to_string()),
+        ),
+        Err(e) => (None, false, Some(format!("storing the replacement: {e:#}"))),
+    };
+
+    let batch_id = format!("{REPLACE_BATCH_PREFIX}{turn_id}");
+    let scope_label = scope.to_path_string();
+    let mut named_new = false;
+    for (store, old) in &olds {
+        let (applied, error, memory_id) = if !Arc::ptr_eq(store, &target) {
+            (
+                false,
+                Some("in another memory store than the replacement; not retired".to_string()),
+                None,
+            )
+        } else if let Some(reason) = &failure {
+            (false, Some(reason.clone()), None)
+        } else if let Some(new) = new_id.filter(|new| *new != old.id) {
+            match target.supersede_memory(old.id, new).await {
+                Ok(_) => {
+                    let memory_id = (inserted && !named_new).then_some(new);
+                    named_new = true;
+                    (true, None, memory_id)
+                }
+                Err(e) => (false, Some(format!("{e:#}")), None),
+            }
+        } else {
+            (
+                false,
+                Some("the new text is this memory; nothing to retire".to_string()),
+                None,
+            )
+        };
+        let op_json = serde_json::json!({
+            "ref": super::retrieval::memory_ref(&old.content_hash),
+            "text": flag.text,
+        })
+        .to_string();
+        if let Err(e) = target
+            .log_consolidation_audit(ConsolidationAuditRow {
+                run_id: session_id,
+                batch_id: &batch_id,
+                kind: "supersede",
+                memory_id,
+                related_id: Some(old.id),
+                op_json: &op_json,
+                before_json: None,
+                after_json: None,
+                applied,
+                error: error.as_deref(),
+                prompt_version: "turn_annotations",
+                scope: &scope_label,
+                expected_outcome: None,
+            })
+            .await
+        {
+            tracing::warn!(
+                target: "memory_annotations",
+                turn_id,
+                error = %e,
+                "could not record the replacement audit row"
+            );
+        }
+        if let Some(error) = error {
+            tracing::info!(
+                target: "memory_annotations",
+                turn_id,
+                old_id = old.id,
+                %error,
+                "superseded memory left in place"
+            );
+        }
+    }
+    Some(if inserted { new_id } else { None })
 }
 
 /// The History tag of one turn: `history:{session_id}:{turn_id}`. Derived
@@ -1948,18 +2246,14 @@ mod tests {
         let cfg = super::super::sleeptime::SleeptimeConfig {
             dry_run: true,
             near_dup_threshold: 0.8,
-            trust_min_injections: 9,
-            trust_adjust_delta: 0.02,
-            trust_adjust_enabled: true,
             ..Default::default()
         };
         let parsed = parse_sleeptime_payload(&cfg.to_payload());
         assert!(parsed.dry_run);
         assert!((parsed.near_dup_threshold - 0.8).abs() < 1e-6);
-        assert_eq!(parsed.trust_min_injections, 9);
-        assert!((parsed.trust_adjust_delta - 0.02).abs() < 1e-6);
-        assert!(parsed.trust_adjust_enabled);
-        assert!(!parse_sleeptime_payload(&serde_json::json!({})).trust_adjust_enabled);
+        let empty = parse_sleeptime_payload(&serde_json::json!({}));
+        assert!(!empty.dry_run);
+        assert!((empty.near_dup_threshold - 0.92).abs() < 1e-6);
     }
 
     /// Minimal in-memory embedder for tests — content-addressed so dedup
@@ -2517,5 +2811,152 @@ mod tests {
             result.is_ok(),
             "delete of record row must succeed: {result:?}"
         );
+    }
+
+    // ── Extractor only without an annotations block ──────────────────
+
+    /// Extractor stand-in that counts its calls and finds nothing.
+    #[derive(Default)]
+    struct CountingLlm {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ConsolidationLlm for CountingLlm {
+        async fn complete(&self, _prompt: String) -> Result<String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(r#"{"extractions": []}"#.to_string())
+        }
+    }
+
+    /// Run one turn straight through `process_turn_complete` and return
+    /// the result, the extractor call count and the store.
+    async fn run_turn(
+        annotations: Option<JsonValue>,
+        with_llm: bool,
+    ) -> (WriteResult, usize, Arc<MemoryStore>) {
+        let embedder = Arc::new(MockEmbedder) as Arc<dyn Embedder>;
+        let store = Arc::new(MemoryStore::in_memory(embedder).unwrap());
+        let stores = MemoryStores::from_single_store(store.clone());
+        let counting = Arc::new(CountingLlm::default());
+        let llm: Arc<dyn ConsolidationLlm> = counting.clone();
+        let result = process_turn_complete(
+            &stores,
+            with_llm.then_some(&llm),
+            "conv-x".into(),
+            "t-x".into(),
+            "repo-x".into(),
+            None,
+            "conv-x".into(),
+            "USER: which profile?\nASSISTANT: the dev profile".into(),
+            annotations,
+        )
+        .await
+        .unwrap();
+        let calls = counting.calls.load(std::sync::atomic::Ordering::SeqCst);
+        (result, calls, store)
+    }
+
+    async fn history_row_exists(store: &Arc<MemoryStore>) -> bool {
+        store
+            .find_memory_by_tag("history:conv-x:t-x")
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn annotated_turn_skips_the_extractor() {
+        let (result, calls, store) = run_turn(
+            Some(serde_json::json!({
+                "v": 1,
+                "flags": [{ "type": "decision", "importance": 0.8, "scope": "repo",
+                            "text": "integration tests use the dev profile" }],
+                "session_thread": "test profile"
+            })),
+            true,
+        )
+        .await;
+        assert_eq!(calls, 0);
+        let WriteResult::Inserted(id) = result else {
+            panic!("expected the flag's id, got {result:?}");
+        };
+        let row = store.get_memory_row(id).await.unwrap().expect("flag row");
+        assert_eq!(row.content, "integration tests use the dev profile");
+        assert!(history_row_exists(&store).await);
+        assert_eq!(store.session_ledger_for("conv-x", 10).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn empty_annotations_skip_the_extractor() {
+        let empty = serde_json::json!({ "v": 1, "flags": [] });
+        let (result, calls, store) = run_turn(Some(empty.clone()), true).await;
+        assert_eq!(calls, 0);
+        assert!(matches!(result, WriteResult::Skipped), "{result:?}");
+        assert!(history_row_exists(&store).await);
+        assert_eq!(store.session_ledger_for("conv-x", 10).await.unwrap().len(), 1);
+
+        // Without an LLM the raw fallback row is not written either.
+        let (result, _, _) = run_turn(Some(empty), false).await;
+        assert!(matches!(result, WriteResult::Skipped), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn missing_annotations_run_the_extractor() {
+        let (_, calls, store) = run_turn(None, true).await;
+        assert_eq!(calls, 1);
+        assert!(history_row_exists(&store).await);
+    }
+
+    /// Extractor stand-in that never answers.
+    struct HangingLlm;
+
+    #[async_trait::async_trait]
+    impl ConsolidationLlm for HangingLlm {
+        async fn complete(&self, _prompt: String) -> Result<String> {
+            std::future::pending().await
+        }
+    }
+
+    /// A hung extractor is cut off after `EXTRACTOR_TIMEOUT`; the turn
+    /// still gets its History row and the Run-scope fallback row.
+    #[tokio::test]
+    async fn extractor_timeout_falls_back_to_raw_turn() {
+        let embedder = Arc::new(MockEmbedder) as Arc<dyn Embedder>;
+        let store = Arc::new(MemoryStore::in_memory(embedder).unwrap());
+        let stores = MemoryStores::from_single_store(store.clone());
+        let llm: Arc<dyn ConsolidationLlm> = Arc::new(HangingLlm);
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            process_turn_complete(
+                &stores,
+                Some(&llm),
+                "conv-x".into(),
+                "t-x".into(),
+                "repo-x".into(),
+                None,
+                "conv-x".into(),
+                "USER: which profile?\nASSISTANT: the dev profile".into(),
+                None,
+            ),
+        )
+        .await
+        .expect("the extractor timeout ends the turn")
+        .unwrap();
+        let WriteResult::Inserted(id) = result else {
+            panic!("expected the fallback row, got {result:?}");
+        };
+        let fallback = store.find_memory_by_tag("turn_fallback").await.unwrap();
+        assert_eq!(fallback.map(|(row_id, _, _)| row_id), Some(id));
+        assert!(history_row_exists(&store).await);
+    }
+
+    #[tokio::test]
+    async fn unparseable_annotations_run_the_extractor() {
+        let (_, calls, store) =
+            run_turn(Some(serde_json::json!({ "v": 1, "flags": "not a list" })), true).await;
+        assert_eq!(calls, 1);
+        assert!(history_row_exists(&store).await);
+        assert!(store.session_ledger_for("conv-x", 10).await.unwrap().is_empty());
     }
 }

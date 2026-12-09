@@ -3,9 +3,8 @@
 //! After each swarm run, stores accuracy stats to memory. The coordinator
 //! can query these stats to improve future tier assignments.
 
-use std::sync::Arc;
 
-use crate::memory::{MemoryStores, WriterHandle};
+use crate::memory::WriterHandle;
 use crate::swarm::models::{AgentManifest, AgentStatus, WorkUnit};
 use crate::types::ModelTier;
 
@@ -118,43 +117,6 @@ pub async fn store_verification_summary(
     if let Err(e) = w.user_remember(namespace, key, content, None).await {
         tracing::warn!("Failed to store verification summary: {}", e);
     }
-}
-
-/// Query recent tier accuracy from memory to inform coordinator calibration.
-///
-/// Returns a formatted string suitable for inclusion in the coordinator prompt.
-pub async fn query_tier_history(
-    memory: &Option<Arc<MemoryStores>>,
-    namespaces: &[String],
-    limit: usize,
-) -> String {
-    let Some(mem) = memory else {
-        return String::new();
-    };
-
-    let results = match mem
-        .workspace()
-        .search_multi(namespaces, "tier accuracy escalation", limit)
-        .await
-    {
-        Ok(r) => r,
-        Err(_) => return String::new(),
-    };
-
-    let tier_entries: Vec<_> = results
-        .iter()
-        .filter(|r| r.entry.key.starts_with("tiers:"))
-        .collect();
-
-    if tier_entries.is_empty() {
-        return String::new();
-    }
-
-    let mut out = String::from("[Tier calibration history]:\n");
-    for entry in &tier_entries {
-        out.push_str(&format!("- {}\n", entry.entry.content));
-    }
-    out
 }
 
 #[cfg(test)]
@@ -275,11 +237,5 @@ mod tests {
     async fn test_store_tier_stats_no_writer() {
         // Should not panic when no writer is available.
         store_tier_stats(None, "ns", "run1", &TierStats::default()).await;
-    }
-
-    #[tokio::test]
-    async fn test_query_tier_history_no_memory() {
-        let result = query_tier_history(&None, &["ns".into()], 5).await;
-        assert!(result.is_empty());
     }
 }

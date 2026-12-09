@@ -300,15 +300,17 @@ struct Cli {
     #[arg(long = "manifest-turn")]
     manifest_turn: Option<String>,
 
-    /// Run the Tier 1 retrieval smoke test against the workspace
-    /// `memory.db` using the given JSONL fixture and exit. Prints
-    /// recall@1/5/10 and MRR. Exit code is non-zero when recall@5
-    /// drops more than `--eval-tolerance` against the baseline (if a
-    /// baseline file exists at `<fixture>.baseline.json`).
+    /// Run the chat retrieval path (built-in settings, reranker included)
+    /// on temp stores seeded from the given JSONL fixture and exit:
+    /// one memory per gold `File` path (read under `--repo`) plus the
+    /// fixture's `{"seed": …}` lines. Needs no workspace and touches no
+    /// real memory DB. Prints nDCG@5 / P@5 / forbid hit rate; exit code
+    /// is non-zero when nDCG@5 or P@5 drops more than `--eval-tolerance`,
+    /// or the forbid hit rate rises, against `<fixture>.baseline.json`.
     #[arg(long = "eval-fixture")]
     eval_fixture: Option<PathBuf>,
 
-    /// Recall@5 regression tolerance for `--eval-fixture` (default 0.02).
+    /// nDCG@5 / P@5 regression tolerance for `--eval-fixture` (default 0.02).
     #[arg(long = "eval-tolerance", default_value = "0.02")]
     eval_tolerance: f32,
 
@@ -331,35 +333,6 @@ struct Cli {
     #[arg(long = "eval-allow-missing-baseline")]
     eval_allow_missing_baseline: bool,
 
-    /// Tier B / B2f ablation: run the fixture twice — once with the
-    /// reranker enabled, once with it disabled — and print recall@K /
-    /// MRR deltas. Uses the workspace's configured rerank model
-    /// (or `gte-reranker-modernbert-base` if none) and the workspace's
-    /// `RerankConfig` settings. Mutually exclusive with
-    /// `--eval-update-baseline` (ablation never updates the baseline;
-    /// run the off-mode separately if you want that).
-    #[arg(long = "eval-rerank-ablation", conflicts_with = "eval_update_baseline")]
-    eval_rerank_ablation: bool,
-
-    /// KB-efficiency S1.1 / B1g: embedder ablation. Backs up
-    /// `.gaviero/memory.db`, then for each of `nomic` and
-    /// `gte-modernbert` wipes the workspace DB, seeds the fixture's
-    /// `gold_must` File paths, and scores at `run` scope. Restores the
-    /// backup afterward. Report-only — does not flip defaults.
-    #[arg(
-        long = "eval-embedder-ablation",
-        conflicts_with = "eval_update_baseline"
-    )]
-    eval_embedder_ablation: bool,
-
-    /// Tier B / T0 rescore mode: replay the fixture against the most
-    /// recent N persisted `injection_manifests`. No embedder, no
-    /// reranker, no LLM — cheap regression replay for scoring-formula
-    /// changes (B4, B3 scope multipliers). Cases whose query never
-    /// appeared in a manifest are counted as misses (`absent`).
-    #[arg(long = "eval-from-manifests")]
-    eval_from_manifests: Option<usize>,
-
     /// Tier B / T0 bootstrap: read the most recent N injection
     /// manifests from the workspace memory.db and emit a JSONL fixture
     /// (one EvalCase per turn that selected a memory). Hand-prune /
@@ -367,22 +340,6 @@ struct Cli {
     /// <path>` to set the output file.
     #[arg(long = "eval-bootstrap-from-manifests")]
     eval_bootstrap_from_manifests: Option<usize>,
-
-    /// Tier T1 / T1.3 scope-matrix runner: re-run `--eval-fixture`
-    /// against multiple scope hints (default: repo, module, run) and
-    /// print Recall@K / Precision@K / blast_leakage per scope. Answers
-    /// "does narrower scope improve Precision@K?". Each scope swaps
-    /// into every case's `scope` before retrieval; gold-set fields on
-    /// the case populate the new T1.3 metrics (Precision@5/10,
-    /// NDCG@5/10, over/under retrieval, forbid hit rate, blast
-    /// leakage). Cases without gold sets contribute 0 to those.
-    #[arg(long = "eval-scope-matrix")]
-    eval_scope_matrix: bool,
-
-    /// Override the scope chain probed by `--eval-scope-matrix`.
-    /// Comma-separated; defaults to `repo,module,run`.
-    #[arg(long = "eval-scope-matrix-scopes", default_value = "repo,module,run")]
-    eval_scope_matrix_scopes: String,
 
     /// KB-efficiency S1.3: sweep `memory.chatInjection.maxItems` {3,5,8}
     /// and `agent.graphBudgetTokens` {4k,8k,12k}; print token/quality
@@ -400,23 +357,6 @@ struct Cli {
     #[arg(long = "eval-anchor-ab", requires = "eval_fixture")]
     eval_anchor_ab: bool,
 
-    /// Tier T1 / T2 corpus seeding: walk every `gold_must` File entry
-    /// in the supplied `--eval-fixture` and write one Record memory
-    /// per file to the workspace store. Each memory's content is the
-    /// repo-relative path plus the file's leading rustdoc and the
-    /// names of its top-level `pub` symbols, so substring-matching
-    /// gold refs (File / Symbol) actually surface. Repeatable: a
-    /// second run dedupes against existing rows. Use to make
-    /// --eval-scope-matrix produce non-zero Recall@K against a fresh
-    /// workspace memory.db without weeks of organic usage.
-    #[arg(long = "seed-corpus-from-paths")]
-    seed_corpus_from_paths: bool,
-
-    /// Maximum chars taken from each file's leading rustdoc when
-    /// seeding via `--seed-corpus-from-paths`. Default 480.
-    #[arg(long = "seed-corpus-doc-chars", default_value = "480")]
-    seed_corpus_doc_chars: usize,
-
     /// Tier B / B5: run the sleeptime hygiene pass against the
     /// workspace `memory.db` and exit. Combine with `--sleep-dry-run`
     /// to see what *would* happen without writing.
@@ -428,18 +368,6 @@ struct Cli {
     #[arg(long = "sleep-dry-run")]
     sleep_dry_run: bool,
 
-    /// Tier B / B6: print top-N most / least utilised memories at the
-    /// given scope level (0=Global, 1=Workspace, 2=Repo, 3=Module,
-    /// 4=Run) and exit.
-    #[arg(long = "utilization-scope")]
-    utilization_scope: Option<i32>,
-
-    #[arg(long = "utilization-top", default_value = "20")]
-    utilization_top: usize,
-
-    #[arg(long = "utilization-asc")]
-    utilization_asc: bool,
-
     /// Tier C / C1: accept the typed-stores schema migration on first
     /// post-upgrade run. Headless contexts cannot prompt the user
     /// interactively, so an explicit opt-in is required when any
@@ -449,16 +377,18 @@ struct Cli {
     #[arg(long = "accept-c1-migration")]
     accept_c1_migration: bool,
 
-    /// Tier C / C2.2: list the most recent N audit-table deletions and
-    /// exit. Useful to find the audit id to feed `--restore-id`.
+    /// Tier C / C2.2: list the most recent N audit-table deletions of
+    /// every memory store and exit, each as `<store>/<id>` — the form
+    /// `--restore-id` takes.
     #[arg(long = "deletions-last")]
     deletions_last: Option<usize>,
 
     /// Tier C / C2.2: restore a single soft-deleted memory by audit id
-    /// and exit. Replays the captured row through the dedup pipeline.
-    /// Refused for `user_redaction` rows (one-way per the plan).
+    /// (`<store>/<id>` as `--deletions-last` prints it, or a bare id that
+    /// exists in one store only) and exit. Replays the captured row
+    /// through the dedup pipeline. Refused for `user_redaction` rows.
     #[arg(long = "restore-id")]
-    restore_id: Option<i64>,
+    restore_id: Option<String>,
 
     /// Tier C / C2.2: restore every still-pending deletion newer than
     /// the given duration (e.g. `2 hours`, `7 days`, `30 minutes`) and
@@ -1606,7 +1536,7 @@ async fn run_remember_cli(ws: &state::Discovered, text: &str, scope: &str) -> Re
     let (trimmed, level) = parse_remember_args(text, scope)?;
     let derived = match level {
         RememberScope::Repo => WriteScope::Repo {
-            repo_id: gaviero_core::memory::hash_path(&ws.memory_root),
+            repo_id: gaviero_core::memory::repo_id_for_folder(&ws.memory_root),
         },
         RememberScope::Workspace => WriteScope::Workspace,
         RememberScope::Global => WriteScope::Global,
@@ -1662,7 +1592,7 @@ async fn open_memory_services(
     let root = ws.state_root.clone();
     let workspace = ws.workspace.clone();
     let embedder_name = resolve_embedder_name(&workspace, &root);
-    tokio::task::spawn_blocking(move || {
+    let services = tokio::task::spawn_blocking(move || {
         gaviero_core::memory::MemoryServices::open(
             &root,
             &workspace,
@@ -1673,7 +1603,13 @@ async fn open_memory_services(
         )
     })
     .await
-    .with_context(|| format!("init MemoryServices ({what})"))?
+    .with_context(|| format!("init MemoryServices ({what})"))??;
+    // `memory.scoring.*`, as the TUI applies it.
+    services
+        .stores
+        .set_scoring_cfg(ws.workspace.resolve_scoring_cfg(Some(&ws.state_root)))
+        .await;
+    Ok(services)
 }
 
 /// The discovered workspace's own memory DB, embedded like the TUI embeds it.
@@ -1707,6 +1643,16 @@ fn require_workspace<'a>(
     })
 }
 
+/// `--eval-fixture` on its own runs the eval harness on temp stores: no
+/// workspace, no admin routing. With `--eval-budget-sweep`,
+/// `--eval-anchor-ab` or `--eval-bootstrap-from-manifests` it is an admin
+/// command on the discovered workspace instead.
+fn eval_harness_selected(cli: &Cli) -> Option<&std::path::Path> {
+    cli.eval_fixture.as_deref().filter(|_| {
+        cli.eval_bootstrap_from_manifests.is_none() && !cli.eval_budget_sweep && !cli.eval_anchor_ab
+    })
+}
+
 /// The memory/admin flag this invocation selected, if any. These always
 /// operate on the discovered workspace.
 fn admin_flag(cli: &Cli) -> Option<&'static str> {
@@ -1719,7 +1665,8 @@ fn admin_flag(cli: &Cli) -> Option<&'static str> {
             "--manifest-*",
         ),
         (
-            cli.eval_fixture.is_some() || cli.eval_bootstrap_from_manifests.is_some(),
+            cli.eval_bootstrap_from_manifests.is_some()
+                || (cli.eval_fixture.is_some() && (cli.eval_budget_sweep || cli.eval_anchor_ab)),
             "--eval-*",
         ),
         (cli.remember.is_some(), "--remember"),
@@ -1740,7 +1687,6 @@ fn admin_flag(cli: &Cli) -> Option<&'static str> {
                 || cli.forget_source.is_some(),
             "--forget-*",
         ),
-        (cli.utilization_scope.is_some(), "--utilization-scope"),
         (cli.graph, "--graph"),
     ]
     .into_iter()
@@ -1752,7 +1698,6 @@ async fn run_consolidate_history_cli(ws: &state::Discovered, n: usize) -> Result
     let services = open_memory_services(ws, "consolidate-history").await?;
     let runs = services
         .stores
-        .workspace()
         .recent_consolidation_runs(n.max(1))
         .await
         .context("reading consolidation history")?;
@@ -1843,51 +1788,34 @@ async fn run_sleeptime_cli(ws: &state::Discovered, dry_run: bool) -> Result<()> 
         targets.len(),
         if targets.len() == 1 { "" } else { "s" }
     );
-    let mut decay_flagged = 0usize;
     let mut near_dup_merged = 0usize;
-    let mut promoted = 0usize;
-    let mut trust_adjusted = 0usize;
-    let mut telemetry_pruned = 0usize;
     let mut history_leaks_removed = 0usize;
+    let mut manifests_pruned = 0usize;
     let mut last_run_id = String::new();
     for store in &targets {
         let report = gaviero_core::memory::run_sleeptime(store, &cfg, None).await?;
         last_run_id = report.run_id;
-        decay_flagged += report.decay_flagged;
         near_dup_merged += report.near_dup_merged;
-        promoted += report.promoted;
-        trust_adjusted += report.trust_adjusted;
-        telemetry_pruned += report.telemetry_pruned;
         history_leaks_removed += report.history_leaks_removed;
+        manifests_pruned += report.manifests_pruned;
     }
     println!("─── Sleeptime report ────────────────────────────────");
     println!("run_id          : {last_run_id}");
     println!("dry_run         : {dry_run}");
-    println!(
-        "trust_adjust    : {}",
-        if cfg.trust_adjust_enabled {
-            "enabled"
-        } else {
-            "disabled"
-        }
-    );
-    println!("decay_flagged   : {decay_flagged}");
     println!("near_dup_merged : {near_dup_merged}");
-    println!("promoted        : {promoted}");
-    println!("trust_adjusted  : {trust_adjusted}");
-    println!("telemetry_pruned: {telemetry_pruned}");
     println!("history_leaks   : {history_leaks_removed}");
+    println!("manifests_pruned: {manifests_pruned}");
     Ok(())
 }
 
-/// Tier C / C2.2: list the N most recent audit rows from the
-/// workspace memory.db. Output mirrors the columns the TUI Deletions
-/// tab will surface (C2.6); use it to pick an audit id for
-/// `--restore-id`.
+/// Tier C / C2.2: list the N most recent audit rows of every memory
+/// store, ids qualified as `<store>/<id>`. Output mirrors the columns the
+/// TUI Deletions tab shows; use it to pick an id for `--restore-id`.
 async fn run_deletions_last_cli(ws: &state::Discovered, n: usize) -> Result<()> {
-    let store = open_workspace_store(ws, "deletions list").await?;
-    let rows = store
-        .recent_deletions(n)
+    let services = open_memory_services(ws, "deletions list").await?;
+    let rows = services
+        .stores
+        .recent_deletions_all(n)
         .await
         .context("reading deletions audit")?;
     if rows.is_empty() {
@@ -1895,13 +1823,13 @@ async fn run_deletions_last_cli(ws: &state::Discovered, n: usize) -> Result<()> 
         return Ok(());
     }
     println!(
-        "{:>4}  {:>6}  {:<14}  {:<8}  {:<19}  reason",
+        "{:>20}  {:>6}  {:<14}  {:<8}  {:<19}  reason",
         "id", "mem_id", "deleted_by", "kind", "deleted_at"
     );
-    for r in rows {
+    for (store, r) in rows {
         println!(
-            "{:>4}  {:>6}  {:<14}  {:<8}  {:<19}  {}",
-            r.id,
+            "{:>20}  {:>6}  {:<14}  {:<8}  {:<19}  {}",
+            format!("{}/{}", store.label(), r.id),
             r.memory_id,
             r.deleted_by,
             r.memory_kind,
@@ -1916,36 +1844,33 @@ async fn run_deletions_last_cli(ws: &state::Discovered, n: usize) -> Result<()> 
 /// Replays the captured row through `MemoryStore::store_scoped` so the
 /// dedup pipeline decides whether the row reinserts cleanly, dedups
 /// against a newer row, or is already covered.
-async fn run_restore_id_cli(ws: &state::Discovered, audit_id: i64) -> Result<()> {
+async fn run_restore_id_cli(ws: &state::Discovered, audit_ref: &str) -> Result<()> {
     use gaviero_core::memory::RestoreOutcome;
-    let store = open_workspace_store(ws, "restore").await?;
-    let outcome = store
-        .restore_deletion(audit_id)
+    let services = open_memory_services(ws, "restore").await?;
+    let (store, audit_id) = services.stores.resolve_deletion_ref(audit_ref).await?;
+    let aid = format!("{}/{audit_id}", store.label());
+    let outcome = services
+        .writer
+        .restore_deletion(store, audit_id)
         .await
-        .with_context(|| format!("restoring audit {audit_id}"))?;
+        .with_context(|| format!("restoring audit {aid}"))?;
     match outcome {
-        RestoreOutcome::Inserted {
-            deletion_id,
-            new_memory_id,
-        } => println!(
-            "[gaviero-restore] audit {deletion_id} reinstated as new memory id {new_memory_id}"
-        ),
+        RestoreOutcome::Inserted { new_memory_id, .. } => {
+            println!("[gaviero-restore] audit {aid} reinstated as new memory id {new_memory_id}")
+        }
         RestoreOutcome::Deduplicated {
-            deletion_id,
             surviving_memory_id,
+            ..
         } => println!(
-            "[gaviero-restore] audit {deletion_id} merged into existing memory \
+            "[gaviero-restore] audit {aid} merged into existing memory \
              {surviving_memory_id} (dedup hit)"
         ),
-        RestoreOutcome::AlreadyCovered { deletion_id } => println!(
-            "[gaviero-restore] audit {deletion_id} already covered at a broader scope; \
+        RestoreOutcome::AlreadyCovered { .. } => println!(
+            "[gaviero-restore] audit {aid} already covered at a broader scope; \
              nothing new written"
         ),
-        RestoreOutcome::Refused {
-            deletion_id,
-            reason,
-        } => {
-            eprintln!("[gaviero-restore] refused for audit {deletion_id}: {reason}");
+        RestoreOutcome::Refused { reason, .. } => {
+            eprintln!("[gaviero-restore] refused for audit {aid}: {reason}");
             std::process::exit(2);
         }
     }
@@ -1953,12 +1878,13 @@ async fn run_restore_id_cli(ws: &state::Discovered, audit_id: i64) -> Result<()>
 }
 
 /// Tier C / C2.2: restore every pending deletion newer than the given
-/// human-readable duration (e.g. `2 hours`, `7 days`).
+/// human-readable duration (e.g. `2 hours`, `7 days`), in every store.
 async fn run_restore_since_cli(ws: &state::Discovered, window: &str) -> Result<()> {
     use gaviero_core::memory::RestoreOutcome;
     let since_offset = parse_restore_since_window(window)?;
-    let store = open_workspace_store(ws, "restore-since").await?;
-    let outcomes = store
+    let services = open_memory_services(ws, "restore-since").await?;
+    let outcomes = services
+        .writer
         .restore_deletions_since(&since_offset)
         .await
         .with_context(|| format!("restoring deletions since {since_offset}"))?;
@@ -2011,9 +1937,8 @@ fn parse_restore_since_window(spec: &str) -> Result<String> {
     Ok(format!("-{n} {unit}"))
 }
 
-/// Tier C / C2.3: drive a bulk-forget from the CLI. Reuses the
-/// store's `bulk_forget` so the audit trail matches what the TUI and
-/// MCP paths produce. Defaults to dry-run unless `--forget-yes` is
+/// Tier C / C2.3: drive a bulk-forget from the CLI, through the writer
+/// task like the TUI's `/forget`, in every store. Defaults to dry-run unless `--forget-yes` is
 /// set, so an accidental `gaviero-cli --forget-source llm_extracted`
 /// can't silently flatten the workspace.
 async fn run_forget_cli(
@@ -2022,10 +1947,10 @@ async fn run_forget_cli(
     dry_run: bool,
     reason: Option<&str>,
 ) -> Result<()> {
-    use gaviero_core::memory::deletions::DeletedBy;
-    let store = open_workspace_store(ws, "forget").await?;
-    let report = store
-        .bulk_forget(&filter, dry_run, reason, DeletedBy::UserCommand)
+    let services = open_memory_services(ws, "forget").await?;
+    let report = services
+        .writer
+        .bulk_forget(filter, dry_run, reason.map(str::to_string))
         .await
         .context("running bulk forget")?;
     if report.candidates.is_empty() {
@@ -2061,9 +1986,11 @@ async fn run_forget_history_cli(
     redact_confirm: Option<&str>,
     redact_reason: Option<&str>,
 ) -> Result<()> {
-    let store = open_workspace_store(ws, "forget-history").await?;
+    let services = open_memory_services(ws, "forget-history").await?;
 
-    let body = store
+    let body = services
+        .stores
+        .workspace()
         .read_history_content(memory_id)
         .await
         .context("reading history row")?;
@@ -2087,50 +2014,12 @@ async fn run_forget_history_cli(
         std::process::exit(2);
     }
 
-    let audit_id = store
-        .redact_history_row(memory_id, reason)
+    let audit_id = services
+        .writer
+        .redact_history(memory_id, reason)
         .await
         .with_context(|| format!("redacting history row {memory_id}"))?;
     println!("[gaviero-redact] row {memory_id} redacted; audit {audit_id} written.");
-    Ok(())
-}
-
-/// Tier B / B6: per-scope utilization report from the CLI.
-async fn run_utilization_cli(
-    ws: &state::Discovered,
-    scope_level: i32,
-    top: usize,
-    ascending: bool,
-) -> Result<()> {
-    let store = open_workspace_store(ws, "utilization").await?;
-
-    let rows = store
-        .top_utilization_in_scope(scope_level, ascending, top)
-        .await
-        .context("computing utilization")?;
-    if rows.is_empty() {
-        eprintln!(
-            "[gaviero-util] no utilisation data at scope_level={scope_level} \
-             (run a few chat turns with telemetry enabled first)"
-        );
-        return Ok(());
-    }
-    println!("─── Utilization @ scope_level={scope_level} ───────────────────");
-    println!(
-        "{:>5}  {:>9}  {:>5}  {:>5}  {:>6}  last_used",
-        "id", "rate", "inj", "used", "unused"
-    );
-    for (id, util) in rows {
-        println!(
-            "{:>5}  {:>8.2}%  {:>5}  {:>5}  {:>6}  {}",
-            id,
-            util.utilization_rate * 100.0,
-            util.times_injected,
-            util.times_used,
-            util.times_unused,
-            util.last_used_at.unwrap_or_else(|| "—".into())
-        );
-    }
     Ok(())
 }
 
@@ -2176,73 +2065,64 @@ async fn bootstrap_eval_fixture(
     Ok(())
 }
 
-/// Tier B / T0: Run a Tier 1 retrieval smoke test against `repo`'s
-/// workspace `memory.db` using the JSONL fixture. Compares against
-/// `<fixture>.baseline.json` (if present) and exits non-zero if
-/// recall@5 drops more than `cli.eval_tolerance` on any tag or globally.
-async fn run_eval_smoke_test(
-    repo: &std::path::Path,
-    fixture: &std::path::Path,
+/// `--eval-fixture`: run the fixture through the chat retrieval path on
+/// temp stores ([`gaviero_core::memory::run_harness`]; gold `File` paths
+/// are read under `source_root`), print the report, write it to
+/// `--eval-report-out` (default `<fixture>.last.json`) and gate it against
+/// `<fixture>.baseline.json`: nDCG@5 and P@5 may drop at most
+/// `--eval-tolerance`, and the forbid hit rate may not rise.
+async fn run_eval_harness_cli(
     cli: &Cli,
+    fixture: &std::path::Path,
+    source_root: &std::path::Path,
 ) -> Result<()> {
-    use gaviero_core::memory::eval::{
-        EvalReport, build_report, load_fixture, run_live, worst_recall5_drop,
-    };
-    use gaviero_core::memory::{MemoryScope, hash_path};
+    use gaviero_core::memory::eval::EvalReport;
 
-    let cases = load_fixture(fixture).context("loading eval fixture")?;
-    if cases.is_empty() {
+    let report = gaviero_core::memory::run_harness(fixture, source_root)
+        .await
+        .with_context(|| format!("running eval fixture {}", fixture.display()))?;
+    if report.total == 0 {
         anyhow::bail!("eval fixture {} contained no cases", fixture.display());
     }
 
-    let store = open_eval_store(repo, "eval").await?;
-
-    let scope_ctx = MemoryScope {
-        global_db: PathBuf::new(),
-        workspace_db: PathBuf::new(),
-        repo_db: None,
-        workspace_id: hash_path(repo),
-        repo_id: Some(hash_path(repo)),
-        module_path: None,
-        run_id: None,
+    let baseline_path = fixture.with_extension("baseline.json");
+    let baseline: Option<EvalReport> = if baseline_path.exists() {
+        let json = std::fs::read_to_string(&baseline_path)
+            .with_context(|| format!("reading baseline {}", baseline_path.display()))?;
+        Some(
+            serde_json::from_str(&json)
+                .with_context(|| format!("parsing baseline {}", baseline_path.display()))?,
+        )
+    } else {
+        None
     };
+    print_eval_report(&report, baseline.as_ref());
 
-    // Default retrieval cfg + no reranker for the smoke test path.
-    // The B2 ablation gate calls `run_live` with an explicit reranker
-    // wrapper around this same harness.
-    let report = run_live(&store, &scope_ctx, &cases, None, None, None).await?;
-    let _ = build_report; // re-export silencer for unused-import lint
-    print_eval_report(&report);
-
+    let report_json = serde_json::to_string_pretty(&report).context("serialising eval report")?;
     let report_out = cli
         .eval_report_out
         .clone()
         .unwrap_or_else(|| fixture.with_extension("last.json"));
-    if let Ok(json) = serde_json::to_string_pretty(&report)
-        && let Err(e) = ensure_parent_dir(&report_out)
-            .and_then(|()| std::fs::write(&report_out, json).map_err(Into::into))
+    if let Err(e) = ensure_parent_dir(&report_out)
+        .and_then(|()| std::fs::write(&report_out, &report_json).map_err(Into::into))
     {
-        tracing::warn!(
-            "failed to write eval report to {}: {}",
-            report_out.display(),
-            e
+        eprintln!(
+            "[gaviero-eval] failed to write the report to {}: {e}",
+            report_out.display()
         );
     }
 
-    let baseline_path = fixture.with_extension("baseline.json");
     if cli.eval_update_baseline {
-        if let Ok(json) = serde_json::to_string_pretty(&report) {
-            std::fs::write(&baseline_path, json)
-                .with_context(|| format!("writing baseline to {}", baseline_path.display()))?;
-            eprintln!(
-                "[gaviero-eval] baseline updated at {}",
-                baseline_path.display()
-            );
-        }
+        std::fs::write(&baseline_path, &report_json)
+            .with_context(|| format!("writing baseline to {}", baseline_path.display()))?;
+        eprintln!(
+            "[gaviero-eval] baseline updated at {}",
+            baseline_path.display()
+        );
         return Ok(());
     }
 
-    if !baseline_path.exists() {
+    let Some(baseline) = baseline else {
         let msg = format!(
             "no baseline at {}; pass --eval-update-baseline to create one, or \
              --eval-allow-missing-baseline to skip the gate for this run.",
@@ -2253,25 +2133,74 @@ async fn run_eval_smoke_test(
             return Ok(());
         }
         anyhow::bail!("{msg}");
+    };
+    let failures = eval_gate_failures(&baseline, &report, cli.eval_tolerance);
+    if !failures.is_empty() {
+        anyhow::bail!("eval regression: {}", failures.join("; "));
     }
-
-    let baseline_json = std::fs::read_to_string(&baseline_path)
-        .with_context(|| format!("reading baseline {}", baseline_path.display()))?;
-    let baseline: EvalReport = serde_json::from_str(&baseline_json)
-        .with_context(|| format!("parsing baseline {}", baseline_path.display()))?;
-    let drop = worst_recall5_drop(&baseline, &report);
     eprintln!(
-        "[gaviero-eval] worst recall@5 drop vs baseline: {:.3} (tolerance {:.3})",
-        drop, cli.eval_tolerance
+        "[gaviero-eval] within tolerance {:.3} of {}",
+        cli.eval_tolerance,
+        baseline_path.display()
     );
-    if drop > cli.eval_tolerance {
-        anyhow::bail!(
-            "eval regression: recall@5 dropped by {:.3} (tolerance {:.3})",
-            drop,
-            cli.eval_tolerance
-        );
-    }
     Ok(())
+}
+
+/// Why `current` fails the `--eval-fixture` gate against `baseline`
+/// (empty = pass).
+fn eval_gate_failures(
+    baseline: &gaviero_core::memory::eval::EvalReport,
+    current: &gaviero_core::memory::eval::EvalReport,
+    tolerance: f32,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, base, now) in [
+        ("nDCG@5", baseline.ndcg_at_5, current.ndcg_at_5),
+        ("P@5", baseline.precision_at_5, current.precision_at_5),
+    ] {
+        if base - now > tolerance {
+            out.push(format!(
+                "{name} dropped {:.3} ({base:.3} → {now:.3}, tolerance {tolerance:.3})",
+                base - now
+            ));
+        }
+    }
+    if current.forbid_hit_rate > baseline.forbid_hit_rate + 1e-6 {
+        out.push(format!(
+            "forbid_hit_rate rose {:.3} → {:.3}",
+            baseline.forbid_hit_rate, current.forbid_hit_rate
+        ));
+    }
+    out
+}
+
+fn print_eval_report(
+    r: &gaviero_core::memory::eval::EvalReport,
+    baseline: Option<&gaviero_core::memory::eval::EvalReport>,
+) {
+    type Metric = fn(&gaviero_core::memory::eval::EvalReport) -> f32;
+    println!("─── Retrieval eval (chat path) ───────────────────────");
+    println!("total cases      : {}", r.total);
+    let metrics: [(&str, Metric); 8] = [
+        ("ndcg@5", |r| r.ndcg_at_5),
+        ("ndcg@10", |r| r.ndcg_at_10),
+        ("p@5", |r| r.precision_at_5),
+        ("p@10", |r| r.precision_at_10),
+        ("under_retrieval", |r| r.under_retrieval),
+        ("over_retrieval", |r| r.over_retrieval),
+        ("forbid_hit_rate", |r| r.forbid_hit_rate),
+        ("blast_leakage", |r| r.blast_leakage),
+    ];
+    for (name, get) in metrics {
+        let now = get(r);
+        match baseline.map(get) {
+            Some(base) => println!(
+                "{name:<16} : {now:.3}  (baseline {base:.3}, Δ {:+.3})",
+                now - base
+            ),
+            None => println!("{name:<16} : {now:.3}"),
+        }
+    }
 }
 
 /// Resolve `memory.embedder.model` from the workspace settings cascade.
@@ -2311,821 +2240,6 @@ async fn open_eval_store(
     .with_context(|| format!("init memory ({context})"))?
 }
 
-/// Tier T2 corpus seeding. Walks every `GoldRef::File` entry in
-/// `fixture`'s `gold_must` set and writes one Record memory per file
-/// at repo scope. Memory content format:
-///
-/// ```text
-/// File <repo-relative path>
-/// <leading rustdoc, truncated to doc_chars>
-/// Symbols: name1, name2, ...
-/// ```
-///
-/// The substring-rich content lets corpus `gold_must` File / Symbol
-/// refs actually match the seeded rows when retrieval scores them by
-/// content (which is how the metric helpers in memory::eval work).
-///
-/// Idempotent: re-running dedupes against existing rows via the
-/// writer task's normal store_with_options dedup path.
-async fn run_seed_corpus_from_paths(
-    repo: &std::path::Path,
-    fixture: &std::path::Path,
-    doc_chars: usize,
-    embedder_name: Option<&str>,
-) -> Result<()> {
-    use gaviero_core::memory::eval::{GoldRef, load_fixture};
-    use gaviero_core::memory::scope::WriteScope;
-    use gaviero_core::memory::writer::WriterMessage;
-    use gaviero_core::repo_map::builder::extract_symbols;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
-
-    let cases = load_fixture(fixture).context("loading eval fixture")?;
-    if cases.is_empty() {
-        eprintln!(
-            "[gaviero-seed] fixture {} has 0 cases; nothing to seed.",
-            fixture.display()
-        );
-        return Ok(());
-    }
-
-    // Collect the set of file paths from every case's gold_must File
-    // entries. Dedupe so a path referenced by N cases yields one row.
-    let mut paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for case in &cases {
-        for r in &case.gold_must {
-            if let GoldRef::File(p) = r
-                && !p.ends_with('/')
-            {
-                paths.insert(p.clone());
-            }
-        }
-    }
-    eprintln!(
-        "[gaviero-seed] fixture {}: {} cases → {} unique gold_must File paths",
-        fixture.display(),
-        cases.len(),
-        paths.len()
-    );
-    if paths.is_empty() {
-        eprintln!("[gaviero-seed] no File gold refs to seed; exiting.");
-        return Ok(());
-    }
-
-    // Aggregate counter observer: per-write timing is not interesting,
-    // but we want totals for the end-of-run summary because the
-    // fire-and-forget enqueue path doesn't return per-call ack.
-    #[derive(Default)]
-    struct SeedCounters {
-        enqueued: AtomicUsize,
-        committed: AtomicUsize,
-        failed: AtomicUsize,
-        last_failure: Mutex<Option<String>>,
-    }
-    impl gaviero_core::memory::MemoryObserver for SeedCounters {
-        fn on_write_enqueued(&self, _kind: &str) {
-            self.enqueued.fetch_add(1, Ordering::Relaxed);
-        }
-        fn on_write_committed(&self, _kind: &str, _result: &gaviero_core::memory::WriteResult) {
-            self.committed.fetch_add(1, Ordering::Relaxed);
-        }
-        fn on_write_failed(&self, kind: &str, error: &str) {
-            self.failed.fetch_add(1, Ordering::Relaxed);
-            let mut g = self.last_failure.lock().unwrap();
-            *g = Some(format!("{kind}: {error}"));
-        }
-    }
-    let counters = std::sync::Arc::new(SeedCounters::default());
-
-    let repo_buf = repo.to_path_buf();
-    let embedder_for_seed = embedder_name.map(str::to_string);
-    let observer: std::sync::Arc<dyn gaviero_core::memory::MemoryObserver> = counters.clone();
-    let services = tokio::task::spawn_blocking({
-        let repo_buf = repo_buf.clone();
-        move || -> anyhow::Result<std::sync::Arc<gaviero_core::memory::MemoryServices>> {
-            let workspace = gaviero_core::workspace::Workspace::single_folder(repo_buf.clone());
-            let opts = gaviero_core::memory::ServicesOpts {
-                embedder_name: embedder_for_seed,
-                llm: None,
-                observer: Some(observer),
-                manifest_observer: None,
-            };
-            gaviero_core::memory::MemoryServices::open(&repo_buf, &workspace, opts)
-        }
-    })
-    .await
-    .context("init MemoryServices (seed-corpus)")??;
-
-    let scope = WriteScope::Repo {
-        repo_id: gaviero_core::memory::hash_path(repo),
-    };
-
-    let mut enqueued_local = 0usize;
-    let mut skipped_missing = 0usize;
-    let mut skipped_unsupported = 0usize;
-
-    for rel_path in &paths {
-        let abs = repo.join(rel_path);
-        if !abs.exists() {
-            eprintln!("[gaviero-seed]   ⨯ missing on disk: {rel_path}");
-            skipped_missing += 1;
-            continue;
-        }
-        let source = match std::fs::read_to_string(&abs) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("[gaviero-seed]   ⨯ unreadable {rel_path}: {e}");
-                skipped_missing += 1;
-                continue;
-            }
-        };
-        let ext = abs.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if ext.is_empty() {
-            skipped_unsupported += 1;
-            continue;
-        }
-
-        let leading_doc = extract_leading_doc(&source, doc_chars);
-        let symbols = extract_symbols(ext, &source);
-        let symbol_names: Vec<String> = symbols.iter().map(|s| s.name.clone()).collect();
-
-        let mut content = String::new();
-        content.push_str(&format!("File {rel_path}\n"));
-        if !leading_doc.is_empty() {
-            content.push_str(&leading_doc);
-            content.push('\n');
-        }
-        if !symbol_names.is_empty() {
-            content.push_str("Symbols: ");
-            content.push_str(&symbol_names.join(", "));
-            content.push('\n');
-        }
-
-        // Fire-and-forget. ack: None → no per-call timeout. The
-        // writer task processes each message at its own pace; we
-        // drain after the loop. ONNX embedding can take 100ms+ per
-        // message on a cold model and the legacy `user_remember_scoped`
-        // path's 500ms ack timeout cannot accommodate that under
-        // back-pressure, so we route through the raw enqueue API.
-        let msg = WriterMessage::UserRemember {
-            namespace: "user_remember".into(),
-            key: "user_remember".into(),
-            content,
-            metadata: None,
-            scope: Some(scope.clone()),
-            ack: None,
-        };
-        if let Err(e) = services.writer.enqueue(msg) {
-            eprintln!("[gaviero-seed]   ⨯ enqueue failed for {rel_path}: {e}");
-            continue;
-        }
-        enqueued_local += 1;
-    }
-
-    eprintln!("[gaviero-seed] enqueued {enqueued_local} writes; draining writer task…");
-
-    // Drain: loop until queue_depth == 0 AND committed+failed >= enqueued.
-    let drain_timeout = Duration::from_secs(120);
-    let deadline = Instant::now() + drain_timeout;
-    loop {
-        let depth = services.writer.queue_depth();
-        let enq = counters.enqueued.load(Ordering::Relaxed);
-        let com = counters.committed.load(Ordering::Relaxed);
-        let fail = counters.failed.load(Ordering::Relaxed);
-        if depth == 0 && com + fail >= enq {
-            break;
-        }
-        if Instant::now() >= deadline {
-            anyhow::bail!(
-                "[gaviero-seed] drain timeout: depth={depth} enq={enq} com={com} fail={fail}"
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
-    let enq = counters.enqueued.load(Ordering::Relaxed);
-    let com = counters.committed.load(Ordering::Relaxed);
-    let fail = counters.failed.load(Ordering::Relaxed);
-    let last_fail = counters.last_failure.lock().unwrap().clone();
-    eprintln!("[gaviero-seed] done.");
-    eprintln!(
-        "  enqueued={enq}  committed={com}  failed={fail}  \
-         skipped_missing={skipped_missing}  skipped_unsupported={skipped_unsupported}"
-    );
-    if let Some(msg) = last_fail {
-        eprintln!("  last_failure={msg}");
-    }
-    if com == 0 && fail == 0 {
-        eprintln!("  (note: no commits and no failures — observer wiring likely broken)");
-    }
-    Ok(())
-}
-
-/// Extract the leading `//!` rustdoc block from a Rust source file,
-/// or an equivalent `///`-prefixed first comment for non-Rust files
-/// where the convention applies. Returns up to `max_chars` characters.
-fn extract_leading_doc(source: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    for line in source.lines() {
-        let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("//!") {
-            out.push_str(rest.trim_start());
-            out.push(' ');
-        } else if let Some(rest) = trimmed.strip_prefix("///") {
-            out.push_str(rest.trim_start());
-            out.push(' ');
-        } else if trimmed.is_empty() && out.is_empty() {
-            // Skip blank header lines before doc starts.
-            continue;
-        } else {
-            break;
-        }
-        if out.len() >= max_chars {
-            break;
-        }
-    }
-    if out.len() > max_chars {
-        out.truncate(max_chars);
-    }
-    out.trim().to_string()
-}
-
-/// Tier T1 / T1.3: scope-matrix runner. Loads `fixture`, runs each
-/// case against the live store at every scope in `scopes_csv`, and
-/// prints a table with Recall / Precision / NDCG / blast metrics so
-/// the dev can see whether narrowing scope improves Precision@K.
-async fn run_eval_scope_matrix(
-    repo: &std::path::Path,
-    fixture: &std::path::Path,
-    scopes_csv: &str,
-) -> Result<()> {
-    use gaviero_core::memory::MemoryScope;
-    use gaviero_core::memory::eval::{load_fixture, run_scope_matrix};
-    use gaviero_core::memory::hash_path;
-
-    let cases = load_fixture(fixture).context("loading eval fixture")?;
-    if cases.is_empty() {
-        eprintln!(
-            "[gaviero-eval] fixture {} has 0 cases; nothing to score.",
-            fixture.display()
-        );
-        return Ok(());
-    }
-    let scopes: Vec<String> = scopes_csv
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if scopes.is_empty() {
-        anyhow::bail!("--eval-scope-matrix-scopes resolved to empty list");
-    }
-
-    let store = open_eval_store(repo, "scope matrix").await?;
-    let _ = hash_path(repo);
-    let scope_ctx = MemoryScope::from_context(repo, Some(repo), None, None);
-    let results = run_scope_matrix(&store, &scope_ctx, &cases, &scopes, None, None, None).await?;
-    print_scope_matrix(&scopes, &results);
-    Ok(())
-}
-
-fn print_scope_matrix(
-    scopes: &[String],
-    results: &[(String, gaviero_core::memory::eval::EvalReport)],
-) {
-    println!("─── T1.3 scope matrix ─────────────────────────────────────");
-    println!("scopes probed: {}", scopes.join(", "));
-    // `r@5` (legacy) keys on `expected_memory_id` and is N/A for gold-set
-    // corpora. `1-under` is its gold-set equivalent: 1 - mean(|G_must \ R| / |G_must|).
-    println!(
-        "{:<10}  {:>5}  {:>6}  {:>6}  {:>6}  {:>6}  {:>6}  {:>6}  {:>6}  {:>6}  {:>6}",
-        "scope", "n", "r@5", "1-under", "p@5", "p@10", "ndcg5", "ndcg10", "leak", "over", "forbid"
-    );
-    for (label, r) in results {
-        let gold_recall = (1.0 - r.under_retrieval).clamp(0.0, 1.0);
-        println!(
-            "{:<10}  {:>5}  {:>6.3}  {:>6.3}  {:>6.3}  {:>6.3}  {:>6.3}  {:>6.3}  {:>6.3}  {:>6.3}  {:>6.3}",
-            label,
-            r.total,
-            r.recall_at_5,
-            gold_recall,
-            r.precision_at_5,
-            r.precision_at_10,
-            r.ndcg_at_5,
-            r.ndcg_at_10,
-            r.blast_leakage,
-            r.over_retrieval,
-            r.forbid_hit_rate,
-        );
-    }
-}
-
-/// Tier B / T0: replay the fixture against persisted manifests. No
-/// embedder, no reranker, no LLM — opens the store with a no-op
-/// embedder choice (we only read `injection_manifests`).
-async fn run_eval_from_manifests(
-    repo: &std::path::Path,
-    fixture: &std::path::Path,
-    n: usize,
-) -> Result<()> {
-    use gaviero_core::memory::eval::{load_fixture, run_from_manifests};
-    let cases = load_fixture(fixture).context("loading eval fixture")?;
-    if cases.is_empty() {
-        anyhow::bail!("eval fixture {} contained no cases", fixture.display());
-    }
-    let store = open_eval_store(repo, "eval rescore").await?;
-    let report = run_from_manifests(&store, &cases, n).await?;
-    print_eval_report(&report);
-    Ok(())
-}
-
-/// Backup `.gaviero/memory.db` (+ WAL/SHM sidecars) before a destructive
-/// eval arm. Restored by [`restore_memory_db`].
-struct MemoryDbBackup {
-    db: Option<Vec<u8>>,
-    wal: Option<Vec<u8>>,
-    shm: Option<Vec<u8>>,
-}
-
-fn backup_memory_db(repo: &std::path::Path) -> Result<MemoryDbBackup> {
-    let dir = repo.join(".gaviero");
-    let read = |name: &str| -> Result<Option<Vec<u8>>> {
-        let p = dir.join(name);
-        if p.exists() {
-            Ok(Some(
-                std::fs::read(&p).with_context(|| format!("reading {}", p.display()))?,
-            ))
-        } else {
-            Ok(None)
-        }
-    };
-    Ok(MemoryDbBackup {
-        db: read("memory.db")?,
-        wal: read("memory.db-wal")?,
-        shm: read("memory.db-shm")?,
-    })
-}
-
-fn remove_memory_db(repo: &std::path::Path) -> Result<()> {
-    let dir = repo.join(".gaviero");
-    for name in ["memory.db", "memory.db-wal", "memory.db-shm"] {
-        let p = dir.join(name);
-        if !p.exists() {
-            continue;
-        }
-        // Windows: the previous ablation arm's writer task / store
-        // connection tears down asynchronously after its owning Arc
-        // drops, and unlinking a still-open file is a sharing violation
-        // here (unlike Unix). Retry briefly so the per-arm fresh-DB
-        // reset doesn't race a teardown that completes within ms.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            match std::fs::remove_file(&p) {
-                Ok(()) => break,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                Err(_) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                Err(e) => {
-                    return Err(e).with_context(|| format!("removing {}", p.display()));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn restore_memory_db(repo: &std::path::Path, backup: &MemoryDbBackup) -> Result<()> {
-    remove_memory_db(repo)?;
-    let dir = repo.join(".gaviero");
-    std::fs::create_dir_all(&dir)?;
-    let write = |name: &str, bytes: &Option<Vec<u8>>| -> Result<()> {
-        if let Some(b) = bytes {
-            std::fs::write(dir.join(name), b).with_context(|| format!("restoring {name}"))?;
-        }
-        Ok(())
-    };
-    write("memory.db", &backup.db)?;
-    write("memory.db-wal", &backup.wal)?;
-    write("memory.db-shm", &backup.shm)?;
-    Ok(())
-}
-
-/// One arm of the embedder ablation (S3.1): `(resolve-name, display
-/// label, recall/ranking report, (p50, p95, mean) embed latency ms)`.
-type EmbedderArm = (
-    String,
-    String,
-    gaviero_core::memory::eval::EvalReport,
-    (f64, f64, f64),
-);
-
-/// KB-efficiency S1.1 / B1g + S3.1 / PR-4: compare `nomic` (incumbent),
-/// `gte-modernbert`, and `jina-code` on the gold-set fixture with a
-/// seeded corpus per arm (fair vector space). Reports per-arm recall /
-/// ranking metrics (Δ vs the `nomic` incumbent) **and** per-arm CPU
-/// embed latency (p50/p95/mean ms/query), since PR-4's flip gate is
-/// "code-recall + CPU-latency vs incumbent".
-async fn run_eval_embedder_ablation(
-    repo: &std::path::Path,
-    fixture: &std::path::Path,
-) -> Result<()> {
-    use gaviero_core::memory::eval::{EvalReport, load_fixture, run_scope_matrix};
-    use gaviero_core::memory::{
-        MemoryScope, Reranker, build_reranker, hash_path, init_workspace_with_embedder_name,
-    };
-
-    // Incumbent first; Δ columns are computed against `arms[0]` (`nomic`).
-    // Each entry is (resolve-name, short display label).
-    const ARMS: &[(&str, &str)] = &[
-        ("nomic", "nomic"),
-        ("gte-modernbert", "gte-mbert"),
-        ("jina-code", "jina-code"),
-    ];
-
-    let cases = load_fixture(fixture).context("loading eval fixture")?;
-    if cases.is_empty() {
-        anyhow::bail!("eval fixture {} contained no cases", fixture.display());
-    }
-    let query_texts: Vec<String> = cases.iter().map(|c| c.query.clone()).collect();
-
-    eprintln!(
-        "[gaviero-eval] backing up {} before embedder ablation…",
-        repo.join(".gaviero/memory.db").display()
-    );
-    let backup = backup_memory_db(repo)?;
-
-    let mut workspace = gaviero_core::workspace::Workspace::single_folder(repo.to_path_buf());
-    workspace.ensure_settings();
-    let workspace_root = repo.to_path_buf();
-    let retrieval_cfg = workspace.resolve_retrieval_config(Some(&workspace_root));
-    let mut rerank_cfg = workspace.resolve_rerank_config(Some(&workspace_root));
-    rerank_cfg.enabled = true;
-
-    let reranker_arc: Option<std::sync::Arc<dyn Reranker>> = {
-        let model_name = workspace
-            .resolve_setting(
-                gaviero_core::workspace::settings::MEMORY_RERANKER_MODEL,
-                Some(&workspace_root),
-            )
-            .as_str()
-            .map(|s| s.to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "minilm".to_string());
-        let threads = rerank_cfg.threads;
-        eprintln!("[gaviero-eval] loading reranker `{model_name}` for embedder ablation…");
-
-        tokio::task::spawn_blocking(move || build_reranker(&model_name, threads))
-            .await
-            .context("loading reranker (embedder ablation)")??
-    };
-    if let Some(ref rr) = reranker_arc
-        && let Err(e) = rr.warmup().await
-    {
-        tracing::warn!(target: "memory_rerank", error = %e, "rerank warmup failed");
-    }
-
-    let scope_ctx = MemoryScope {
-        global_db: PathBuf::new(),
-        workspace_db: PathBuf::new(),
-        repo_db: None,
-        workspace_id: hash_path(repo),
-        repo_id: Some(hash_path(repo)),
-        module_path: None,
-        run_id: None,
-    };
-
-    // (resolve-name, label, recall/ranking report, (p50, p95, mean) ms)
-    let mut arms: Vec<EmbedderArm> = Vec::new();
-    for &(resolve_name, label) in ARMS {
-        eprintln!("[gaviero-eval] embedder arm `{label}` ({resolve_name}): fresh db + seed…");
-        // A failed arm (typically: its model can't be downloaded right
-        // now) skips loudly instead of aborting the whole ablation —
-        // partial cross-arm data beats none, and the verdict block
-        // below already reports an absent arm explicitly.
-        let arm_result: Result<EmbedderArm> = async {
-            remove_memory_db(repo)?;
-            run_seed_corpus_from_paths(repo, fixture, 480, Some(resolve_name)).await?;
-
-            let store = tokio::task::spawn_blocking({
-                let repo = repo.to_path_buf();
-                let model = resolve_name.to_string();
-                move || init_workspace_with_embedder_name(&repo, &model)
-            })
-            .await
-            .with_context(|| format!("init memory (embedder ablation, {resolve_name})"))??;
-
-            let matrix = run_scope_matrix(
-                &store,
-                &scope_ctx,
-                &cases,
-                &["run".to_string()],
-                Some(&retrieval_cfg),
-                reranker_arc.as_deref(),
-                Some(&rerank_cfg),
-            )
-            .await?;
-            let report = matrix
-                .into_iter()
-                .next()
-                .map(|(_, r)| r)
-                .context("scope matrix returned no rows")?;
-
-            // CPU embed-latency probe: a separate, bare embedder load so the
-            // timing is pure embed cost (no retrieval / rerank noise).
-            let latency = measure_embed_latency(resolve_name, &query_texts).await?;
-
-            Ok((resolve_name.to_string(), label.to_string(), report, latency))
-        }
-        .await;
-        match arm_result {
-            Ok(arm) => arms.push(arm),
-            Err(e) => eprintln!(
-                "[gaviero-eval] arm `{label}` ({resolve_name}) FAILED and is skipped: {e:#} \
-                 — rerun the ablation once its model is downloadable."
-            ),
-        }
-    }
-
-    eprintln!("[gaviero-eval] restoring workspace memory.db…");
-    restore_memory_db(repo, &backup)?;
-    if arms.is_empty() {
-        anyhow::bail!("embedder ablation: every arm failed — nothing to report");
-    }
-
-    println!("─── Embedder ablation (B1g / S1.1 + S3.1 / PR-4) ───────");
-    println!("fixture     : {}", fixture.display());
-    println!("scope       : run (seeded gold_must File corpus per arm)");
-    println!("cases       : {}", cases.len());
-    println!(
-        "reranker    : {} ({})",
-        if reranker_arc.is_some() { "on" } else { "off" },
-        workspace
-            .resolve_setting(
-                gaviero_core::workspace::settings::MEMORY_RERANKER_MODEL,
-                Some(&workspace_root),
-            )
-            .as_str()
-            .unwrap_or("minilm")
-    );
-
-    // ── recall / ranking (Δ vs the incumbent `arms[0]`) ──
-    println!("\nrecall / ranking (Δ vs incumbent `{}`):", arms[0].0);
-    print!("{:13}", "metric");
-    for (_, label, _, _) in &arms {
-        print!("  {label:>18}");
-    }
-    println!();
-    let row = |name: &str, get: fn(&EvalReport) -> f32| {
-        print!("{name:13}");
-        let base = get(&arms[0].2);
-        for (i, (_, _, r, _)) in arms.iter().enumerate() {
-            let v = get(r);
-            if i == 0 {
-                print!("  {v:>18.3}");
-            } else {
-                print!("  {:>9.3} ({:+.3})", v, v - base);
-            }
-        }
-        println!();
-    };
-    row("precision@5", |r| r.precision_at_5);
-    row("precision@10", |r| r.precision_at_10);
-    row("ndcg@5", |r| r.ndcg_at_5);
-    row("ndcg@10", |r| r.ndcg_at_10);
-    row("blast_leak", |r| r.blast_leakage);
-    row("over_ret", |r| r.over_retrieval);
-    // under_ret = fraction of gold_must MISSED — disambiguates a low
-    // over_ret (tight-and-complete vs tight-but-dropping-gold).
-    row("under_ret", |r| r.under_retrieval);
-
-    // ── CPU embed latency ──
-    println!(
-        "\nCPU embed latency (ms/query over {} fixture queries, intra_threads=1):",
-        query_texts.len()
-    );
-    println!("{:13}  {:>8}  {:>8}  {:>8}", "arm", "p50", "p95", "mean");
-    for (_, label, _, (p50, p95, mean)) in &arms {
-        println!("{label:13}  {p50:>8.1}  {p95:>8.1}  {mean:>8.1}");
-    }
-
-    // ── verdict: jina-code vs the `nomic` incumbent ──
-    let incumbent = &arms[0].2;
-    if let Some((_, _, jina, jlat)) = arms.iter().find(|(n, _, _, _)| n == "jina-code") {
-        let ndcg5_d = jina.ndcg_at_5 - incumbent.ndcg_at_5;
-        let p5_d = jina.precision_at_5 - incumbent.precision_at_5;
-        println!(
-            "\nverdict     : jina-code vs nomic — ndcg@5 Δ = {:+.3}, precision@5 Δ = {:+.3}, \
-             p50 latency = {:.1} ms/query",
-            ndcg5_d, p5_d, jlat.0
-        );
-        println!(
-            "PR-4 gate   : embedder-flip authority. Band (per-kind recall@5): ≥ +5 pt across \
-             all 4 kinds → flip; ≤ +1 pt or any-kind regression → no flip; between → widen \
-             the corpus. Latency tiebreak: if recall ≈, prefer the faster arm for symbol \
-             vectors (`repoMap.embedder.model`); memory may keep `nomic`."
-        );
-    } else {
-        println!("\nverdict     : jina-code arm absent — check the ARMS table.");
-    }
-    Ok(())
-}
-
-/// CPU embed-latency probe for the embedder ablation (S3.1). Builds the
-/// named embedder fresh and times `embed_query` over the fixture queries
-/// on CPU (`OnnxEmbedder` builds its session with `intra_threads = 1`).
-/// Returns `(p50, p95, mean)` in milliseconds.
-async fn measure_embed_latency(model: &str, queries: &[String]) -> Result<(f64, f64, f64)> {
-    let embedder = tokio::task::spawn_blocking({
-        let model = model.to_string();
-        move || gaviero_core::memory::build_embedder_by_name(&model)
-    })
-    .await
-    .with_context(|| format!("building embedder for latency probe ({model})"))??;
-
-    let mut samples_ms = Vec::with_capacity(queries.len());
-    for q in queries {
-        let started = std::time::Instant::now();
-        embedder
-            .embed_query(q)
-            .await
-            .with_context(|| format!("embed_query during latency probe ({model})"))?;
-        samples_ms.push(started.elapsed().as_secs_f64() * 1000.0);
-    }
-    Ok(percentiles_ms(samples_ms))
-}
-
-/// `(p50, p95, mean)` of a millisecond sample set; zeros on empty input.
-fn percentiles_ms(mut samples: Vec<f64>) -> (f64, f64, f64) {
-    if samples.is_empty() {
-        return (0.0, 0.0, 0.0);
-    }
-    samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let n = samples.len();
-    let pct = |q: f64| -> f64 {
-        let idx = ((q * n as f64).ceil() as usize)
-            .saturating_sub(1)
-            .min(n - 1);
-        samples[idx]
-    };
-    let mean = samples.iter().sum::<f64>() / n as f64;
-    (pct(0.5), pct(0.95), mean)
-}
-
-/// Tier B / B2f: rerank ablation. Runs the fixture twice — once with
-/// the reranker enabled, once without — and prints recall@K / MRR
-/// deltas so the dev can decide whether to flip
-/// `memory.reranker.enabled = true`.
-///
-/// On `build_reranker` failure (no model file, network unavailable),
-/// the ablation aborts with a clear message — the off-mode alone is
-/// just `--eval-fixture` without this flag, so we don't double-run.
-async fn run_eval_rerank_ablation(repo: &std::path::Path, fixture: &std::path::Path) -> Result<()> {
-    use gaviero_core::memory::eval::{load_fixture, run_live};
-    use gaviero_core::memory::{MemoryScope, Reranker, RetrievalConfig, build_reranker, hash_path};
-
-    let cases = load_fixture(fixture).context("loading eval fixture")?;
-    if cases.is_empty() {
-        anyhow::bail!("eval fixture {} contained no cases", fixture.display());
-    }
-
-    let store = open_eval_store(repo, "rerank ablation").await?;
-
-    let mut workspace = gaviero_core::workspace::Workspace::single_folder(repo.to_path_buf());
-    workspace.ensure_settings();
-    let workspace_root = repo.to_path_buf();
-    // Drive the ON-mode config from settings (model / pool_size / threads /
-    // blend) so the temp-repo settings.json can sweep configurations; only
-    // `enabled` is forced on.
-    let mut rerank_cfg = workspace.resolve_rerank_config(Some(&workspace_root));
-    rerank_cfg.enabled = true;
-    let model_name = workspace
-        .resolve_setting(
-            gaviero_core::workspace::settings::MEMORY_RERANKER_MODEL,
-            Some(&workspace_root),
-        )
-        .as_str()
-        .map(|s| s.to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "gte-reranker-modernbert-base-int8".to_string());
-
-    eprintln!(
-        "[gaviero-eval] loading reranker `{model_name}` (pool={}, threads={})…",
-        rerank_cfg.pool_size, rerank_cfg.threads
-    );
-    let threads = rerank_cfg.threads;
-    let reranker = tokio::task::spawn_blocking({
-        let model = model_name.clone();
-        move || build_reranker(&model, threads)
-    })
-    .await
-    .context("loading reranker (ablation)")??;
-    let Some(rr) = reranker else {
-        anyhow::bail!(
-            "rerank model `{model_name}` resolved to none — set \
-             `memory.reranker.model` to a known reranker (e.g. \
-             gte-reranker-modernbert-int8) or download the model file first."
-        );
-    };
-    let rr_arc: std::sync::Arc<dyn Reranker> = rr;
-    if let Err(e) = rr_arc.warmup().await {
-        tracing::warn!(target: "memory_rerank", error = %e, "rerank warmup failed");
-    }
-
-    let scope_ctx = MemoryScope {
-        global_db: PathBuf::new(),
-        workspace_db: PathBuf::new(),
-        repo_db: None,
-        workspace_id: hash_path(repo),
-        repo_id: Some(hash_path(repo)),
-        module_path: None,
-        run_id: None,
-    };
-    let retrieval_cfg = RetrievalConfig::default();
-
-    eprintln!("[gaviero-eval] running OFF-mode (composite-only)…");
-    let off = run_live(&store, &scope_ctx, &cases, Some(&retrieval_cfg), None, None).await?;
-    eprintln!("[gaviero-eval] running ON-mode (rerank enabled)…");
-    let on = run_live(
-        &store,
-        &scope_ctx,
-        &cases,
-        Some(&retrieval_cfg),
-        Some(rr_arc.as_ref()),
-        Some(&rerank_cfg),
-    )
-    .await?;
-
-    println!("─── Rerank ablation (B2f) ────────────────────────────");
-    println!("model       : {model_name}");
-    println!(
-        "pool/threads: {} / {} (0=auto)",
-        rerank_cfg.pool_size, rerank_cfg.threads
-    );
-    println!("cases       : {}", cases.len());
-    println!("             {:>10}  {:>10}  {:>10}", "off", "on", "Δ");
-    let row = |label: &str, a: f32, b: f32| {
-        println!("{:11}  {:>10.3}  {:>10.3}  {:>+10.3}", label, a, b, b - a);
-    };
-    row("recall@1", off.recall_at_1, on.recall_at_1);
-    row("recall@5", off.recall_at_5, on.recall_at_5);
-    row("recall@10", off.recall_at_10, on.recall_at_10);
-    row("MRR", off.mrr, on.mrr);
-    // Gold-set (T1.3) metrics: these are the ones that move on a
-    // gold-set fixture like `code_prompts.jsonl`, where every case
-    // expresses ground truth via `gold_must`/`gold_neutral` and carries
-    // no `expected_memory_id` (so Recall@K / MRR above stay ~0).
-    row("precision@5", off.precision_at_5, on.precision_at_5);
-    row("precision@10", off.precision_at_10, on.precision_at_10);
-    row("ndcg@5", off.ndcg_at_5, on.ndcg_at_5);
-    row("ndcg@10", off.ndcg_at_10, on.ndcg_at_10);
-    row("blast_leak", off.blast_leakage, on.blast_leakage);
-    let r5_delta = on.recall_at_5 - off.recall_at_5;
-    let ndcg5_delta = on.ndcg_at_5 - off.ndcg_at_5;
-    println!(
-        "\nverdict     : recall@5 Δ = {:+.3}  |  ndcg@5 Δ = {:+.3}\n\
-         (legacy fixtures gate on recall@5; gold-set fixtures gate on \
-         ndcg@5 — B2 plan target ≥ +0.030)",
-        r5_delta, ndcg5_delta
-    );
-    Ok(())
-}
-
-fn print_eval_report(r: &gaviero_core::memory::eval::EvalReport) {
-    println!("─── Tier 1 retrieval eval ────────────────────────────");
-    println!("total cases : {}", r.total);
-    println!("recall@1    : {:.3}", r.recall_at_1);
-    println!("recall@5    : {:.3}", r.recall_at_5);
-    println!("recall@10   : {:.3}", r.recall_at_10);
-    println!("MRR         : {:.3}", r.mrr);
-    if !r.per_tag.is_empty() {
-        println!("per-tag recall@5:");
-        let mut tags: Vec<_> = r.per_tag.iter().collect();
-        tags.sort_by(|a, b| a.0.cmp(b.0));
-        for (tag, stats) in tags {
-            println!(
-                "  {:20} n={:3} r@5={:.3}",
-                tag, stats.total, stats.recall_at_5
-            );
-        }
-    }
-    let misses: Vec<_> = r.outcomes.iter().filter(|o| !o.hit_at(5)).collect();
-    if !misses.is_empty() {
-        println!("misses (rank > 5):");
-        for o in misses {
-            let rank = match o.rank {
-                Some(r) => format!("rank={}", r),
-                None => "absent".to_string(),
-            };
-            let expected = o
-                .expected_memory_id
-                .map(|id| id.to_string())
-                .unwrap_or_else(|| "<gold-set>".into());
-            println!("  {} expected={} {}", o.id, expected, rank);
-        }
-    }
-}
-
 fn parse_workspace_exclude_patterns(
     workspace: &gaviero_core::workspace::Workspace,
     root: Option<&std::path::Path>,
@@ -3150,7 +2264,9 @@ async fn run_eval_budget_sweep(
     cli: &Cli,
 ) -> Result<()> {
     use gaviero_core::memory::eval::{load_fixture, run_s13_budget_sweep};
-    use gaviero_core::memory::{MemoryScope, Reranker, build_reranker, hash_path};
+    use gaviero_core::memory::{
+        MemoryScope, Reranker, build_reranker, hash_path, repo_id_for_folder,
+    };
     use gaviero_core::repo_map::RepoMap;
 
     let cases = load_fixture(fixture).context("loading eval fixture")?;
@@ -3207,7 +2323,7 @@ async fn run_eval_budget_sweep(
         workspace_db: PathBuf::new(),
         repo_db: None,
         workspace_id: hash_path(repo),
-        repo_id: Some(hash_path(repo)),
+        repo_id: Some(repo_id_for_folder(repo)),
         module_path: None,
         run_id: None,
     };
@@ -3999,37 +3115,15 @@ async fn run_admin_command(cli: &Cli, ws: &state::Discovered) -> Result<()> {
         return bootstrap_eval_fixture(&repo, n, cli.eval_fixture.as_deref()).await;
     }
 
-    // ── Tier B / T0: Tier 1 retrieval smoke test ─────────────────
+    // ── Workspace-bound evals (a bare `--eval-fixture` runs the harness
+    // before workspace discovery, see `eval_harness_selected`) ──────
     if let Some(fixture_path) = cli.eval_fixture.clone() {
-        if let Some(n) = cli.eval_from_manifests {
-            return run_eval_from_manifests(&repo, &fixture_path, n).await;
-        }
-        if cli.eval_embedder_ablation {
-            return run_eval_embedder_ablation(&repo, &fixture_path).await;
-        }
-        if cli.eval_rerank_ablation {
-            return run_eval_rerank_ablation(&repo, &fixture_path).await;
-        }
-        if cli.seed_corpus_from_paths {
-            return run_seed_corpus_from_paths(
-                &repo,
-                &fixture_path,
-                cli.seed_corpus_doc_chars,
-                None,
-            )
-            .await;
-        }
-        if cli.eval_scope_matrix {
-            return run_eval_scope_matrix(&repo, &fixture_path, &cli.eval_scope_matrix_scopes)
-                .await;
-        }
         if cli.eval_budget_sweep {
             return run_eval_budget_sweep(&repo, &fixture_path, cli).await;
         }
         if cli.eval_anchor_ab {
             return run_eval_anchor_ab(&repo, &fixture_path, cli).await;
         }
-        return run_eval_smoke_test(&repo, &fixture_path, cli).await;
     }
 
     // ── Tier A / A2: headless `/remember` ────────────────────────
@@ -4053,8 +3147,8 @@ async fn run_admin_command(cli: &Cli, ws: &state::Discovered) -> Result<()> {
     if let Some(n) = cli.deletions_last {
         return run_deletions_last_cli(ws, n.max(1)).await;
     }
-    if let Some(audit_id) = cli.restore_id {
-        return run_restore_id_cli(ws, audit_id).await;
+    if let Some(audit_ref) = cli.restore_id.as_deref() {
+        return run_restore_id_cli(ws, audit_ref).await;
     }
     if let Some(window) = cli.restore_since.as_deref() {
         return run_restore_since_cli(ws, window).await;
@@ -4122,17 +3216,6 @@ async fn run_admin_command(cli: &Cli, ws: &state::Discovered) -> Result<()> {
             )
             .await;
         }
-    }
-
-    // ── Tier B / B6: per-scope utilization report ────────────────
-    if let Some(scope_level) = cli.utilization_scope {
-        return run_utilization_cli(
-            ws,
-            scope_level,
-            cli.utilization_top.max(1),
-            cli.utilization_asc,
-        )
-        .await;
     }
 
     // ── --graph: build/update the workspace code knowledge graph ──
@@ -4321,6 +3404,12 @@ async fn main() -> Result<()> {
     }
     if let Some(vendors) = &cli.mcp_unregister_user {
         return run_mcp_user_scope(false, vendors);
+    }
+
+    // Retrieval eval on temp stores: `--repo` is only the source root for
+    // the fixture's gold `File` paths.
+    if let Some(fixture) = eval_harness_selected(&cli) {
+        return run_eval_harness_cli(&cli, fixture, &repo).await;
     }
 
     // The workspace a TUI would open here. Admin commands require it; runs

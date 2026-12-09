@@ -97,7 +97,7 @@ A run shares memory with the TUI by default. The CLI searches the run root (`--r
 | Agent MCP configs at the run root | written for the run, restored at exit |
 | Run files (`.gaviero/worktrees`, `state`, `tmp`, `injected`) | under the run root, as usual |
 
-An isolated run refuses a folder another gaviero process serves: rewriting its agent configs would strand that process's agents. Close it, drop `--isolated`, or pass `--no-mcp`. Memory and admin commands (`--remember`, `--forget-*`, `--sleep`, `--consolidate-*`, `--graph`, `--eval-*`, `--manifest-*`, `--mcp-reach-probe`, …) always use the discovered workspace and fail when there is none. `--history` and `--mcp-stats` only read, so they fall back to the run root instead.
+An isolated run refuses a folder another gaviero process serves: rewriting its agent configs would strand that process's agents. Close it, drop `--isolated`, or pass `--no-mcp`. Memory and admin commands (`--remember`, `--forget-*`, `--sleep`, `--consolidate-*`, `--graph`, `--eval-budget-sweep` / `--eval-anchor-ab` / `--eval-bootstrap-from-manifests`, `--manifest-*`, `--mcp-reach-probe`, …) always use the discovered workspace and fail when there is none. A bare `--eval-fixture` runs on temp stores and needs none. `--history` and `--mcp-stats` only read, so they fall back to the run root instead.
 
 ## Configuration
 
@@ -305,12 +305,12 @@ Reads `.gaviero/history/turns.ndjson` of the discovered workspace (else the run 
 |---|---|---|
 | `--manifest-last` | `<n>` | Print N most recent retrieval manifests and exit |
 | `--manifest-turn` | `<id>` | Print manifest for a specific turn id |
-| `--deletions-last` | `<n>` | List N most recent soft-deletions |
-| `--restore-id` | `<id>` | Restore a soft-deleted memory by audit id |
+| `--deletions-last` | `<n>` | List the N most recent soft-deletions of every memory store, ids as `<store>/<id>` |
+| `--restore-id` | `<store>/<id>` | Restore a soft-deleted memory by audit id (a bare id works when only one store has it) |
 | `--consolidate-history` | `[n]` | List recent consolidator batches (default 10) and exit |
 | `--consolidate-rollback` | `<batch_id>` | Undo one consolidator batch through the writer |
-| `--restore-since` | `<when>` | Restore deletions newer than duration (`7 days`) |
-| `--forget-query` | `<text>` | Bulk-forget by fuzzy content match |
+| `--restore-since` | `<when>` | Restore deletions newer than duration (`7 days`), in every store |
+| `--forget-query` | `<text>` | Bulk-forget by fuzzy content match (every `--forget-*` covers every store) |
 | `--forget-scope` | `<path>` | Bulk-forget at a canonical scope path |
 | `--forget-type` | `<type>` | Bulk-forget by memory type |
 | `--forget-source` | `<source>` | Bulk-forget by write source |
@@ -321,25 +321,19 @@ Reads `.gaviero/history/turns.ndjson` of the discovered workspace (else the run 
 | `--redact-reason` | `<text>` | Required reason for `--forget-history-id` |
 | `--accept-c1-migration` | — | Accept C1 typed-stores schema migration |
 
-### Sleeptime, utilization, eval
+### Sleeptime, eval
 
 | Flag | Argument | Purpose |
 |---|---|---|
-| `--sleep` / `--sleep-dry-run` | — | Run or simulate sleeptime consolidation |
-| `--utilization-scope` | `<n>` | Report utilization at scope level (`0`=Global … `4`=Run) |
-| `--utilization-top` | `<n>` | Top/least N entries (default `20`) |
-| `--utilization-asc` | — | Sort ascending (least-utilized first) |
-| `--eval-fixture` | `<path>` | Retrieval smoke test; recall@K and MRR |
-| `--eval-tolerance` | `<f>` | Recall@5 regression tolerance (default `0.02`) |
+| `--sleep` / `--sleep-dry-run` | — | Run or simulate sleeptime consolidation (a live run also deletes injection manifests older than 90 days) |
+| `--eval-fixture` | `<path>` | Run the chat retrieval path (built-in settings, reranker included) on temp stores seeded from the fixture: one memory per gold `File` path, read under `--repo`, plus its `{"seed": …}` lines. Needs no workspace, touches no real memory DB. Prints nDCG@5 / P@5 / forbid hit rate |
+| `--eval-tolerance` | `<f>` | nDCG@5 / P@5 regression tolerance (default `0.02`) |
 | `--eval-report-out` | `<path>` | Write report (default `<fixture>.last.json`) |
-| `--eval-update-baseline` | — | Lock baseline to this run |
-| `--eval-rerank-ablation` | — | With/without reranker recall/MRR deltas |
-| `--eval-embedder-ablation` | — | `nomic` vs `gte-modernbert` ablation |
-| `--eval-scope-matrix` | — | Re-run fixture across scope hints |
-| `--eval-budget-sweep` | — | Sweep `maxItems` × `graphBudgetTokens` |
-| `--eval-anchor-ab` | — | Thin-anchor vs full-push A/B |
-| `--eval-from-manifests` | `<n>` | Rescore fixture against persisted manifests |
-| `--seed-corpus-from-paths` | — | Seed Record memory per `gold_must` file |
+| `--eval-update-baseline` | — | Lock `<fixture>.baseline.json` to this run |
+| `--eval-allow-missing-baseline` | — | No baseline is not an error |
+| `--eval-bootstrap-from-manifests` | `<n>` | Write a fixture from the workspace's N latest injection manifests |
+| `--eval-budget-sweep` | — | Sweep `maxItems` × `graphBudgetTokens` (workspace) |
+| `--eval-anchor-ab` | — | Thin-anchor vs full-push A/B (workspace) |
 
 **Output:** stdout = results; stderr = progress/logs. Exit `0` on success.
 

@@ -20,6 +20,7 @@
 //! `store/` subtree.
 
 use anyhow::{Context, Result, anyhow};
+use rusqlite::OptionalExtension;
 
 use super::MemoryStore;
 use crate::memory::deletions::{DeletedBy, DeletedRow};
@@ -58,12 +59,14 @@ pub enum ForgetFilter {
     BySource(MemorySource),
 }
 
-/// C2.3: result of a [`MemoryStore::bulk_forget`] invocation. The
-/// `candidates` vector lists the ids the filter matched (so the TUI
-/// can render a per-row preview); `kind_breakdown` and `scope_breakdown`
-/// power the confirmation prompt's at-a-glance counts.
+/// C2.3: result of a [`MemoryStore::bulk_forget`] invocation;
+/// `kind_breakdown` and `scope_breakdown` power the confirmation
+/// prompt's at-a-glance counts.
 #[derive(Debug, Clone, Default)]
 pub struct BulkForgetReport {
+    /// The ids the filter matched. After a forget across every store
+    /// ([`crate::memory::MemoryStores::bulk_forget_all`]) the ids of
+    /// different stores are mixed and may repeat: use it for counts only.
     pub candidates: Vec<i64>,
     pub kind_breakdown: std::collections::BTreeMap<String, usize>,
     pub scope_breakdown: std::collections::BTreeMap<String, usize>,
@@ -220,6 +223,41 @@ impl RawMemoryRow {
 // ── MemoryStore methods ────────────────────────────────────────
 
 impl MemoryStore {
+    /// Run triage: soft-delete (`DeletedBy::RunTriage`, restorable) each
+    /// of `ids` whose row belongs to `run_id` and is not history. Other
+    /// ids are skipped, and a row that fails to retire stays at run
+    /// scope. Returns the number retired.
+    pub async fn retire_run_memories(&self, run_id: &str, ids: &[i64]) -> Result<u64> {
+        let reason = format!("run {run_id} triage");
+        let mut retired = 0u64;
+        for &id in ids {
+            let owned = {
+                let conn = self.conn.lock().await;
+                conn.query_row(
+                    "SELECT 1 FROM memories
+                      WHERE id = ?1 AND run_id = ?2 AND memory_kind != 'history'",
+                    rusqlite::params![id, run_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some()
+            };
+            if !owned {
+                continue;
+            }
+            match self
+                .soft_delete_memory(id, DeletedBy::RunTriage, Some(&reason), None)
+                .await
+            {
+                Ok(_) => retired += 1,
+                Err(e) => {
+                    tracing::warn!(run_id, memory_id = id, error = %e, "run triage: row not retired");
+                }
+            }
+        }
+        Ok(retired)
+    }
+
     /// C2.1: soft-delete a memory by id. Captures the full row into
     /// the `deletions` audit table (with `deleted_by` and an optional
     /// `reason`), then hard-deletes the source row. The audit row is
@@ -403,8 +441,9 @@ impl MemoryStore {
 
     /// C2.1: hard-delete audit rows that have outlived their retention
     /// window. User-initiated deletions (panel + slash command +
-    /// merge) age out at `user_retention_days`; sleeptime-prune
-    /// expirations age out at the shorter `sleeptime_retention_days`.
+    /// merge) age out at `user_retention_days`; sleeptime-prune and
+    /// run-triage retirements age out at the shorter
+    /// `sleeptime_retention_days`.
     /// User-redactions share the user window so the actor + reason
     /// persist long enough for typical audit needs (per plan §C2).
     pub async fn prune_expired_deletions(
@@ -421,7 +460,7 @@ impl MemoryStore {
         )?;
         let sleep_n = conn.execute(
             "DELETE FROM deletions
-              WHERE deleted_by IN ('sleeptime_prune','sleeptime_history_leak')
+              WHERE deleted_by IN ('sleeptime_prune','sleeptime_history_leak','run_triage')
                 AND deleted_at < datetime('now', ?1)",
             rusqlite::params![format!("-{} days", sleeptime_retention_days)],
         )?;

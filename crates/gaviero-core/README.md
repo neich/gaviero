@@ -74,10 +74,8 @@ Reads `.gaviero/settings.json` (cascade documented in [gaviero-tui](../gaviero-t
 | `agent.model` | `claude:sonnet` | Default execution model spec |
 | `agent.ollamaBaseUrl` | `http://localhost:11434` | Ollama server URL |
 | `memory.embedder.model` | `nomic` | Embedder: `nomic`, `gte-modernbert`, `jina-code`, `e5-small-v2`, or `dual:<a>,<b>` |
-| `memory.retrieval.mode` | merged | `merged` (multi-scope RRF) or `cascade` (legacy) |
+| `memory.chatInjection.minRerankScore` | `0` | Lowest reranker score a memory needs to be injected into a chat automatically; raise it for fewer, `-100` turns the cutoff off. `memory_search` is not affected |
 | `memory.reranker.enabled` | `true` | Cross-encoder reranker |
-| `memory.telemetry.enabled` | `true` | Records whether injected memories were echoed in the reply (B6) |
-| `memory.telemetry.trustAdjustEnabled` | `false` | Lets sleeptime adjust memory trust from that telemetry; each recorded verdict is used at most once |
 | `memory.sleeptime.enabled` | `true` | Background hygiene pass; does not auto-run until a first manual `gaviero-cli --sleep` (`memory.sleeptime.firstRunRequireConfirm`) |
 | `repoMap.symbolEnrichment.enabled` | `false` | Enables `symbol_search` / `symbol_doc` MCP tools |
 | `skills.extraRoots` | `[]` | Extra skill directories (`~` expanded); missing roots warn in the TUI |
@@ -120,7 +118,7 @@ Reads `.gaviero/settings.json` (cascade documented in [gaviero-tui](../gaviero-t
 | `agent_session/` | Per-provider sessions: `claude`, `codex_exec`, `codex_app_server`, `cursor`, `ollama`, `tool_agent` (`deepseek:`, `llamacpp:`), `agent_client_protocol` (`dsh:`, `agy:`), `registry` |
 | `swarm/` | Orchestration, tier routing, DAG execution, backends, verification, git merge |
 | `mcp/` | In-process MCP server (eleven tools: nine read-only incl. `memory_ping` and `symbol_refs` + write-adjacent `memory_flag` + interactive `ask_user_question`, listed only for a loopback-HTTP connection that names its conversation), config synthesis, stdio + loopback HTTP transport, reach probe |
-| `memory/` | Five-level scoped embeddings, RRF retrieval, consolidation, soft-delete |
+| `memory/` | Five-level scoped embeddings, vector retrieval, consolidation, soft-delete |
 | `write_gate/` | Diff review, hunk acceptance, scope enforcement |
 | `validation_gate/` | tree-sitter syntax, cargo compile, test verification |
 | `iteration/` | Retry loops, escalation, best-of-N |

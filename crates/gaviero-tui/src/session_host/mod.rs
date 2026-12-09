@@ -459,6 +459,13 @@ impl Host {
             overview::OverviewAction::Refresh => self.refresh_overview(),
             overview::OverviewAction::Recap => self.request_recap(false),
             overview::OverviewAction::RecapRebuild => self.request_recap(true),
+            overview::OverviewAction::FollowUp { card_dir, edit } => {
+                let now = gaviero_core::instance_status::now_ms();
+                if let Err(e) = gaviero_core::overview::edit_follow_ups(&card_dir, &edit, now) {
+                    self.notify(format!("follow-ups: {e:#}"));
+                }
+                self.refresh_overview();
+            }
             overview::OverviewAction::Dismiss => {
                 let Some(need) = self.overview.selected_need().cloned() else {
                     return;

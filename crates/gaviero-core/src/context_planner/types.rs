@@ -981,6 +981,10 @@ pub struct PlannerMetadata {
     pub graph_budget: usize,
     pub is_first_turn: bool,
     pub continuity_mode: Option<ContinuityMode>,
+    /// Memory retrieval failed, so no memory was selected (a failure in
+    /// any folder drops the other folders' rows too). Callers show it
+    /// to the user.
+    pub memory_error: Option<String>,
 }
 
 #[cfg(test)]

@@ -347,6 +347,12 @@ async fn run_backend_inner(
         };
         planner.plan(&planner_input).await?
     };
+    if let Some(err) = &selections.metadata.memory_error {
+        observer.on_message_complete(
+            "system",
+            &format!("Memory unavailable for this unit: {err}"),
+        );
+    }
 
     let mut base_prompt = render_swarm_prompt(&selections, &work_unit.scope, &task_text);
 

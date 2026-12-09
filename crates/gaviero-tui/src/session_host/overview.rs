@@ -24,6 +24,13 @@
 //! summary, with core's `overview::Recap` details for it (turns, decisions,
 //! open questions, next steps) folded under Space, built once by the board
 //! thread when asked and delivered as `HostEvent::OverviewRecap`.
+//!
+//! `f` opens the follow-ups view of the selected row's project: the user's
+//! pinned items (core `overview::FollowUpsFile`, at most five, each put into
+//! every new chat of the project), then the agents' open questions. `p`
+//! pins or unpins, `d` closes a pin or dismisses a question, `x` says an
+//! agent's "done" claim is wrong. Only the host writes the file
+//! ([`OverviewAction::FollowUp`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -33,9 +40,9 @@ use std::time::Duration;
 use chrono::TimeZone;
 use gaviero_core::history::TurnStatus;
 use gaviero_core::overview::{
-    ActivityKind, ActivityLine, Board, NeedsKind, NeedsYou, OverviewCache, OverviewInputs,
-    ProjectCard, ProjectSummary, Recap, SegmentRecap, SummaryConfig, SummaryItem, SummaryJob,
-    SummaryState, SummaryStore, WINDOW_MS,
+    ActivityKind, ActivityLine, Board, FollowUp, FollowUpEdit, NeedsKind, NeedsYou, OverviewCache,
+    OverviewInputs, ProjectCard, ProjectSummary, Recap, SegmentRecap, SummaryConfig, SummaryItem,
+    SummaryJob, SummaryState, SummaryStore, WINDOW_MS,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -124,8 +131,14 @@ pub(crate) enum OverviewKey {
     Refresh,
     /// `s`: open (or close) the summary view.
     Recap,
-    /// Esc: leave the summary view.
+    /// Esc: leave the summary or follow-ups view.
     Back,
+    /// `f`: open (or close) the follow-ups view.
+    FollowUps,
+    /// `p`: pin a question, or unpin a pinned item (follow-ups view).
+    Pin,
+    /// `x`: an agent's "done" claim on a pinned item is wrong.
+    NotDone,
 }
 
 /// What the host does after an Overview key.
@@ -142,6 +155,28 @@ pub(crate) enum OverviewAction {
     /// `r` in the summary view: rebuild its recap and retry failed
     /// summaries now.
     RecapRebuild,
+    /// Change a project's follow-ups file, then refresh.
+    FollowUp { card_dir: PathBuf, edit: FollowUpEdit },
+}
+
+/// Rows a page key moves the follow-ups selection by.
+const FOLLOW_UP_PAGE: usize = 5;
+
+/// The follow-ups view of one project, while it is open. Its rows are read
+/// from the board's card with `key` each time.
+#[derive(Debug)]
+pub(crate) struct FollowUpsView {
+    pub key: PathBuf,
+    pub name: String,
+    pub card_dir: PathBuf,
+    pub selected: usize,
+}
+
+/// One row of the follow-ups view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FollowUpRow {
+    Pinned(FollowUp),
+    Question(String),
 }
 
 /// Lines a page key scrolls the recap view by.
@@ -189,6 +224,8 @@ pub(crate) struct OverviewTab {
     pub recap: Option<RecapView>,
     /// Each project's latest summary, by card key.
     pub summaries: HashMap<PathBuf, ProjectSummary>,
+    /// The follow-ups view, while open: drawn instead of the board.
+    pub follow_ups: Option<FollowUpsView>,
 }
 
 impl OverviewTab {
@@ -235,7 +272,80 @@ impl OverviewTab {
             OverviewKey::Refresh => return OverviewAction::RecapRebuild,
             OverviewKey::Enter => return OverviewAction::Jump,
             OverviewKey::Expand => view.details = !view.details,
-            OverviewKey::Dismiss | OverviewKey::Note => {}
+            OverviewKey::Dismiss
+            | OverviewKey::Note
+            | OverviewKey::FollowUps
+            | OverviewKey::Pin
+            | OverviewKey::NotDone => {}
+        }
+        OverviewAction::None
+    }
+
+    /// The follow-ups view's rows: pinned items first, then the card's open
+    /// questions. Empty when no view is open or its card left the board.
+    pub(crate) fn follow_up_rows(&self) -> Vec<FollowUpRow> {
+        let Some(view) = &self.follow_ups else {
+            return Vec::new();
+        };
+        let Some(card) = self
+            .board
+            .as_ref()
+            .and_then(|b| b.cards.iter().find(|c| c.key == view.key))
+        else {
+            return Vec::new();
+        };
+        card.follow_ups
+            .iter()
+            .cloned()
+            .map(FollowUpRow::Pinned)
+            .chain(card.standing.open_questions.iter().cloned().map(FollowUpRow::Question))
+            .collect()
+    }
+
+    /// Keys while the follow-ups view is open.
+    fn on_follow_ups_key(&mut self, key: OverviewKey) -> OverviewAction {
+        let rows = self.follow_up_rows();
+        let Some(view) = self.follow_ups.as_mut() else {
+            return OverviewAction::None;
+        };
+        let last = rows.len().saturating_sub(1);
+        let row = rows.get(view.selected).cloned();
+        let edit = |edit: FollowUpEdit| OverviewAction::FollowUp {
+            card_dir: view.card_dir.clone(),
+            edit,
+        };
+        match key {
+            OverviewKey::Up => view.selected = view.selected.saturating_sub(1),
+            OverviewKey::Down => view.selected = (view.selected + 1).min(last),
+            OverviewKey::PageUp => view.selected = view.selected.saturating_sub(FOLLOW_UP_PAGE),
+            OverviewKey::PageDown => view.selected = (view.selected + FOLLOW_UP_PAGE).min(last),
+            OverviewKey::Top => view.selected = 0,
+            OverviewKey::Bottom => view.selected = last,
+            OverviewKey::Pin => {
+                return match row {
+                    Some(FollowUpRow::Question(text)) => edit(FollowUpEdit::Pin { text }),
+                    Some(FollowUpRow::Pinned(f)) => edit(FollowUpEdit::Unpin { id: f.id }),
+                    None => OverviewAction::None,
+                };
+            }
+            OverviewKey::Dismiss => {
+                return match row {
+                    Some(FollowUpRow::Question(text)) => edit(FollowUpEdit::Dismiss { text }),
+                    Some(FollowUpRow::Pinned(f)) => edit(FollowUpEdit::Close { id: f.id }),
+                    None => OverviewAction::None,
+                };
+            }
+            OverviewKey::NotDone => {
+                return match row {
+                    Some(FollowUpRow::Pinned(f)) if f.done_claimed => {
+                        edit(FollowUpEdit::NotDone { id: f.id })
+                    }
+                    _ => OverviewAction::None,
+                };
+            }
+            OverviewKey::Refresh => return OverviewAction::Refresh,
+            OverviewKey::Back | OverviewKey::FollowUps => self.follow_ups = None,
+            OverviewKey::Enter | OverviewKey::Expand | OverviewKey::Recap | OverviewKey::Note => {}
         }
         OverviewAction::None
     }
@@ -262,6 +372,10 @@ impl OverviewTab {
             self.selected = i;
         }
         self.selected = self.selected.min(rows.len().saturating_sub(1));
+        let follow_up_rows = self.follow_up_rows().len();
+        if let Some(view) = self.follow_ups.as_mut() {
+            view.selected = view.selected.min(follow_up_rows.saturating_sub(1));
+        }
     }
 
     fn row_key(&self, row: Row) -> Option<String> {
@@ -304,6 +418,9 @@ impl OverviewTab {
     }
 
     pub(crate) fn on_key(&mut self, key: OverviewKey) -> OverviewAction {
+        if self.follow_ups.is_some() {
+            return self.on_follow_ups_key(key);
+        }
         if self.recap.is_some() {
             return self.on_recap_key(key);
         }
@@ -349,7 +466,17 @@ impl OverviewTab {
                 });
                 return OverviewAction::Recap;
             }
-            OverviewKey::Back => {}
+            OverviewKey::FollowUps => {
+                if let Some(card) = self.selected_card() {
+                    self.follow_ups = Some(FollowUpsView {
+                        key: card.key.clone(),
+                        name: card.name.clone(),
+                        card_dir: card.card_dir.clone(),
+                        selected: 0,
+                    });
+                }
+            }
+            OverviewKey::Back | OverviewKey::Pin | OverviewKey::NotDone => {}
         }
         OverviewAction::None
     }
@@ -994,17 +1121,43 @@ fn card_lines(
         .clone()
         .or_else(|| standing.thread.as_ref().map(|(t, _, _)| t.clone()));
     let questions = standing.open_questions.len();
-    if stand.is_some() || questions > 0 {
+    let pinned = card.follow_ups.len();
+    if stand.is_some() || questions > 0 || pinned > 0 {
         let mut text = format!("    → {}", stand.unwrap_or_else(|| "(no summary yet)".to_string()));
-        if questions > 0 && !expanded {
-            text.push_str(&format!("  (+{questions} open question{})", if questions == 1 { "" } else { "s" }));
+        if !expanded {
+            let done = card.follow_ups.iter().filter(|f| f.done_claimed).count();
+            let mut counts: Vec<String> = Vec::new();
+            if pinned > 0 {
+                counts.push(format!("{pinned} pinned"));
+            }
+            if done > 0 {
+                counts.push(format!("{done} done?"));
+            }
+            if questions > 0 {
+                counts.push(format!("{questions} open question{}", if questions == 1 { "" } else { "s" }));
+            }
+            if !counts.is_empty() {
+                text.push_str(&format!("  (+{})", counts.join(", ")));
+            }
         }
         out.push(line(vec![plain(text, Style::default().fg(HEAD))], Some(row)));
     }
     if expanded {
+        for f in &card.follow_ups {
+            out.push(line(vec![plain(format!("      ★ {}", pinned_text(f)), Style::default().fg(TEXT))], Some(row)));
+        }
         for q in &standing.open_questions {
             out.push(line(vec![plain(format!("      ? {q}"), Style::default().fg(TEXT))], Some(row)));
         }
+    }
+}
+
+/// A pinned item's text, marked when an agent says it is done.
+fn pinned_text(f: &FollowUp) -> String {
+    if f.done_claimed {
+        format!("{} — done?", f.text)
+    } else {
+        f.text.clone()
     }
 }
 
@@ -1363,6 +1516,77 @@ fn render_recap(view: &RecapView, summary: Option<&ProjectSummary>, area: Rect, 
     }
 }
 
+// ── Follow-ups view ─────────────────────────────────────────────
+
+/// The follow-ups view as drawn lines `width` columns wide; every drawn
+/// line of row `i` carries `Some(i)`.
+fn follow_up_lines(tab: &OverviewTab, view: &FollowUpsView, width: usize) -> Vec<DrawLine> {
+    let mut out = vec![
+        line(
+            vec![
+                plain(format!(" {}", view.name), Style::default().fg(HEAD).add_modifier(Modifier::BOLD)),
+                plain(" · follow-ups", Style::default().fg(DIM)),
+            ],
+            None,
+        ),
+        line(Vec::new(), None),
+    ];
+    let rows = tab.follow_up_rows();
+    if rows.is_empty() {
+        out.push(line(
+            vec![plain("  No pinned follow-ups or open questions.", Style::default().fg(DIM))],
+            None,
+        ));
+        return out;
+    }
+    for (i, row) in rows.iter().enumerate() {
+        let logical = match row {
+            FollowUpRow::Pinned(f) => rl(2, "★ ", pinned_text(f), Style::default().fg(HEAD)),
+            FollowUpRow::Question(q) => rl(2, "? ", q.clone(), Style::default().fg(TEXT)),
+        };
+        for drawn in wrap_recap_line(&logical, width) {
+            out.push(line(vec![plain(drawn, logical.style)], Some(i)));
+        }
+    }
+    out
+}
+
+/// Draw `all` into `area`, highlighting the lines of row `selected` and
+/// scrolling so its last line is in view.
+fn draw_lines(all: &[DrawLine], selected: Option<usize>, area: Rect, buf: &mut Buffer) {
+    use unicode_width::UnicodeWidthStr;
+    let height = area.height as usize;
+    let chosen: Vec<usize> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| selected.is_some() && l.row == selected)
+        .map(|(i, _)| i)
+        .collect();
+    let start = match (chosen.first(), chosen.last()) {
+        (Some(_), Some(last)) if *last >= height => last + 1 - height,
+        _ => 0,
+    };
+    for (y, draw) in all.iter().skip(start).take(height).enumerate() {
+        let y = area.y + y as u16;
+        let is_selected = selected.is_some() && draw.row == selected;
+        if is_selected {
+            for x in area.x..area.right() {
+                buf[(x, y)].set_style(Style::default().bg(SELECTED_BG));
+            }
+        }
+        let mut x = area.x;
+        for (text, style) in &draw.segments {
+            if x >= area.right() {
+                break;
+            }
+            let room = (area.right() - x) as usize;
+            let style = if is_selected { style.bg(SELECTED_BG) } else { *style };
+            buf.set_stringn(x, y, text, room, style);
+            x = x.saturating_add(text.as_str().width() as u16);
+        }
+    }
+}
+
 // ── Key footer ──────────────────────────────────────────────────
 
 /// The board's keys, in the footer's order.
@@ -1375,7 +1599,20 @@ const BOARD_KEYS: &[(&str, &str)] = &[
     ("s", "summary"),
     ("d", "dismiss"),
     ("n", "note"),
+    ("f", "follow-ups"),
     ("r", "refresh"),
+    ("Alt+←→", "tabs"),
+    ("Alt+Home", "last tab"),
+];
+
+/// The follow-ups view's keys.
+const FOLLOW_UP_KEYS: &[(&str, &str)] = &[
+    ("↑↓/jk", "select"),
+    ("p", "pin/unpin"),
+    ("d", "done/dismiss"),
+    ("x", "not done"),
+    ("r", "refresh"),
+    ("Esc/f", "back"),
     ("Alt+←→", "tabs"),
     ("Alt+Home", "last tab"),
 ];
@@ -1402,7 +1639,13 @@ const MAX_FOOTER_ROWS: usize = 3;
 const MIN_CONTENT_ROWS: usize = 4;
 
 fn footer_keys(tab: &OverviewTab) -> &'static [(&'static str, &'static str)] {
-    if tab.recap.is_some() { RECAP_KEYS } else { BOARD_KEYS }
+    if tab.follow_ups.is_some() {
+        FOLLOW_UP_KEYS
+    } else if tab.recap.is_some() {
+        RECAP_KEYS
+    } else {
+        BOARD_KEYS
+    }
 }
 
 /// The footer at `width`: `key label` pairs two spaces apart, wrapped onto
@@ -1461,10 +1704,9 @@ fn draw_footer(rows: &[Vec<Segment>], area: Rect, buf: &mut Buffer) {
 }
 
 /// Draw the Overview into `area` (the body under the tab bar): the board, or
-/// an open recap view instead, above a footer of the keys that work there.
-/// The board's selected row is highlighted and kept in view.
+/// an open follow-ups or recap view instead, above a footer of the keys that
+/// work there. The selected row is highlighted and kept in view.
 pub(crate) fn render(tab: &OverviewTab, remote: &[RemoteTab], area: Rect, buf: &mut Buffer) {
-    use unicode_width::UnicodeWidthStr;
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -1482,41 +1724,17 @@ pub(crate) fn render(tab: &OverviewTab, remote: &[RemoteTab], area: Rect, buf: &
         height: area.height - footer,
         ..area
     };
+    if let Some(view) = &tab.follow_ups {
+        let all = follow_up_lines(tab, view, area.width as usize);
+        draw_lines(&all, Some(view.selected), area, buf);
+        return;
+    }
     if let Some(view) = &tab.recap {
         render_recap(view, tab.summaries.get(&view.key), area, buf);
         return;
     }
     let all = lines(tab, remote);
-    let height = area.height as usize;
-    let selected: Vec<usize> = all
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| l.row == Some(tab.selected) && tab.board.is_some())
-        .map(|(i, _)| i)
-        .collect();
-    let start = match (selected.first(), selected.last()) {
-        (Some(_), Some(last)) if *last >= height => last + 1 - height,
-        _ => 0,
-    };
-    for (y, draw) in all.iter().skip(start).take(height).enumerate() {
-        let y = area.y + y as u16;
-        let is_selected = draw.row == Some(tab.selected) && tab.board.is_some();
-        if is_selected {
-            for x in area.x..area.right() {
-                buf[(x, y)].set_style(Style::default().bg(SELECTED_BG));
-            }
-        }
-        let mut x = area.x;
-        for (text, style) in &draw.segments {
-            if x >= area.right() {
-                break;
-            }
-            let room = (area.right() - x) as usize;
-            let style = if is_selected { style.bg(SELECTED_BG) } else { *style };
-            buf.set_stringn(x, y, text, room, style);
-            x = x.saturating_add(text.as_str().width() as u16);
-        }
-    }
+    draw_lines(&all, tab.board.is_some().then_some(tab.selected), area, buf);
 }
 
 #[cfg(test)]
@@ -1576,6 +1794,7 @@ mod tests {
             today: Today { turns: 2, runs: 1, cost_usd: 0.5 },
             last_activity_ms: 1_000,
             last_response_ms: 1_000,
+            follow_ups: Vec::new(),
         }
     }
 
@@ -1927,6 +2146,195 @@ mod tests {
         let rows = rows_of(&tab, Rect::new(0, 0, 60, 12));
         let at = rows.iter().position(|r| r.contains("▸ p7")).expect("selected card drawn");
         assert!(at < 9, "card at row {at} is under the footer: {rows:?}");
+    }
+
+    /// `/beta` with two pins (the first claimed done) and one question.
+    fn pinned_card(key: &str) -> ProjectCard {
+        let mut c = card(key, &[]);
+        c.follow_ups = vec![
+            FollowUp { id: "f1".into(), text: "Finish the lexer".into(), done_claimed: true },
+            FollowUp { id: "f2".into(), text: "Release notes for 0.2".into(), done_claimed: false },
+        ];
+        c
+    }
+
+    #[test]
+    fn follow_ups_view_lists_pins_then_questions() {
+        let mut tab = OverviewTab::default();
+        tab.set_board(board(vec![], vec![card("/alpha", &[1]), pinned_card("/beta")]));
+        tab.selected = 1;
+        assert_eq!(tab.on_key(OverviewKey::FollowUps), OverviewAction::None);
+        let view = tab.follow_ups.as_ref().expect("open");
+        assert_eq!((view.key.as_path(), view.card_dir.as_path()), (Path::new("/beta"), Path::new("/beta")));
+        let area = Rect::new(0, 0, 80, 20);
+        let mut buf = Buffer::empty(area);
+        render(&tab, &[], area, &mut buf);
+        let text = screen(&buf);
+        assert!(text.contains("beta · follow-ups"), "{text}");
+        let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("{needle:?} missing in\n{text}"));
+        assert!(at("★ Finish the lexer — done?") < at("★ Release notes for 0.2"));
+        assert!(at("★ Release notes for 0.2") < at("? Keep the old API?"));
+        assert!(!text.contains("PROJECTS"), "the board is not drawn under it: {text}");
+
+        // A long item wraps under its own text.
+        let mut long = pinned_card("/beta");
+        long.follow_ups[1].text = "decide whether the parser keeps comments as trivia tokens or drops them".into();
+        tab.set_board(board(vec![], vec![card("/alpha", &[1]), long]));
+        let narrow = Rect::new(0, 0, 40, 20);
+        let mut buf = Buffer::empty(narrow);
+        render(&tab, &[], narrow, &mut buf);
+        let rows: Vec<String> = screen(&buf).lines().map(str::to_string).collect();
+        let at = rows.iter().position(|r| r.contains("★ decide whether")).expect("wrapped pin");
+        assert!(rows[at + 1].starts_with("    ") && !rows[at + 1].trim().is_empty(), "{:?}", &rows[at..at + 2]);
+
+        // The selection is clamped when rows go away.
+        tab.on_key(OverviewKey::Bottom);
+        assert_eq!(tab.follow_ups.as_ref().unwrap().selected, 2);
+        let mut fewer = card("/beta", &[]);
+        fewer.standing.open_questions.clear();
+        tab.set_board(board(vec![], vec![card("/alpha", &[1]), fewer]));
+        assert_eq!(tab.follow_ups.as_ref().unwrap().selected, 0);
+        // Nothing pinned and no questions, or the card gone: one dim line.
+        let mut buf = Buffer::empty(area);
+        render(&tab, &[], area, &mut buf);
+        assert!(screen(&buf).contains("No pinned follow-ups or open questions."));
+        tab.set_board(board(vec![], vec![card("/alpha", &[1])]));
+        let mut buf = Buffer::empty(area);
+        render(&tab, &[], area, &mut buf);
+        assert!(screen(&buf).contains("No pinned follow-ups or open questions."));
+    }
+
+    #[test]
+    fn follow_ups_view_keys() {
+        let mut tab = OverviewTab::default();
+        tab.set_board(board(vec![], vec![pinned_card("/beta")]));
+        // On the board p and x do nothing; f opens the view.
+        assert_eq!(tab.on_key(OverviewKey::Pin), OverviewAction::None);
+        assert_eq!(tab.on_key(OverviewKey::NotDone), OverviewAction::None);
+        assert!(tab.follow_ups.is_none());
+        tab.on_key(OverviewKey::FollowUps);
+        let dir = PathBuf::from("/beta");
+        let act = |edit: FollowUpEdit| OverviewAction::FollowUp { card_dir: dir.clone(), edit };
+
+        // Row 0: the pin an agent claims is done.
+        assert_eq!(tab.on_key(OverviewKey::Pin), act(FollowUpEdit::Unpin { id: "f1".into() }));
+        assert_eq!(tab.on_key(OverviewKey::Dismiss), act(FollowUpEdit::Close { id: "f1".into() }));
+        assert_eq!(tab.on_key(OverviewKey::NotDone), act(FollowUpEdit::NotDone { id: "f1".into() }));
+        // Row 1: a pin with no claim; x does nothing.
+        tab.on_key(OverviewKey::Down);
+        assert_eq!(tab.on_key(OverviewKey::NotDone), OverviewAction::None);
+        assert_eq!(tab.on_key(OverviewKey::Pin), act(FollowUpEdit::Unpin { id: "f2".into() }));
+        // Row 2: an open question.
+        tab.on_key(OverviewKey::Down);
+        let q = "Keep the old API?".to_string();
+        assert_eq!(tab.on_key(OverviewKey::Pin), act(FollowUpEdit::Pin { text: q.clone() }));
+        assert_eq!(tab.on_key(OverviewKey::Dismiss), act(FollowUpEdit::Dismiss { text: q }));
+        assert_eq!(tab.on_key(OverviewKey::NotDone), OverviewAction::None);
+        // Selection keys stay within the rows.
+        tab.on_key(OverviewKey::Down);
+        assert_eq!(tab.follow_ups.as_ref().unwrap().selected, 2);
+        tab.on_key(OverviewKey::PageUp);
+        assert_eq!(tab.follow_ups.as_ref().unwrap().selected, 0);
+        tab.on_key(OverviewKey::PageDown);
+        assert_eq!(tab.follow_ups.as_ref().unwrap().selected, 2);
+        tab.on_key(OverviewKey::Top);
+        assert_eq!(tab.follow_ups.as_ref().unwrap().selected, 0);
+        tab.on_key(OverviewKey::Bottom);
+        assert_eq!(tab.follow_ups.as_ref().unwrap().selected, 2);
+        tab.on_key(OverviewKey::Up);
+        assert_eq!(tab.follow_ups.as_ref().unwrap().selected, 1);
+        // r refreshes; Enter, Space, s and n do nothing and keep the view.
+        assert_eq!(tab.on_key(OverviewKey::Refresh), OverviewAction::Refresh);
+        for key in [OverviewKey::Enter, OverviewKey::Expand, OverviewKey::Recap, OverviewKey::Note] {
+            assert_eq!(tab.on_key(key), OverviewAction::None, "{key:?}");
+        }
+        assert!(tab.follow_ups.is_some() && tab.recap.is_none() && tab.expanded.is_empty());
+        // Esc, or f again, goes back to the board.
+        tab.on_key(OverviewKey::Back);
+        assert!(tab.follow_ups.is_none());
+        tab.on_key(OverviewKey::FollowUps);
+        tab.on_key(OverviewKey::FollowUps);
+        assert!(tab.follow_ups.is_none());
+        // In the summary view f, p and x do nothing.
+        tab.on_key(OverviewKey::Recap);
+        for key in [OverviewKey::FollowUps, OverviewKey::Pin, OverviewKey::NotDone] {
+            assert_eq!(tab.on_key(key), OverviewAction::None, "{key:?}");
+        }
+        assert!(tab.recap.is_some() && tab.follow_ups.is_none());
+        // With no card, f opens nothing.
+        let mut empty = OverviewTab::default();
+        empty.on_key(OverviewKey::FollowUps);
+        assert!(empty.follow_ups.is_none());
+    }
+
+    #[test]
+    fn card_line_counts_pins() {
+        let area = Rect::new(0, 0, 160, 30);
+        let draw = |tab: &OverviewTab| {
+            let mut buf = Buffer::empty(area);
+            render(tab, &[], area, &mut buf);
+            screen(&buf)
+        };
+        // Nothing pinned: the line is unchanged.
+        let mut tab = OverviewTab::default();
+        tab.set_board(board(vec![], vec![card("/alpha", &[])]));
+        let text = draw(&tab);
+        assert!(
+            text.lines().any(|l| l.trim_end() == "    → next: finish the lexer  (+1 open question)"),
+            "{text}"
+        );
+        // Pins, a done claim and a question; zero counts are left out.
+        tab.set_board(board(vec![], vec![pinned_card("/alpha")]));
+        assert!(draw(&tab).contains("→ next: finish the lexer  (+2 pinned, 1 done?, 1 open question)"));
+        let mut no_claim = pinned_card("/alpha");
+        no_claim.follow_ups[0].done_claimed = false;
+        no_claim.standing.open_questions.clear();
+        tab.set_board(board(vec![], vec![no_claim]));
+        assert!(draw(&tab).contains("→ next: finish the lexer  (+2 pinned)"));
+        // Only pins: the line still shows.
+        let mut only = pinned_card("/alpha");
+        only.standing = Standing::default();
+        only.follow_ups.truncate(1);
+        tab.set_board(board(vec![], vec![only]));
+        assert!(draw(&tab).contains("→ (no summary yet)  (+1 pinned, 1 done?)"));
+        // Expanded: pinned lines before question lines.
+        tab.set_board(board(vec![], vec![pinned_card("/alpha")]));
+        tab.on_key(OverviewKey::Expand);
+        let text = draw(&tab);
+        let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("{needle:?} missing in\n{text}"));
+        assert!(at("★ Finish the lexer — done?") < at("★ Release notes for 0.2"));
+        assert!(at("★ Release notes for 0.2") < at("? Keep the old API?"));
+        assert!(!text.contains("(+2 pinned"), "{text}");
+    }
+
+    #[test]
+    fn footer_lists_follow_ups_key() {
+        use unicode_width::UnicodeWidthStr;
+        let rows_of = |tab: &OverviewTab, area: Rect| -> Vec<String> {
+            let mut buf = Buffer::empty(area);
+            render(tab, &[], area, &mut buf);
+            screen(&buf).lines().map(|l| l.trim_end().to_string()).collect()
+        };
+        let note = BOARD_KEYS.iter().position(|k| *k == ("n", "note")).unwrap();
+        assert_eq!(BOARD_KEYS[note + 1], ("f", "follow-ups"));
+        let mut tab = OverviewTab::default();
+        tab.set_board(board(vec![], vec![pinned_card("/alpha")]));
+        // Every board key, f included, on three rows at 60 columns.
+        let rows = rows_of(&tab, Rect::new(0, 0, 60, 20));
+        let footer = rows[17..].join("\n");
+        for (key, label) in BOARD_KEYS {
+            assert!(footer.contains(&format!("{key} {label}")), "{key:?} missing in {footer}");
+        }
+        assert!(!rows[16].contains("select"), "the footer is 3 rows: {:?}", &rows[16..]);
+        assert!(rows[17..].iter().all(|r| r.width() <= 60));
+        // The view has its own keys.
+        tab.on_key(OverviewKey::FollowUps);
+        let rows = rows_of(&tab, Rect::new(0, 0, 60, 20));
+        let footer = rows[17..].join("\n");
+        for (key, label) in FOLLOW_UP_KEYS {
+            assert!(footer.contains(&format!("{key} {label}")), "{key:?} missing in {footer}");
+        }
+        assert!(!footer.contains("summary"), "{footer}");
     }
 
     #[test]

@@ -7,9 +7,9 @@ use chrono::TimeZone;
 
 use super::history_tail::{HistoryTail, TurnDigest};
 use super::{
-    ActivityKind, ActivityLine, Board, InstanceRef, LiveSummary, MAX_ACTIVITY, MAX_QUESTIONS,
-    NeedsKind, NeedsYou, OverviewInputs, ProjectCard, Standing, Today, WINDOW_MS, card_dir_for,
-    is_workspace_file, item_key_conv, item_key_run, read_note,
+    ActivityKind, ActivityLine, Board, FollowUp, InstanceRef, LiveSummary, MAX_ACTIVITY,
+    MAX_QUESTIONS, NeedsKind, NeedsYou, OverviewInputs, ProjectCard, Standing, Today, WINDOW_MS,
+    card_dir_for, is_workspace_file, item_key_conv, item_key_run, read_follow_ups, read_note,
 };
 use crate::history::{HISTORY_DIR, HISTORY_FILENAME};
 use crate::instance_status::{ConvState, InstanceStatus, Liveness};
@@ -389,15 +389,36 @@ impl OverviewCache {
         }
         let mut latest: Vec<&TurnDigest> = newest_per_conv.into_values().collect();
         latest.sort_by(|a, b| b.at_ms().cmp(&a.at_ms()));
+        // Pinned and dismissed questions are not open questions any more.
+        let follow_ups_file = read_follow_ups(&card_dir).unwrap_or_default();
+        let settled: HashSet<&str> = follow_ups_file
+            .pinned
+            .iter()
+            .map(|p| p.text.as_str())
+            .chain(follow_ups_file.dismissed.iter().map(|d| d.text.as_str()))
+            .collect();
         let mut open_questions: Vec<String> = Vec::new();
         for t in latest {
             for q in &t.open_questions {
-                if !open_questions.contains(q) {
+                if !settled.contains(q.as_str()) && !open_questions.contains(q) {
                     open_questions.push(q.clone());
                 }
             }
         }
         open_questions.truncate(MAX_QUESTIONS);
+        // An agent can only claim a pin is done, from a turn newer than the
+        // pin and the user's last "not done".
+        let follow_ups: Vec<FollowUp> = follow_ups_file
+            .pinned
+            .iter()
+            .map(|p| FollowUp {
+                id: p.id.clone(),
+                text: p.text.clone(),
+                done_claimed: turns.iter().any(|t| {
+                    t.at_ms() > p.claim_floor_ms() && t.follow_ups_done.iter().any(|d| d == &p.id)
+                }),
+            })
+            .collect();
         let standing = Standing {
             note: read_note(&card_dir),
             thread,
@@ -457,6 +478,7 @@ impl OverviewCache {
             today,
             last_activity_ms,
             last_response_ms,
+            follow_ups,
         })
     }
 }

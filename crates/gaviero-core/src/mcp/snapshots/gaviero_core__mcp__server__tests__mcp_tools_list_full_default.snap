@@ -128,7 +128,7 @@ expression: "&default_pretty"
           "type": "string"
         },
         "scope": {
-          "description": "Owning scope, as returned by `memory_search`: `\"global\"` |\n`\"workspace\"` | `\"run\"` (run rows live in the workspace store).\n`\"repo\"` / `\"module\"` need folder context the MCP surface does\nnot carry and produce an invalid_params error.",
+          "description": "Owning scope, as returned by `memory_search`: `\"global\"` |\n`\"workspace\"` | `\"run\"` | `\"repo\"` | `\"module\"` (repo and module\nmean this workspace root's folder).",
           "type": "string"
         }
       },
@@ -177,7 +177,7 @@ expression: "&default_pretty"
           "type": "integer"
         },
         "scope": {
-          "description": "Owning scope, as returned by `memory_search`: `\"global\"` |\n`\"workspace\"` | `\"run\"` (run rows live in the workspace store).\n`\"repo\"` / `\"module\"` need folder context the MCP surface does\nnot carry and produce an invalid_params error.",
+          "description": "Owning scope, as returned by `memory_search`: `\"global\"` |\n`\"workspace\"` | `\"run\"` | `\"repo\"` | `\"module\"` (repo and module\nmean this workspace root's folder).",
           "type": "string"
         }
       },
@@ -336,7 +336,7 @@ expression: "&default_pretty"
   },
   {
     "name": "memory_search",
-    "description": "Hybrid search over Gaviero memories (repo + workspace + global). Read-only. Token cost: ~50-150 per result.",
+    "description": "Semantic search over Gaviero memories (repo + workspace + global). Read-only. Token cost: ~50-150 per result.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "description": "Input schema for the `memory_search` MCP tool.",
@@ -362,7 +362,7 @@ expression: "&default_pretty"
           "type": "string"
         },
         "scope_hint": {
-          "description": "Optional scope *restriction*. `\"repo\"` searches only memories\nscoped to this repository; `\"workspace\"` only the workspace\nstore; `\"global\"` only the global store. When omitted, retrieval\nmerges all three via multi-scope hybrid search (RRF), not a\nnarrow→wide cascade. `\"module\"` and `\"run\"` need per-file /\nper-run context the MCP surface does not carry and produce an\ninvalid_params error, as do unknown values.",
+          "description": "Optional scope *restriction*. `\"repo\"` searches only memories\nscoped to this repository; `\"workspace\"` only the workspace\nstore; `\"global\"` only the global store. When omitted, retrieval\nmerges all three via multi-scope vector search, not a\nnarrow→wide cascade. `\"module\"` and `\"run\"` need per-file /\nper-run context the MCP surface does not carry and produce an\ninvalid_params error, as do unknown values.",
           "type": [
             "string",
             "null"

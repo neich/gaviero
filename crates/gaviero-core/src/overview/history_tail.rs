@@ -32,6 +32,8 @@ pub struct TurnDigest {
     pub annotated: bool,
     pub thread: Option<String>,
     pub open_questions: Vec<String>,
+    /// Pinned follow-up ids the agent claims it finished.
+    pub follow_ups_done: Vec<String>,
     pub files: usize,
     pub kept: usize,
     pub reverted: usize,
@@ -50,6 +52,7 @@ impl TurnDigest {
             annotated: false,
             thread: None,
             open_questions: Vec::new(),
+            follow_ups_done: Vec::new(),
             files: 0,
             kept: 0,
             reverted: 0,
@@ -230,6 +233,12 @@ impl HistoryTail {
                         .into_iter()
                         .map(|q| q.trim().to_string())
                         .filter(|q| !q.is_empty())
+                        .collect();
+                    turn.follow_ups_done = ann
+                        .follow_ups_done
+                        .into_iter()
+                        .map(|id| id.trim().to_string())
+                        .filter(|id| !id.is_empty())
                         .collect();
                 }
             }

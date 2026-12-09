@@ -117,6 +117,7 @@ async fn e2e_reset_residual_zero() -> Result<()> {
         max_items: 5,
         token_budget: 2000,
         min_similarity: 0.0,
+        min_rerank_score: f32::NEG_INFINITY,
         ..ChatInjectionConfig::default()
     };
     let retrieval_cfg = RetrievalConfig::default();

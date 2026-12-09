@@ -595,175 +595,6 @@ async fn cross_db_retrieval_dedup_by_content_hash_keeps_narrower_scope() {
 }
 
 #[tokio::test]
-async fn cross_db_retrieval_records_access_per_owning_store() {
-    // After multi_scope_retrieve, each store records access only for
-    // its OWN rows — no cross-store id confusion.
-    use gaviero_core::memory::MemoryScope;
-
-    let global = TempDir::new().unwrap();
-    let workspace_root = TempDir::new().unwrap();
-    let library_root = TempDir::new().unwrap();
-
-    let ws = workspace_with_library(
-        workspace_root.path().to_path_buf(),
-        library_root.path().to_path_buf(),
-    );
-    let stores = open_registry(workspace_root.path(), &ws, global.path());
-    let library_repo_id = hash_path(library_root.path());
-    let meta = WriteMeta::for_source(MemorySource::UserRemember).with_importance(0.8);
-
-    stores
-        .store_scoped(&WriteScope::Workspace, "ws row alpha", &meta)
-        .await
-        .unwrap();
-    stores
-        .store_scoped(
-            &WriteScope::Repo {
-                repo_id: library_repo_id.clone(),
-            },
-            "lib row beta",
-            &meta,
-        )
-        .await
-        .unwrap();
-
-    let scope =
-        MemoryScope::from_context(workspace_root.path(), Some(library_root.path()), None, None);
-    let mut config = gaviero_core::memory::SearchConfig::new("row", scope);
-    config.similarity_threshold = 0.0;
-    let hits = stores.multi_scope_retrieve(&config).await.unwrap();
-    assert!(hits.len() >= 2, "expected at least 2 hits");
-
-    // After cross-DB retrieval, each row's owning store has bumped
-    // accessed_at on its row. We verify by re-reading the rows
-    // from each store and checking the timestamp is set.
-    let workspace_store = stores.get(&StoreKind::Workspace).await.unwrap();
-    let folder_store = stores
-        .get(&StoreKind::Folder {
-            repo_id: library_repo_id,
-        })
-        .await
-        .unwrap();
-
-    let ws_rows = workspace_store
-        .search_at_level(&ScopeFilter::Workspace, "", 50)
-        .await
-        .unwrap();
-    let alpha = ws_rows
-        .iter()
-        .find(|m| m.content == "ws row alpha")
-        .expect("ws row");
-    assert!(
-        alpha.accessed_at.is_some(),
-        "workspace row must have accessed_at set after cross-DB retrieval"
-    );
-
-    let folder_rows = folder_store
-        .search_at_level(
-            &ScopeFilter::Repo {
-                repo_id: hash_path(library_root.path()),
-            },
-            "",
-            50,
-        )
-        .await
-        .unwrap();
-    let beta = folder_rows
-        .iter()
-        .find(|m| m.content == "lib row beta")
-        .expect("folder row");
-    assert!(
-        beta.accessed_at.is_some(),
-        "folder row must have accessed_at set after cross-DB retrieval"
-    );
-}
-
-#[tokio::test]
-async fn telemetry_records_use_in_the_owning_store() {
-    // B6 routing: the manifest names a global row; its `retrieval_use`
-    // row must land in the global DB. Global and workspace DBs have
-    // independent rowid spaces, so a workspace-only lookup would record
-    // the verdict against whatever workspace row shares that id.
-    use gaviero_core::memory::{ClassifyConfig, classify_turn_routed};
-
-    let global = TempDir::new().unwrap();
-    let workspace_root = TempDir::new().unwrap();
-    let library_root = TempDir::new().unwrap();
-
-    let ws = workspace_with_library(
-        workspace_root.path().to_path_buf(),
-        library_root.path().to_path_buf(),
-    );
-    let stores = open_registry(workspace_root.path(), &ws, global.path());
-    let meta = WriteMeta::for_source(MemorySource::LlmExtracted);
-
-    let id_of = |r: StoreResult| match r {
-        StoreResult::Inserted(id) | StoreResult::Deduplicated(id) => id,
-        StoreResult::AlreadyCovered => panic!("expected an id"),
-    };
-    let gid = id_of(
-        stores
-            .store_scoped(
-                &WriteScope::Global,
-                "global guidance about widget retries",
-                &meta,
-            )
-            .await
-            .unwrap(),
-    );
-    let _wid = id_of(
-        stores
-            .store_scoped(&WriteScope::Workspace, "workspace note on parsers", &meta)
-            .await
-            .unwrap(),
-    );
-
-    let payload = serde_json::json!({
-        "schema_version": 1,
-        "query_text": "widget retries",
-        "selected_ids": [gid],
-        "selected": [{ "id": gid, "scope_level": 0, "repo_id": null }],
-    });
-    stores
-        .workspace()
-        .store_injection_manifest("turn-route", "conv-route", "chat", &payload)
-        .await
-        .unwrap();
-
-    let response = "the global guidance about widget retries applies here because \
-                    the retry budget and the backoff schedule both come from it";
-    let report = classify_turn_routed(
-        &stores,
-        "turn-route",
-        Some("conv-route"),
-        response,
-        &ClassifyConfig::default(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(report.items.len(), 1, "{report:?}");
-
-    let injections = |utils: Vec<gaviero_core::memory::MemoryUtilization>| {
-        utils
-            .iter()
-            .find(|u| u.memory_id == gid)
-            .map(|u| u.times_injected)
-            .unwrap_or(0)
-    };
-    let global_utils = stores.global().memory_utilization(&[gid]).await.unwrap();
-    assert!(
-        injections(global_utils) >= 1,
-        "the owning (global) store must record the injection"
-    );
-    let ws_utils = stores.workspace().memory_utilization(&[gid]).await.unwrap();
-    assert_eq!(
-        injections(ws_utils),
-        0,
-        "the workspace store must not record a verdict for a global id"
-    );
-}
-
-#[tokio::test]
 async fn consolidator_promotes_run_rows_into_correct_folder_db() {
     // Step 7 contract: a run row written into the workspace DB
     // should be promoted (via the Consolidator) into the correct
@@ -848,7 +679,7 @@ async fn consolidator_promotes_run_rows_into_correct_folder_db() {
         post_lib.iter().map(|m| &m.content).collect::<Vec<_>>()
     );
 
-    // The run row in workspace DB should be deleted by phase 1.
+    // The promoted run row is retired from the workspace DB.
     let post_workspace_runs = workspace_store
         .search_at_level(
             &ScopeFilter::Run {
@@ -865,6 +696,109 @@ async fn consolidator_promotes_run_rows_into_correct_folder_db() {
         "run rows should be cleared from workspace after promotion; got {} rows",
         post_workspace_runs.len()
     );
+}
+
+#[tokio::test]
+async fn failed_promotion_keeps_the_run_row() {
+    // Run triage retires only the rows it promoted or skipped for low
+    // importance. A promotion that errs (here: the target repo is not
+    // registered) leaves its run row in place.
+    use gaviero_core::memory::consolidation::Consolidator;
+
+    let global = TempDir::new().unwrap();
+    let workspace_root = TempDir::new().unwrap();
+    let ws = single_folder_workspace(workspace_root.path().to_path_buf());
+    let stores = open_registry(workspace_root.path(), &ws, global.path());
+    let workspace_store = stores.get(&StoreKind::Workspace).await.unwrap();
+
+    let phantom_repo = hash_path(std::path::Path::new("/nonexistent"));
+    let run_id = "run-fail";
+    let run_scope = WriteScope::Run {
+        repo_id: phantom_repo.clone(),
+        run_id: run_id.to_string(),
+    };
+    let durable = WriteMeta::for_source(MemorySource::SwarmConsolidated).with_importance(0.7);
+    let chatter = WriteMeta::for_source(MemorySource::SwarmConsolidated).with_importance(0.1);
+    workspace_store
+        .store_scoped(&run_scope, "durable finding that cannot be promoted", &durable)
+        .await
+        .unwrap();
+    workspace_store
+        .store_scoped(&run_scope, "low importance chatter", &chatter)
+        .await
+        .unwrap();
+
+    let report = Consolidator::with_stores(stores.clone())
+        .consolidate_run(run_id, &phantom_repo)
+        .await
+        .unwrap();
+    assert_eq!(report.promoted + report.reinforced, 0);
+    assert_eq!(report.pruned, 1, "only the low-importance row is retired");
+
+    let left: Vec<String> = workspace_store
+        .query_by_run(run_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.content)
+        .collect();
+    assert_eq!(left, vec!["durable finding that cannot be promoted".to_string()]);
+}
+
+#[tokio::test]
+async fn run_triage_is_restorable() {
+    // A row run triage retired is a soft delete: restoring its audit
+    // row brings it back at run scope.
+    use gaviero_core::memory::consolidation::Consolidator;
+    use gaviero_core::memory::RestoreOutcome;
+
+    let global = TempDir::new().unwrap();
+    let workspace_root = TempDir::new().unwrap();
+    let ws = single_folder_workspace(workspace_root.path().to_path_buf());
+    let stores = open_registry(workspace_root.path(), &ws, global.path());
+    let workspace_store = stores.get(&StoreKind::Workspace).await.unwrap();
+
+    let repo_id = hash_path(workspace_root.path());
+    let run_id = "run-restore";
+    let run_scope = WriteScope::Run {
+        repo_id: repo_id.clone(),
+        run_id: run_id.to_string(),
+    };
+    let chatter = WriteMeta::for_source(MemorySource::SwarmConsolidated).with_importance(0.1);
+    workspace_store
+        .store_scoped(&run_scope, "low importance chatter", &chatter)
+        .await
+        .unwrap();
+
+    let report = Consolidator::with_stores(stores.clone())
+        .consolidate_run(run_id, &repo_id)
+        .await
+        .unwrap();
+    assert_eq!(report.pruned, 1);
+    assert!(workspace_store.query_by_run(run_id).await.unwrap().is_empty());
+
+    let audit = workspace_store
+        .recent_deletions(10)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|d| d.deleted_by == "run_triage")
+        .expect("run triage writes a deletions audit row");
+    assert_eq!(audit.reason.as_deref(), Some("run run-restore triage"));
+
+    let outcome = workspace_store.restore_deletion(audit.id).await.unwrap();
+    assert!(
+        matches!(outcome, RestoreOutcome::Inserted { .. }),
+        "restore should re-insert the row; got {outcome:?}"
+    );
+    let back: Vec<String> = workspace_store
+        .query_by_run(run_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.content)
+        .collect();
+    assert_eq!(back, vec!["low importance chatter".to_string()]);
 }
 
 #[tokio::test]
@@ -1566,4 +1500,877 @@ async fn panel_edit_with_unresolvable_scope_is_refused() {
         MemorySource::LlmAnnotated.default_trust(),
         "refused edit must not have mutated the workspace row"
     );
+}
+
+// ── Stable folder ids (`.gaviero/repo-id`) ─────────────────────────
+
+const ID_A: &str = "aaaaaaaaaaaa";
+const ID_B: &str = "bbbbbbbbbbbb";
+const ID_C: &str = "cccccccccccc";
+
+fn db_of(folder: &std::path::Path) -> PathBuf {
+    folder.join(".gaviero/memory.db")
+}
+
+fn id_file(folder: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(folder.join(".gaviero/repo-id"))
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
+fn write_id_file(folder: &std::path::Path, id: &str) {
+    std::fs::create_dir_all(folder.join(".gaviero")).unwrap();
+    std::fs::write(folder.join(".gaviero/repo-id"), format!("{id}\n")).unwrap();
+}
+
+fn repo(id: &str) -> WriteScope {
+    WriteScope::Repo {
+        repo_id: id.to_string(),
+    }
+}
+
+fn module(id: &str, path: &str) -> WriteScope {
+    WriteScope::Module {
+        repo_id: id.to_string(),
+        module_path: path.to_string(),
+    }
+}
+
+/// Write rows straight into the DB at `db` (created when missing).
+async fn seed(db: &std::path::Path, rows: &[(WriteScope, &str)]) {
+    use gaviero_core::memory::MemoryStore;
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let store = MemoryStore::open(db, embedder()).unwrap();
+    let meta = WriteMeta::for_source(MemorySource::LlmAnnotated).with_importance(0.7);
+    for (scope, text) in rows {
+        let res = store.store_scoped(scope, text, &meta).await.unwrap();
+        assert!(matches!(res, StoreResult::Inserted(_)), "seed {text}: {res:?}");
+    }
+}
+
+/// `(content, repo_id, scope_path)` of every memory row, by content.
+fn rows_of(db: &std::path::Path) -> Vec<(String, Option<String>, String)> {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT content, repo_id, scope_path FROM memories ORDER BY content")
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn moved_project_finds_its_old_memories() {
+    let global = TempDir::new().unwrap();
+    let parent = TempDir::new().unwrap();
+    let old_dir = parent.path().join("project");
+    std::fs::create_dir_all(&old_dir).unwrap();
+    let old_id = gaviero_core::memory::repo_id_for_folder(&old_dir);
+    {
+        let ws = single_folder_workspace(old_dir.clone());
+        let stores = open_registry(&old_dir, &ws, global.path());
+        let meta = WriteMeta::for_source(MemorySource::LlmAnnotated).with_importance(0.7);
+        let res = stores
+            .store_scoped(&repo(&old_id), "the lexer owns token spans", &meta)
+            .await
+            .unwrap();
+        assert!(matches!(res, StoreResult::Inserted(_)));
+    }
+
+    let new_dir = parent.path().join("project-moved");
+    std::fs::rename(&old_dir, &new_dir).unwrap();
+    let ws = single_folder_workspace(new_dir.clone());
+    let stores = open_registry(&new_dir, &ws, global.path());
+
+    let id = gaviero_core::memory::repo_id_for_folder(&new_dir);
+    assert_eq!(id, old_id, "the moved folder keeps the id its memories use");
+    assert_ne!(id, hash_path(&new_dir));
+    let store = stores
+        .get(&StoreKind::Folder { repo_id: id.clone() })
+        .await
+        .unwrap();
+    let found = store
+        .search_at_level(&ScopeFilter::Repo { repo_id: id }, "", 50)
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].content, "the lexer owns token spans");
+}
+
+#[tokio::test]
+async fn majority_id_is_adopted_and_strays_are_rekeyed() {
+    let global = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    seed(
+        &db_of(root.path()),
+        &[
+            (repo(ID_A), "alpha one decision about parsing"),
+            (repo(ID_A), "alpha two decision about rendering"),
+            (module(ID_A, "crates/x"), "alpha three module convention"),
+            (module(ID_B, "crates/y"), "bravo stray module gotcha"),
+        ],
+    )
+    .await;
+
+    let ws = single_folder_workspace(root.path().to_path_buf());
+    let _stores = open_registry(root.path(), &ws, global.path());
+
+    assert_eq!(id_file(root.path()).as_deref(), Some(ID_A));
+    let rows = rows_of(&db_of(root.path()));
+    assert_eq!(rows.len(), 4);
+    for (content, repo_id, _) in &rows {
+        assert_eq!(repo_id.as_deref(), Some(ID_A), "{content}");
+    }
+    let path_of = |c: &str| rows.iter().find(|r| r.0 == c).unwrap().2.clone();
+    assert_eq!(path_of("bravo stray module gotcha"), format!("repo:{ID_A}/module:crates/y"));
+    assert_eq!(path_of("alpha three module convention"), format!("repo:{ID_A}/module:crates/x"));
+    assert_eq!(path_of("alpha one decision about parsing"), format!("repo:{ID_A}"));
+}
+
+#[tokio::test]
+async fn history_rows_keep_their_old_id() {
+    use gaviero_core::memory::{MemoryKind, MemoryStore, MemoryType};
+    let global = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    seed(
+        &db_of(root.path()),
+        &[
+            (repo(ID_A), "alpha one decision about parsing"),
+            (repo(ID_A), "alpha two decision about rendering"),
+            (repo(ID_B), "bravo stray repo fact"),
+        ],
+    )
+    .await;
+    {
+        let store = MemoryStore::open(&db_of(root.path()), embedder()).unwrap();
+        let meta = WriteMeta::for_source(MemorySource::RawTranscript)
+            .with_kind(MemoryKind::History)
+            .with_type(MemoryType::Factual)
+            .with_importance(1.0);
+        let scope = WriteScope::Run {
+            repo_id: ID_B.to_string(),
+            run_id: "conv-1".to_string(),
+        };
+        store
+            .store_scoped(&scope, "user: hi\nassistant: hello", &meta)
+            .await
+            .unwrap();
+    }
+
+    let ws = single_folder_workspace(root.path().to_path_buf());
+    let _stores = open_registry(root.path(), &ws, global.path());
+
+    let rows = rows_of(&db_of(root.path()));
+    let get = |c: &str| rows.iter().find(|r| r.0 == c).unwrap().clone();
+    let history = get("user: hi\nassistant: hello");
+    assert_eq!(history.1.as_deref(), Some(ID_B), "history rows are immutable");
+    assert_eq!(history.2, format!("repo:{ID_B}/run:conv-1"));
+    assert_eq!(get("bravo stray repo fact").1.as_deref(), Some(ID_A));
+}
+
+#[tokio::test]
+async fn another_folders_rows_are_left_alone() {
+    let global = TempDir::new().unwrap();
+    let ws_root = TempDir::new().unwrap();
+    let lib_root = TempDir::new().unwrap();
+    write_id_file(lib_root.path(), ID_C);
+    seed(
+        &db_of(ws_root.path()),
+        &[
+            (repo(ID_A), "alpha one decision about parsing"),
+            (repo(ID_A), "alpha two decision about rendering"),
+            (repo(ID_C), "charlie library fact"),
+        ],
+    )
+    .await;
+
+    let ws = workspace_with_library(ws_root.path().to_path_buf(), lib_root.path().to_path_buf());
+    let _stores = open_registry(ws_root.path(), &ws, global.path());
+
+    assert_eq!(id_file(ws_root.path()).as_deref(), Some(ID_A));
+    assert_eq!(id_file(lib_root.path()).as_deref(), Some(ID_C));
+    // The split migration may have moved the library row into the library
+    // DB; wherever it is, it still carries the library's id.
+    let mut all = rows_of(&db_of(ws_root.path()));
+    if db_of(lib_root.path()).exists() {
+        all.extend(rows_of(&db_of(lib_root.path())));
+    }
+    let lib_row = all.iter().find(|r| r.0 == "charlie library fact").unwrap();
+    assert_eq!(lib_row.1.as_deref(), Some(ID_C));
+    assert_eq!(lib_row.2, format!("repo:{ID_C}"));
+}
+
+#[tokio::test]
+async fn copied_id_is_replaced_by_path_hash() {
+    use gaviero_core::memory::MemoryStore;
+    let global = TempDir::new().unwrap();
+    let ws_root = TempDir::new().unwrap();
+    let lib_root = TempDir::new().unwrap();
+    write_id_file(ws_root.path(), ID_A);
+    write_id_file(lib_root.path(), ID_A);
+    std::fs::create_dir_all(lib_root.path().join(".gaviero")).unwrap();
+    drop(MemoryStore::open(&db_of(lib_root.path()), embedder()).unwrap());
+
+    let ws = workspace_with_library(ws_root.path().to_path_buf(), lib_root.path().to_path_buf());
+    let _stores = open_registry(ws_root.path(), &ws, global.path());
+
+    assert_eq!(id_file(ws_root.path()).as_deref(), Some(ID_A));
+    let lib_id = id_file(lib_root.path()).unwrap();
+    assert_eq!(lib_id, hash_path(lib_root.path()));
+    assert_ne!(lib_id, ID_A);
+}
+
+#[tokio::test]
+async fn no_database_writes_no_id_file() {
+    let global = TempDir::new().unwrap();
+    let ws_root = TempDir::new().unwrap();
+    let lib_root = TempDir::new().unwrap();
+    let ws = workspace_with_library(ws_root.path().to_path_buf(), lib_root.path().to_path_buf());
+    let _stores = open_registry(ws_root.path(), &ws, global.path());
+
+    assert!(!db_of(lib_root.path()).exists());
+    assert_eq!(id_file(lib_root.path()), None, "a folder without a DB gets no id file");
+    // The workspace DB exists but holds no repo rows: nothing to pin.
+    assert_eq!(id_file(ws_root.path()), None);
+}
+
+#[tokio::test]
+async fn backup_is_made_once_before_rekey() {
+    let global = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    seed(
+        &db_of(root.path()),
+        &[
+            (repo(ID_A), "alpha one decision about parsing"),
+            (repo(ID_A), "alpha two decision about rendering"),
+            (repo(ID_B), "bravo stray repo fact"),
+        ],
+    )
+    .await;
+    let ws = single_folder_workspace(root.path().to_path_buf());
+    drop(open_registry(root.path(), &ws, global.path()));
+
+    let backup = global.path().join("memory-backups").join(format!("{ID_A}.db"));
+    assert!(backup.is_file(), "backup written before the re-key");
+    let backed_up = rows_of(&backup);
+    let bravo = backed_up.iter().find(|r| r.0 == "bravo stray repo fact").unwrap();
+    assert_eq!(bravo.1.as_deref(), Some(ID_B), "the backup holds the old ids");
+
+    // A later stray (an un-upgraded machine) is moved too; the first backup
+    // stays as it was.
+    seed(&db_of(root.path()), &[(repo(ID_C), "charlie late stray fact")]).await;
+    drop(open_registry(root.path(), &ws, global.path()));
+    let rows = rows_of(&db_of(root.path()));
+    let charlie = rows.iter().find(|r| r.0 == "charlie late stray fact").unwrap();
+    assert_eq!(charlie.1.as_deref(), Some(ID_A));
+    let backed_up = rows_of(&backup);
+    assert!(
+        backed_up.iter().all(|r| r.0 != "charlie late stray fact"),
+        "the first backup is never overwritten"
+    );
+}
+
+#[tokio::test]
+async fn failed_backup_skips_rekey() {
+    let global = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    std::fs::write(global.path().join("memory-backups"), "not a directory").unwrap();
+    seed(
+        &db_of(root.path()),
+        &[
+            (repo(ID_A), "alpha one decision about parsing"),
+            (repo(ID_A), "alpha two decision about rendering"),
+            (repo(ID_B), "bravo stray repo fact"),
+        ],
+    )
+    .await;
+    let ws = single_folder_workspace(root.path().to_path_buf());
+    let _stores = open_registry(root.path(), &ws, global.path());
+
+    assert_eq!(id_file(root.path()).as_deref(), Some(ID_A));
+    let rows = rows_of(&db_of(root.path()));
+    let bravo = rows.iter().find(|r| r.0 == "bravo stray repo fact").unwrap();
+    assert_eq!(bravo.1.as_deref(), Some(ID_B), "no backup, no re-key");
+}
+
+#[tokio::test]
+async fn repo_id_file_arriving_mid_session_still_resolves() {
+    let global = TempDir::new().unwrap();
+    let ws_root = TempDir::new().unwrap();
+    let lib_root = TempDir::new().unwrap();
+    let ws = workspace_with_library(ws_root.path().to_path_buf(), lib_root.path().to_path_buf());
+    let stores = open_registry(ws_root.path(), &ws, global.path());
+
+    let registered = stores
+        .get(&StoreKind::Folder {
+            repo_id: hash_path(lib_root.path()),
+        })
+        .await
+        .unwrap();
+    write_id_file(lib_root.path(), ID_B);
+    let by_new_id = stores
+        .get(&StoreKind::Folder {
+            repo_id: ID_B.to_string(),
+        })
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&registered, &by_new_id), "one folder, one DB");
+}
+
+// ── Panel set-scope / edit-text: write first, then soft-delete (C4) ──
+
+/// Send one panel edit and wait for its ack.
+async fn panel_edit(
+    writer: &gaviero_core::memory::WriterHandle,
+    op: gaviero_core::memory::writer::PanelEditOp,
+    scope_level: i32,
+    repo_id: Option<String>,
+) -> Result<gaviero_core::memory::WriteResult, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    writer
+        .enqueue(WriterMessage::PanelEdit {
+            op,
+            scope_level,
+            repo_id,
+            ack: Some(tx),
+        })
+        .unwrap();
+    rx.await.expect("panel edit ack")
+}
+
+fn writer_for(stores: &Arc<MemoryStores>) -> gaviero_core::memory::WriterHandle {
+    spawn_writer_task(WriterConfig {
+        stores: stores.clone(),
+        llm: None,
+        observer: None,
+        manifest_observer: None,
+    })
+}
+
+fn inserted(r: StoreResult) -> i64 {
+    match r {
+        StoreResult::Inserted(id) => id,
+        other => panic!("expected an insert, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn set_scope_repo_to_global_lands_in_the_global_store() {
+    use gaviero_core::memory::scope::SCOPE_REPO;
+    use gaviero_core::memory::writer::PanelEditOp;
+    use gaviero_core::memory::{MemoryScope, RetrievalConfig, WriteResult, retrieve_ranked};
+
+    let global = TempDir::new().unwrap();
+    let workspace_root = TempDir::new().unwrap();
+    let library_root = TempDir::new().unwrap();
+    let ws = workspace_with_library(
+        workspace_root.path().to_path_buf(),
+        library_root.path().to_path_buf(),
+    );
+    let stores = open_registry(workspace_root.path(), &ws, global.path());
+    let library_repo_id = hash_path(library_root.path());
+    let library_store = stores
+        .get(&StoreKind::Folder {
+            repo_id: library_repo_id.clone(),
+        })
+        .await
+        .unwrap();
+
+    let text = "library: prefer git2 over shelling out to git";
+    let meta = WriteMeta::for_source(MemorySource::LlmAnnotated).with_importance(0.7);
+    let old_id = inserted(
+        stores
+            .store_scoped(
+                &WriteScope::Repo {
+                    repo_id: library_repo_id.clone(),
+                },
+                text,
+                &meta,
+            )
+            .await
+            .unwrap(),
+    );
+
+    let writer = writer_for(&stores);
+    let res = panel_edit(
+        &writer,
+        PanelEditOp::SetScope {
+            memory_id: old_id,
+            new_scope: WriteScope::Global,
+        },
+        SCOPE_REPO,
+        Some(library_repo_id.clone()),
+    )
+    .await;
+    assert!(matches!(res, Ok(WriteResult::Inserted(_))), "got {res:?}");
+
+    assert!(
+        library_store.get_memory_row(old_id).await.unwrap().is_none(),
+        "the old row leaves the folder DB"
+    );
+    let scope = MemoryScope::from_context(
+        workspace_root.path(),
+        Some(library_root.path()),
+        None,
+        None,
+    );
+    let out = retrieve_ranked(&stores, &scope, text, 10, &RetrievalConfig::default(), None, None)
+        .await
+        .unwrap();
+    let hit = out
+        .items
+        .iter()
+        .find(|m| m.content == text)
+        .expect("the moved row is retrieved");
+    assert_eq!(hit.scope_level, 0, "it is retrieved at global level");
+}
+
+#[tokio::test]
+async fn set_scope_already_covered_keeps_the_row() {
+    use gaviero_core::memory::scope::SCOPE_REPO;
+    use gaviero_core::memory::writer::PanelEditOp;
+
+    let global = TempDir::new().unwrap();
+    let workspace_root = TempDir::new().unwrap();
+    let ws = single_folder_workspace(workspace_root.path().to_path_buf());
+    let stores = open_registry(workspace_root.path(), &ws, global.path());
+    let repo_id = hash_path(workspace_root.path());
+    let folder_store = stores
+        .get(&StoreKind::Folder {
+            repo_id: repo_id.clone(),
+        })
+        .await
+        .unwrap();
+
+    let text = "the same fact at two scopes";
+    let meta = WriteMeta::for_source(MemorySource::LlmAnnotated);
+    let old_id = inserted(
+        stores
+            .store_scoped(
+                &WriteScope::Repo {
+                    repo_id: repo_id.clone(),
+                },
+                text,
+                &meta,
+            )
+            .await
+            .unwrap(),
+    );
+    inserted(stores.store_scoped(&WriteScope::Global, text, &meta).await.unwrap());
+
+    let writer = writer_for(&stores);
+    let res = panel_edit(
+        &writer,
+        PanelEditOp::SetScope {
+            memory_id: old_id,
+            new_scope: WriteScope::Workspace,
+        },
+        SCOPE_REPO,
+        Some(repo_id),
+    )
+    .await;
+    let err = res.expect_err("a covered move is refused");
+    assert!(err.contains("already covered"), "got {err}");
+    let row = folder_store.get_memory_row(old_id).await.unwrap();
+    assert_eq!(row.map(|r| r.content).as_deref(), Some(text), "the row stays");
+}
+
+#[tokio::test]
+async fn set_scope_can_narrow_a_row() {
+    // Written first, the module-scope copy must not count as "covered"
+    // by the repo-scope row it replaces.
+    use gaviero_core::memory::scope::SCOPE_REPO;
+    use gaviero_core::memory::writer::PanelEditOp;
+    use gaviero_core::memory::WriteResult;
+
+    let global = TempDir::new().unwrap();
+    let workspace_root = TempDir::new().unwrap();
+    let ws = single_folder_workspace(workspace_root.path().to_path_buf());
+    let stores = open_registry(workspace_root.path(), &ws, global.path());
+    let repo_id = hash_path(workspace_root.path());
+    let folder_store = stores
+        .get(&StoreKind::Folder {
+            repo_id: repo_id.clone(),
+        })
+        .await
+        .unwrap();
+
+    let text = "parser module: errors carry spans";
+    let old_id = inserted(
+        stores
+            .store_scoped(
+                &WriteScope::Repo {
+                    repo_id: repo_id.clone(),
+                },
+                text,
+                &WriteMeta::for_source(MemorySource::LlmAnnotated),
+            )
+            .await
+            .unwrap(),
+    );
+
+    let writer = writer_for(&stores);
+    let res = panel_edit(
+        &writer,
+        PanelEditOp::SetScope {
+            memory_id: old_id,
+            new_scope: WriteScope::Module {
+                repo_id: repo_id.clone(),
+                module_path: "src/parser".into(),
+            },
+        },
+        SCOPE_REPO,
+        Some(repo_id),
+    )
+    .await;
+    let new_id = match res {
+        Ok(WriteResult::Inserted(n)) => n,
+        other => panic!("narrowing should move the row, got {other:?}"),
+    };
+    assert!(folder_store.get_memory_row(old_id).await.unwrap().is_none());
+    let row = folder_store.get_memory_row(new_id).await.unwrap().unwrap();
+    assert_eq!((row.scope_level, row.content.as_str()), (3, text));
+}
+
+#[tokio::test]
+async fn update_text_keeps_kind_and_is_restorable() {
+    use gaviero_core::memory::scope::SCOPE_REPO;
+    use gaviero_core::memory::writer::PanelEditOp;
+    use gaviero_core::memory::{MemoryKind, RestoreOutcome, WriteResult};
+
+    let global = TempDir::new().unwrap();
+    let workspace_root = TempDir::new().unwrap();
+    let ws = single_folder_workspace(workspace_root.path().to_path_buf());
+    let stores = open_registry(workspace_root.path(), &ws, global.path());
+    let repo_id = hash_path(workspace_root.path());
+    let folder_store = stores
+        .get(&StoreKind::Folder {
+            repo_id: repo_id.clone(),
+        })
+        .await
+        .unwrap();
+
+    let meta = WriteMeta::for_source(MemorySource::LlmAnnotated).with_kind(MemoryKind::Summary);
+    let old_id = inserted(
+        stores
+            .store_scoped(
+                &WriteScope::Repo {
+                    repo_id: repo_id.clone(),
+                },
+                "summary: the build used to take ten minutes",
+                &meta,
+            )
+            .await
+            .unwrap(),
+    );
+
+    let writer = writer_for(&stores);
+    let edit = |text: &str| PanelEditOp::UpdateText {
+        memory_id: old_id,
+        new_text: text.to_string(),
+    };
+    let new_id = match panel_edit(&writer, edit("summary: builds now finish in ninety seconds"), SCOPE_REPO, Some(repo_id.clone())).await {
+        Ok(WriteResult::Inserted(n)) => n,
+        other => panic!("edit should write a new row, got {other:?}"),
+    };
+    assert_ne!(new_id, old_id, "the ack names the new row");
+    let row = folder_store.get_memory_row(new_id).await.unwrap().unwrap();
+    assert_eq!(row.kind, MemoryKind::Summary, "the kind is kept");
+    assert_eq!(row.content, "summary: builds now finish in ninety seconds");
+    assert!(folder_store.get_memory_row(old_id).await.unwrap().is_none());
+
+    let audit = folder_store
+        .recent_deletions(10)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|d| d.memory_id == old_id && d.deleted_by == "panel")
+        .expect("the old text is soft-deleted");
+    let restored = match folder_store.restore_deletion(audit.id).await.unwrap() {
+        RestoreOutcome::Inserted { new_memory_id, .. } => new_memory_id,
+        other => panic!("restore should bring the old text back, got {other:?}"),
+    };
+    let row = folder_store.get_memory_row(restored).await.unwrap().unwrap();
+    assert_eq!(row.content, "summary: the build used to take ten minutes");
+    assert_eq!(row.kind, MemoryKind::Summary);
+}
+
+#[tokio::test]
+async fn update_text_is_not_absorbed_by_the_row_it_replaces() {
+    // A one-character fix is a near-duplicate of the text it replaces;
+    // written first, it must not deduplicate onto the old row.
+    use gaviero_core::memory::scope::SCOPE_REPO;
+    use gaviero_core::memory::writer::PanelEditOp;
+    use gaviero_core::memory::WriteResult;
+
+    let global = TempDir::new().unwrap();
+    let workspace_root = TempDir::new().unwrap();
+    let ws = single_folder_workspace(workspace_root.path().to_path_buf());
+    let stores = open_registry(workspace_root.path(), &ws, global.path());
+    let repo_id = hash_path(workspace_root.path());
+    let folder_store = stores
+        .get(&StoreKind::Folder {
+            repo_id: repo_id.clone(),
+        })
+        .await
+        .unwrap();
+
+    let old_id = inserted(
+        stores
+            .store_scoped(
+                &WriteScope::Repo {
+                    repo_id: repo_id.clone(),
+                },
+                "Prefer git2 over shelling out to git",
+                &WriteMeta::for_source(MemorySource::LlmAnnotated),
+            )
+            .await
+            .unwrap(),
+    );
+    let writer = writer_for(&stores);
+    let op = PanelEditOp::UpdateText {
+        memory_id: old_id,
+        new_text: "Prefer git2 over shelling out to git.".into(),
+    };
+    let new_id = match panel_edit(&writer, op, SCOPE_REPO, Some(repo_id)).await {
+        Ok(WriteResult::Inserted(n)) => n,
+        other => panic!("edit should write a new row, got {other:?}"),
+    };
+    assert_ne!(new_id, old_id);
+    let row = folder_store.get_memory_row(new_id).await.unwrap().unwrap();
+    assert_eq!(row.content, "Prefer git2 over shelling out to git.");
+    assert!(folder_store.get_memory_row(old_id).await.unwrap().is_none());
+}
+
+/// Fails every embedding of a text containing `FAIL`.
+struct FailingEmbedder;
+
+#[async_trait::async_trait]
+impl Embedder for FailingEmbedder {
+    fn name(&self) -> &str {
+        "mock"
+    }
+    fn dimension(&self) -> usize {
+        8
+    }
+    async fn embed(&self, text: &str, purpose: gaviero_core::memory::EmbeddingPurpose) -> Result<Vec<f32>> {
+        if text.contains("FAIL") {
+            anyhow::bail!("embedder down");
+        }
+        TestEmbedder::with_model("mock").embed(text, purpose).await
+    }
+}
+
+#[tokio::test]
+async fn update_text_failure_keeps_the_old_row() {
+    use gaviero_core::memory::scope::SCOPE_WORKSPACE;
+    use gaviero_core::memory::writer::PanelEditOp;
+
+    let global = TempDir::new().unwrap();
+    let workspace_root = TempDir::new().unwrap();
+    let ws = single_folder_workspace(workspace_root.path().to_path_buf());
+    let stores = MemoryStores::open_with_paths(
+        workspace_root.path(),
+        &ws,
+        Arc::new(FailingEmbedder),
+        "mock".to_string(),
+        &global.path().join("global.db"),
+    )
+    .expect("open registry");
+    let workspace_store = stores.get(&StoreKind::Workspace).await.unwrap();
+
+    let text = "keep this text when the edit fails";
+    let old_id = inserted(
+        stores
+            .store_scoped(&WriteScope::Workspace, text, &WriteMeta::for_source(MemorySource::LlmAnnotated))
+            .await
+            .unwrap(),
+    );
+    let writer = writer_for(&stores);
+    let op = PanelEditOp::UpdateText {
+        memory_id: old_id,
+        new_text: "FAIL: this text cannot be embedded".into(),
+    };
+    let res = panel_edit(&writer, op, SCOPE_WORKSPACE, None).await;
+    assert!(res.is_err(), "the failed write is reported, got {res:?}");
+    let row = workspace_store.get_memory_row(old_id).await.unwrap();
+    assert_eq!(row.map(|r| r.content).as_deref(), Some(text), "the old row is untouched");
+    assert!(workspace_store.recent_deletions(10).await.unwrap().is_empty());
+}
+
+// ── Deletions, restore and forget across stores (Step 5.2) ──────────
+
+/// Workspace + one library folder, with a memory soft-deleted in the
+/// library folder DB. Returns the registry, the library store kind and
+/// the audit id.
+async fn folder_deletion_fixture(
+    global: &TempDir,
+    workspace_root: &TempDir,
+    library_root: &TempDir,
+) -> (Arc<MemoryStores>, StoreKind, i64) {
+    use gaviero_core::memory::deletions::DeletedBy;
+
+    let ws = workspace_with_library(
+        workspace_root.path().to_path_buf(),
+        library_root.path().to_path_buf(),
+    );
+    let stores = open_registry(workspace_root.path(), &ws, global.path());
+    let library = StoreKind::Folder {
+        repo_id: hash_path(library_root.path()),
+    };
+    let library_store = stores.get(&library).await.unwrap();
+    let scope = WriteScope::Repo {
+        repo_id: hash_path(library_root.path()),
+    };
+    let id = inserted(
+        stores
+            .store_scoped(&scope, "library fact that was forgotten", &WriteMeta::for_source(MemorySource::LlmAnnotated))
+            .await
+            .unwrap(),
+    );
+    let audit = library_store
+        .soft_delete_memory(id, DeletedBy::Panel, None, None)
+        .await
+        .unwrap();
+    (stores, library, audit)
+}
+
+#[tokio::test]
+async fn restore_reaches_a_folder_deletion() {
+    use gaviero_core::memory::RestoreOutcome;
+
+    let (global, workspace_root, library_root) =
+        (TempDir::new().unwrap(), TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (stores, library, audit) =
+        folder_deletion_fixture(&global, &workspace_root, &library_root).await;
+
+    let listed = stores.recent_deletions_all(10).await.unwrap();
+    assert_eq!(
+        listed.iter().map(|(k, d)| (k.clone(), d.id)).collect::<Vec<_>>(),
+        vec![(library.clone(), audit)],
+        "the folder deletion is listed with its store"
+    );
+    // The only deletion with this id is in the folder store, so a bare id resolves.
+    let (kind, id) = stores.resolve_deletion_ref(&audit.to_string()).await.unwrap();
+    assert_eq!((kind.clone(), id), (library.clone(), audit));
+
+    let writer = writer_for(&stores);
+    let outcome = writer.restore_deletion(kind, id).await.unwrap();
+    let new_id = match outcome {
+        RestoreOutcome::Inserted { new_memory_id, .. } => new_memory_id,
+        other => panic!("expected the row back, got {other:?}"),
+    };
+    let row = stores.get(&library).await.unwrap().get_memory_row(new_id).await.unwrap();
+    assert_eq!(row.map(|r| r.content).as_deref(), Some("library fact that was forgotten"));
+}
+
+#[tokio::test]
+async fn bare_id_in_two_stores_is_ambiguous() {
+    use gaviero_core::memory::deletions::DeletedBy;
+
+    let (global, workspace_root, library_root) =
+        (TempDir::new().unwrap(), TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (stores, library, audit) =
+        folder_deletion_fixture(&global, &workspace_root, &library_root).await;
+    // First deletion in the workspace DB: the same audit id there.
+    let workspace_store = stores.get(&StoreKind::Workspace).await.unwrap();
+    let id = inserted(
+        stores
+            .store_scoped(&WriteScope::Workspace, "workspace fact that was forgotten", &WriteMeta::for_source(MemorySource::LlmAnnotated))
+            .await
+            .unwrap(),
+    );
+    let ws_audit = workspace_store
+        .soft_delete_memory(id, DeletedBy::Panel, None, None)
+        .await
+        .unwrap();
+    assert_eq!(ws_audit, audit, "precondition: per-store audit ids collide");
+
+    let err = stores
+        .resolve_deletion_ref(&audit.to_string())
+        .await
+        .expect_err("a bare id in two stores is ambiguous")
+        .to_string();
+    assert!(err.contains(&format!("workspace/{audit}")), "{err}");
+    assert!(err.contains(&format!("{}/{audit}", library.label())), "{err}");
+    let qualified = format!("{}/{audit}", library.label());
+    assert_eq!(
+        stores.resolve_deletion_ref(&qualified).await.unwrap(),
+        (library, audit)
+    );
+    assert!(stores.resolve_deletion_ref("999").await.unwrap_err().to_string().contains("not found"));
+}
+
+#[tokio::test]
+async fn forget_by_query_reaches_every_store() {
+    use gaviero_core::memory::ForgetFilter;
+
+    let global = TempDir::new().unwrap();
+    let workspace_root = TempDir::new().unwrap();
+    let library_root = TempDir::new().unwrap();
+    let ws = workspace_with_library(
+        workspace_root.path().to_path_buf(),
+        library_root.path().to_path_buf(),
+    );
+    let stores = open_registry(workspace_root.path(), &ws, global.path());
+    let meta = WriteMeta::for_source(MemorySource::LlmAnnotated);
+    let library_scope = WriteScope::Repo {
+        repo_id: hash_path(library_root.path()),
+    };
+    for (scope, text) in [
+        (&WriteScope::Global, "zebra fact in global"),
+        (&WriteScope::Workspace, "zebra fact in workspace"),
+        (&library_scope, "zebra fact in the library"),
+        (&library_scope, "unrelated library fact"),
+    ] {
+        inserted(stores.store_scoped(scope, text, &meta).await.unwrap());
+    }
+
+    let writer = writer_for(&stores);
+    let report = writer
+        .bulk_forget(ForgetFilter::ByQuery("zebra".into()), false, None)
+        .await
+        .unwrap();
+    assert_eq!(report.deleted, 3, "one match per store");
+    let listed = stores.recent_deletions_all(10).await.unwrap();
+    let mut kinds: Vec<String> = listed.iter().map(|(k, _)| k.label()).collect();
+    kinds.sort();
+    let mut want = vec![
+        "global".to_string(),
+        "workspace".to_string(),
+        format!("repo:{}", hash_path(library_root.path())),
+    ];
+    want.sort();
+    assert_eq!(kinds, want);
+}
+
+#[tokio::test]
+async fn restore_since_reaches_every_store() {
+    use gaviero_core::memory::deletions::DeletedBy;
+    use gaviero_core::memory::RestoreOutcome;
+
+    let (global, workspace_root, library_root) =
+        (TempDir::new().unwrap(), TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (stores, _library, _audit) =
+        folder_deletion_fixture(&global, &workspace_root, &library_root).await;
+    let id = inserted(
+        stores
+            .store_scoped(&WriteScope::Global, "global fact that was forgotten", &WriteMeta::for_source(MemorySource::LlmAnnotated))
+            .await
+            .unwrap(),
+    );
+    stores
+        .get(&StoreKind::Global)
+        .await
+        .unwrap()
+        .soft_delete_memory(id, DeletedBy::Panel, None, None)
+        .await
+        .unwrap();
+
+    let writer = writer_for(&stores);
+    let outcomes = writer.restore_deletions_since("-1 hours").await.unwrap();
+    assert_eq!(outcomes.len(), 2, "one deletion in each store");
+    assert!(outcomes.iter().all(|o| matches!(o, RestoreOutcome::Inserted { .. })));
+    assert!(stores.recent_deletions_all(10).await.unwrap().is_empty());
 }

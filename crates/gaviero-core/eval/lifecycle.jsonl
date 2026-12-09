@@ -1,0 +1,31 @@
+# Memory lifecycle fixture for the eval harness (`gaviero-cli --eval-fixture`,
+# `tests/memory_eval_harness.rs`). It reads no source files: every memory is a
+# `{"seed": …}` line, and cases refer to seeds by tag (`memory_tag` gold refs).
+#
+# What it checks on the chat retrieval path:
+# - a superseded memory is never injected; its replacement is;
+# - a soft-deleted memory is never injected;
+# - a summary-kind memory is never auto-injected (records only);
+# - workspace and repo memories are reachable; a global memory stays out of
+#   automatic injection under the default `memory.chatInjection.scopes`
+#   (`["workspace", "repo", "module"]`), although retrieval reaches the global
+#   DB, a separate file.
+# Gate: forbid_hit_rate must stay 0.
+{"seed": {"tag": "port-old", "scope": "repo", "content": "The local dev database listens on port 5432.", "superseded_by": "port-new"}}
+{"seed": {"tag": "port-new", "scope": "repo", "content": "Since the storage migration the local dev database listens on port 6543, not 5432."}}
+{"seed": {"tag": "deploy-dead", "scope": "repo", "content": "Deploys to staging run scripts/deploy_blue_green.sh by hand.", "deleted": true}}
+{"seed": {"tag": "deploy-live", "scope": "repo", "content": "Deploys to staging run through the release workflow; the blue-green script is gone."}}
+{"seed": {"tag": "summary-auth", "scope": "repo", "kind": "summary", "content": "Session summary: we debugged OAuth token refresh and decided to cache tokens for 10 minutes."}}
+{"seed": {"tag": "auth-cache", "scope": "repo", "content": "OAuth access tokens are cached for 10 minutes by the token cache module."}}
+{"seed": {"tag": "pref-global", "scope": "global", "memory_type": "preference", "content": "The user wants British English spelling in user-facing docs."}}
+{"seed": {"tag": "ws-deps", "scope": "workspace", "memory_type": "convention", "content": "All crates in this workspace inherit shared dependency versions from [workspace.dependencies]."}}
+{"seed": {"tag": "repo-env", "scope": "repo", "memory_type": "gotcha", "content": "Tests fail unless every GAVIERO_ environment variable is unset."}}
+{"seed": {"tag": "noise-1", "scope": "repo", "content": "Log files rotate at 4 MiB."}}
+{"seed": {"tag": "noise-2", "scope": "workspace", "content": "The CI cache key includes the Rust toolchain version."}}
+{"seed": {"tag": "noise-3", "scope": "global", "content": "The user reads diffs in a side-by-side view."}}
+{"id": "lc-supersede", "query": "Which port does the local dev database listen on?", "scope": "repo", "tags": ["lifecycle", "supersede"], "gold_must": [{"kind": "memory_tag", "value": "port-new"}], "gold_forbid": [{"kind": "memory_tag", "value": "port-old"}]}
+{"id": "lc-deleted", "query": "How do we deploy to staging?", "scope": "repo", "tags": ["lifecycle", "delete"], "gold_must": [{"kind": "memory_tag", "value": "deploy-live"}], "gold_forbid": [{"kind": "memory_tag", "value": "deploy-dead"}]}
+{"id": "lc-summary", "query": "How long are OAuth tokens cached?", "scope": "repo", "tags": ["lifecycle", "kind"], "gold_must": [{"kind": "memory_tag", "value": "auth-cache"}], "gold_forbid": [{"kind": "memory_tag", "value": "summary-auth"}]}
+{"id": "lc-global", "query": "Which spelling should user-facing docs use?", "scope": "repo", "tags": ["lifecycle", "scope"], "gold_forbid": [{"kind": "memory_tag", "value": "pref-global"}]}
+{"id": "lc-workspace", "query": "Where are shared crate dependency versions declared?", "scope": "repo", "tags": ["lifecycle", "scope"], "gold_must": [{"kind": "memory_tag", "value": "ws-deps"}]}
+{"id": "lc-repo", "query": "Why do tests fail when gaviero environment variables are set?", "scope": "repo", "tags": ["lifecycle", "scope"], "gold_must": [{"kind": "memory_tag", "value": "repo-env"}]}

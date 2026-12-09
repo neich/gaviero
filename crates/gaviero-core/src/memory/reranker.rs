@@ -1,6 +1,6 @@
 //! Tier B / B2: Cross-encoder reranker stage for retrieval.
 //!
-//! Inserts a rerank step between hybrid retrieval and the final ranking.
+//! Inserts a rerank step between vector retrieval and the final ranking.
 //! A cross-encoder jointly scores `(query, candidate.text)` pairs and
 //! returns a per-candidate relevance score; the caller blends it with
 //! the existing composite score (default `0.6 * rerank + 0.4 * composite`).
@@ -526,8 +526,9 @@ pub fn apply_reranker_blend(
     for (dest, src) in new_order.iter().enumerate() {
         pool[dest] = original[*src].clone();
     }
-    for (i, (_, _, blended)) in new_meta.iter().enumerate() {
+    for (i, (raw, _, blended)) in new_meta.iter().enumerate() {
         pool[i].final_score = *blended;
+        pool[i].rerank_score = Some(*raw);
     }
     new_meta
 }

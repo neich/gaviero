@@ -1,27 +1,24 @@
 //! Tier A / A4 + C1.5 TUI memory panel surface, plus the small
-//! read helpers the panel and the B6 telemetry classifier rely on.
+//! read helpers the panel relies on.
 //!
 //! Carved out of `store/mod.rs` (Phase 4.6). Owns:
 //!
 //! - panel **read** queries — `recent_memories_by_kind`,
 //!   `recent_memories`, `recent_memories_for_run`, `scope_summary`,
 //!   `get_content`, `get_memory_kind`, `find_memory_by_tag`,
-//!   `embedding_for`,
-//! - panel **edit** writes — `delete_memory_by_id`, `set_trust_score`,
-//!   `change_memory_scope`, `update_memory_text`,
+//! - panel **edit** support — `set_trust_score`, and `rewrite_source`
+//!   (the parts a set-scope / edit-text replacement is written from; the
+//!   writer task writes it first, then soft-deletes the old row),
 //! - two `#[doc(hidden)]` test-only helpers (`force_age_for_test`,
 //!   `count_audit_for_test`).
 //!
-//! Direct hard-deletes (`delete_memory_by_id`) are kept here even
-//! though they sound like a deletions concern — they're the panel's
-//! `d` action, and unlike the audited C2 path they don't touch the
-//! `deletions` table. The audited path lives in
+//! Panel deletes go through the audited soft-delete in
 //! `store/deletions_ops.rs`.
 
 use anyhow::{Context, Result, anyhow};
 
-use super::{MemoryStore, blob_to_embedding};
-use crate::memory::scope::{MemoryType, StoreResult, Trust, WriteMeta, WriteScope};
+use super::MemoryStore;
+use crate::memory::scope::{MemoryType, Trust, WriteMeta, WriteScope};
 use crate::memory::scoring::ScoredMemory;
 use crate::memory::trust_defaults::MemorySource;
 
@@ -114,8 +111,8 @@ impl MemoryStore {
                         .parse()
                         .unwrap_or(crate::memory::kind::MemoryKind::Record),
                     raw_similarity: 0.0,
-                    fts_rank: None,
                     final_score: 0.0,
+                    rerank_score: None,
                 })
             })
             .context("running recent_memories_by_kind")?;
@@ -176,8 +173,8 @@ impl MemoryStore {
                         .parse()
                         .unwrap_or(crate::memory::kind::MemoryKind::Record),
                     raw_similarity: 0.0,
-                    fts_rank: None,
                     final_score: 0.0,
+                    rerank_score: None,
                 })
             })
             .context("running recent_memories")?;
@@ -281,8 +278,8 @@ impl MemoryStore {
                         .parse()
                         .unwrap_or(crate::memory::kind::MemoryKind::Record),
                     raw_similarity: 0.0,
-                    fts_rank: None,
                     final_score: 0.0,
+                    rerank_score: None,
                 })
             })
             .context("running recent_memories_for_run")?;
@@ -322,8 +319,7 @@ impl MemoryStore {
         Ok(out)
     }
 
-    /// B6: fetch a memory's `content` text by id. Used by the
-    /// telemetry classifier's substring-match path.
+    /// Fetch a memory's `content` text by id.
     pub async fn get_content(&self, memory_id: i64) -> Result<Option<String>> {
         let conn = self.conn.lock().await;
         let row: Result<String, rusqlite::Error> = conn.query_row(
@@ -496,53 +492,7 @@ impl MemoryStore {
         }
     }
 
-    /// B6: fetch the embedding blob for a memory id (returns the row's
-    /// vector as `Vec<f32>`). Used by the telemetry classifier so the
-    /// per-injected-memory cosine doesn't need to re-embed.
-    pub async fn embedding_for(&self, memory_id: i64) -> Result<Option<Vec<f32>>> {
-        let conn = self.conn.lock().await;
-        let row: Result<Vec<u8>, rusqlite::Error> = conn.query_row(
-            "SELECT embedding FROM memories WHERE id = ?1",
-            rusqlite::params![memory_id],
-            |r| r.get(0),
-        );
-        match row {
-            Ok(blob) if blob.is_empty() => Ok(None),
-            Ok(blob) => Ok(blob_to_embedding(&blob)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(anyhow!("reading embedding: {e}")),
-        }
-    }
-
     // ── Panel edits (Tier A / A4) ───────────────────────────────
-
-    /// Delete a memory row by id (Panel `d`). Returns the number of
-    /// rows affected — zero means the id no longer existed (already
-    /// pruned or a UI race).
-    pub async fn delete_memory_by_id(&self, memory_id: i64) -> Result<usize> {
-        let conn = self.conn.lock().await;
-        // Drop adjacent vec rows first so the memories delete doesn't
-        // leave dangling vector entries. All three deletes are idempotent.
-        let _ = conn.execute(
-            "DELETE FROM vec_memories_scoped WHERE memory_id = ?1",
-            rusqlite::params![memory_id],
-        );
-        let _ = conn.execute(
-            "DELETE FROM vec_memories WHERE memory_id = ?1",
-            rusqlite::params![memory_id],
-        );
-        let _ = conn.execute(
-            "DELETE FROM memory_access_log WHERE memory_id = ?1",
-            rusqlite::params![memory_id],
-        );
-        let n = conn
-            .execute(
-                "DELETE FROM memories WHERE id = ?1",
-                rusqlite::params![memory_id],
-            )
-            .context("deleting memory row")?;
-        Ok(n)
-    }
 
     /// Test-only helper: backdate `updated_at` and `last_accessed_at`
     /// of a memory by `days_old` days. Integration tests for B4 decay
@@ -608,111 +558,29 @@ impl MemoryStore {
         Ok(out)
     }
 
-    /// Set `trust_score` on an existing row. Panel `p` (pin) calls this
-    /// with 1.0; Tier B5 sleeptime (later) reuses it to down-score
-    /// unused memories.
-    pub async fn set_trust_score(&self, memory_id: i64, trust_score: f32) -> Result<()> {
-        let conn = self.conn.lock().await;
-        conn.execute(
-            "UPDATE memories SET trust_score = ?1, updated_at = datetime('now') WHERE id = ?2",
-            rusqlite::params![trust_score, memory_id],
-        )
-        .context("setting trust_score")?;
-        Ok(())
-    }
-
-    /// Move a memory to a different scope. sqlite-vec partitions by
-    /// `scope_level`, so the simplest correct path is: read the row,
-    /// delete it, re-insert at the new scope via `store_scoped`. Caller
-    /// gets the new row id back.
-    pub async fn change_memory_scope(&self, memory_id: i64, new_scope: &WriteScope) -> Result<i64> {
-        // Read the existing row (content + meta) — outside the write
-        // lock because `store_scoped` acquires its own.
-        let (content, memory_type, importance, trust_score, source_str, tag): (
-            String,
-            String,
-            f32,
-            f32,
-            String,
-            Option<String>,
-        ) = {
-            let conn = self.conn.lock().await;
-            conn.query_row(
-                "SELECT content, memory_type, importance, trust_score, source, tag
-                 FROM memories WHERE id = ?1",
-                rusqlite::params![memory_id],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ))
-                },
-            )
-            .context("reading memory for scope change")?
-        };
-        let source_kind = MemorySource::parse_str(&source_str);
-        let mut meta = WriteMeta::for_source(source_kind)
-            .with_importance(importance)
-            .with_trust_score(trust_score)
-            .with_type(MemoryType::parse_str(&memory_type));
-        if let Some(t) = tag {
-            meta = meta.with_tag(t);
-        }
-
-        // The re-inserted row keeps the original's provenance.
-        let (source_turn, refs) = self.provenance_for(memory_id).await?;
-        meta = meta.with_provenance(source_turn, refs);
-
-        // Delete the old row first so dedup on the new scope doesn't
-        // collapse into it. `delete_memory_by_id` acquires its own lock.
-        self.delete_memory_by_id(memory_id).await?;
-
-        let result = self.store_scoped(new_scope, &content, &meta).await?;
-        match result {
-            StoreResult::Inserted(id) | StoreResult::Deduplicated(id) => Ok(id),
-            StoreResult::AlreadyCovered => Ok(memory_id),
-        }
-    }
-
-    /// Replace a memory row's `content` + re-embed + re-hash. Used by
-    /// the panel's `e` (edit) action. sqlite-vec partitions forbid an
-    /// in-place vector update, so we delete-and-reinsert at the same
-    /// scope rather than trying to rewrite vec rows.
-    pub async fn update_memory_text(&self, memory_id: i64, new_text: &str) -> Result<i64> {
-        // Read the row's scope + meta so we can reinsert at the same
-        // position. Outside the write lock.
-        type MetaRow = (
+    /// Panel set-scope / edit-text (C4): the row's current scope, content
+    /// and the meta a replacement must carry (type, importance, trust,
+    /// source, tag, provenance and kind). Errors when the row is gone.
+    pub async fn rewrite_source(&self, memory_id: i64) -> Result<(WriteScope, String, WriteMeta)> {
+        use std::str::FromStr;
+        type Row = (
             i32,
+            Option<String>,
+            Option<String>,
+            Option<String>,
             String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
             String,
             f32,
             f32,
             String,
             Option<String>,
+            String,
         );
-        let (
-            scope_level,
-            scope_path,
-            repo_id,
-            module_path,
-            run_id,
-            memory_type,
-            importance,
-            trust_score,
-            source_str,
-            tag,
-        ): MetaRow = {
+        let (scope_level, repo_id, module_path, run_id, content, memory_type, importance, trust_score, source_str, tag, kind_str): Row = {
             let conn = self.conn.lock().await;
             conn.query_row(
-                "SELECT scope_level, scope_path, repo_id, module_path, run_id,
-                        memory_type, importance, trust_score, source, tag
+                "SELECT scope_level, repo_id, module_path, run_id, content,
+                        memory_type, importance, trust_score, source, tag, memory_kind
                  FROM memories WHERE id = ?1",
                 rusqlite::params![memory_id],
                 |r| {
@@ -727,10 +595,14 @@ impl MemoryStore {
                         r.get(7)?,
                         r.get(8)?,
                         r.get(9)?,
+                        r.get(10)?,
                     ))
                 },
             )
-            .context("reading memory for text update")?
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => anyhow!("memory id {memory_id} not found"),
+                e => anyhow!("reading memory {memory_id} for a panel edit: {e}"),
+            })?
         };
         let scope = match scope_level {
             0 => WriteScope::Global,
@@ -747,25 +619,30 @@ impl MemoryStore {
                 run_id: run_id.unwrap_or_default(),
             },
         };
-        let _ = scope_path; // informational only; `scope` is authoritative
-        let source_kind = MemorySource::parse_str(&source_str);
-        let mut meta = WriteMeta::for_source(source_kind)
+        let kind = super::super::kind::MemoryKind::from_str(&kind_str)
+            .map_err(|e| anyhow!("invalid memory_kind '{kind_str}' on row {memory_id}: {e}"))?;
+        let mut meta = WriteMeta::for_source(MemorySource::parse_str(&source_str))
             .with_importance(importance)
             .with_trust_score(trust_score)
-            .with_type(MemoryType::parse_str(&memory_type));
+            .with_type(MemoryType::parse_str(&memory_type))
+            .with_kind(kind);
         if let Some(t) = tag {
             meta = meta.with_tag(t);
         }
-        // The re-inserted row keeps the original's provenance.
         let (source_turn, refs) = self.provenance_for(memory_id).await?;
-        meta = meta.with_provenance(source_turn, refs);
+        Ok((scope, content, meta.with_provenance(source_turn, refs)))
+    }
 
-        self.delete_memory_by_id(memory_id).await?;
-        let result = self.store_scoped(&scope, new_text, &meta).await?;
-        match result {
-            StoreResult::Inserted(id) | StoreResult::Deduplicated(id) => Ok(id),
-            StoreResult::AlreadyCovered => Ok(memory_id),
-        }
+    /// Set `trust_score` on an existing row. Panel `p` (pin) calls this
+    /// with 1.0.
+    pub async fn set_trust_score(&self, memory_id: i64, trust_score: f32) -> Result<()> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "UPDATE memories SET trust_score = ?1, updated_at = datetime('now') WHERE id = ?2",
+            rusqlite::params![trust_score, memory_id],
+        )
+        .context("setting trust_score")?;
+        Ok(())
     }
 }
 
