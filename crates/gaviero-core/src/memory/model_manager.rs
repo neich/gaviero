@@ -51,19 +51,24 @@ pub const JINA_EMBEDDINGS_V2_BASE_CODE: ModelInfo = ModelInfo {
 };
 
 /// Resolve a settings string (`"nomic" | "gte-modernbert" | "jina-code"
-/// | ""`) to a `ModelInfo`. Empty / unknown values fall back to the
-/// configured default (currently `"nomic"`). The embedder-flip authority
-/// for `jina-code` lives in PR-4 (S3.1), gated on the code-recall +
-/// CPU-latency ablation.
-pub fn resolve_embedder_model(name: &str) -> &'static ModelInfo {
+/// | "e5"`, aliases included) to a `ModelInfo`. Empty means the default
+/// (currently `"nomic"`); any other unknown name is an error listing the
+/// known names — never a silent fallback to another model.
+pub fn resolve_embedder_model(name: &str) -> anyhow::Result<&'static ModelInfo> {
     match name.trim().to_ascii_lowercase().as_str() {
-        "gte-modernbert" | "gte-modernbert-base" => &GTE_MODERNBERT_BASE,
+        "gte-modernbert" | "gte-modernbert-base" => Ok(&GTE_MODERNBERT_BASE),
         "jina-code" | "jina" | "jina-v2-code" | "jina-embeddings-v2-base-code" => {
-            &JINA_EMBEDDINGS_V2_BASE_CODE
+            Ok(&JINA_EMBEDDINGS_V2_BASE_CODE)
         }
-        "nomic" | "nomic-v15" | "nomic-v1.5" | "nomic-embed-text-v1.5" => &NOMIC_EMBED_TEXT_V1_5,
-        "e5" | "e5-small-v2" => &E5_SMALL_V2,
-        _ => &NOMIC_EMBED_TEXT_V1_5,
+        "" | "nomic" | "nomic-v15" | "nomic-v1.5" | "nomic-embed-text-v1.5" => {
+            Ok(&NOMIC_EMBED_TEXT_V1_5)
+        }
+        "e5" | "e5-small-v2" => Ok(&E5_SMALL_V2),
+        _ => Err(anyhow::anyhow!(
+            "unknown embedder model `{}`; known names: nomic, gte-modernbert, jina-code, e5 \
+             (or `null`, or `dual:<a>,<b>`)",
+            name.trim()
+        )),
     }
 }
 
@@ -157,12 +162,10 @@ mod tests {
 
     #[test]
     fn resolve_embedder_model_maps_known_aliases() {
-        assert_eq!(resolve_embedder_model("nomic").id, NOMIC_EMBED_TEXT_V1_5.id);
-        assert_eq!(
-            resolve_embedder_model("gte-modernbert").id,
-            GTE_MODERNBERT_BASE.id
-        );
-        assert_eq!(resolve_embedder_model("e5").id, E5_SMALL_V2.id);
+        let id = |name| resolve_embedder_model(name).unwrap().id;
+        assert_eq!(id("nomic"), NOMIC_EMBED_TEXT_V1_5.id);
+        assert_eq!(id("gte-modernbert"), GTE_MODERNBERT_BASE.id);
+        assert_eq!(id("e5"), E5_SMALL_V2.id);
     }
 
     #[test]
@@ -175,7 +178,7 @@ mod tests {
             "  JINA-CODE  ",
         ] {
             assert_eq!(
-                resolve_embedder_model(alias).id,
+                resolve_embedder_model(alias).unwrap().id,
                 JINA_EMBEDDINGS_V2_BASE_CODE.id,
                 "alias `{alias}` should resolve to jina"
             );
@@ -183,12 +186,17 @@ mod tests {
     }
 
     #[test]
-    fn resolve_embedder_model_unknown_falls_back_to_nomic() {
+    fn resolve_embedder_model_unknown_is_an_error() {
+        let Err(err) = resolve_embedder_model("does-not-exist") else {
+            panic!("unknown name must be an error");
+        };
+        let err = err.to_string();
+        assert!(err.contains("does-not-exist") && err.contains("nomic, gte-modernbert"), "{err}");
+        // Empty still means the default model.
         assert_eq!(
-            resolve_embedder_model("does-not-exist").id,
+            resolve_embedder_model("").unwrap().id,
             NOMIC_EMBED_TEXT_V1_5.id
         );
-        assert_eq!(resolve_embedder_model("").id, NOMIC_EMBED_TEXT_V1_5.id);
     }
 
     #[test]

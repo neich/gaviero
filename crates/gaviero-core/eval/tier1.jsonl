@@ -1,4 +1,4 @@
-# Tier 1 retrieval smoke test fixture (Tier B / T0).
+# Tier 1 retrieval fixture (Tier B / T0).
 # One JSON object per line. Comments (#) and blank lines are ignored.
 #
 # Schema:
@@ -9,26 +9,21 @@
 #   scope               -- "global" | "workspace" | "repo" | "module" | "run"
 #   tags                -- free-form labels for per-tag breakdown
 #
-# Seed by replaying interesting injection_manifests against a populated
-# workspace and hand-pinning the right answer per case. To bootstrap on
-# a fresh repo, leave this file with the comment block above and run
-# `gaviero-cli --eval-fixture <file> --eval-update-baseline` once you
-# have ~20 entries.
+# Run with `gaviero-cli --repo <source root> --eval-fixture <file>`
+# (`--eval-update-baseline` once to lock `<file>.baseline.json`).
 #
 # ── PR-6 (v2 §8) code-flavored corpus ─────────────────────────────────
 # 34 gold-set cases (T1.3 schema: gold_must File+Symbol refs, no
-# expected_memory_id) authored for the embedder ablation
-# (`--eval-embedder-ablation`): each case's gold_must File entries are
-# seeded as one Record per file via `--seed-corpus-from-paths`, so the
-# fixture is self-contained — no live-DB row ids. Rust-weighted, drawn
+# expected_memory_id): the eval harness seeds each case's gold_must
+# File entries as one Record per file, so the fixture is self-contained — no live-DB row ids. Rust-weighted, drawn
 # from gaviero's own subsystems. Symbols are top-level definitions of
 # the gold file (that's what the seeded row's `Symbols:` line carries).
-{"id":"q-001","query":"how are vector similarity and keyword FTS results fused into one ranking","expected_memory_id":null,"scope":"repo","tags":["memory","retrieval"],"kind":"explain","gold_must":[{"kind":"file","value":"crates/gaviero-core/src/memory/scoring.rs"},{"kind":"symbol","value":"merge_rrf"}],"gold_neutral":[{"kind":"file","value":"crates/gaviero-core/src/memory/retrieval.rs"}]}
+{"id":"q-001","query":"how are vector similarity and keyword FTS results fused into one ranking","expected_memory_id":null,"scope":"repo","tags":["memory","retrieval"],"kind":"explain","gold_must":[{"kind":"file","value":"crates/gaviero-core/src/memory/scoring.rs"},{"kind":"symbol","value":"score_with_trust_score"}],"gold_neutral":[{"kind":"file","value":"crates/gaviero-core/src/memory/retrieval.rs"}]}
 {"id":"q-002","query":"which function is the single retrieval entry point shared by chat injection, the MCP memory_search tool and the memory panel","expected_memory_id":null,"scope":"repo","tags":["memory","retrieval"],"kind":"explain","gold_must":[{"kind":"file","value":"crates/gaviero-core/src/memory/retrieval.rs"},{"kind":"symbol","value":"retrieve_ranked"}],"gold_neutral":[{"kind":"file","value":"crates/gaviero-core/src/memory/scoring.rs"}]}
 {"id":"q-003","query":"how does a memory row's scope level and repo id decide which physical sqlite database owns it","expected_memory_id":null,"scope":"repo","tags":["memory","scopes"],"kind":"explain","gold_must":[{"kind":"file","value":"crates/gaviero-core/src/memory/scope.rs"},{"kind":"symbol","value":"store_kind_for_scope"}],"gold_neutral":[{"kind":"file","value":"crates/gaviero-core/src/memory/stores.rs"}]}
 {"id":"q-004","query":"where does the v10 split migration move repo and module scoped rows out of the workspace database into folder databases","expected_memory_id":null,"scope":"repo","tags":["memory","migration"],"kind":"explain","gold_must":[{"kind":"file","value":"crates/gaviero-core/src/memory/stores.rs"},{"kind":"symbol","value":"run_split_migration_v10"}]}
 {"id":"q-005","query":"fix a deadlock where a caller holds the sqlite mutex while embedding - who is supposed to own all memory writes","expected_memory_id":null,"scope":"repo","tags":["memory","writer"],"kind":"bugfix","gold_must":[{"kind":"file","value":"crates/gaviero-core/src/memory/writer.rs"},{"kind":"symbol","value":"spawn_writer_task"}]}
-{"id":"q-006","query":"how does the retrieval eval harness replay pinned fixture queries and compute recall at k and MRR","expected_memory_id":null,"scope":"repo","tags":["memory","eval"],"kind":"explain","gold_must":[{"kind":"file","value":"crates/gaviero-core/src/memory/eval.rs"},{"kind":"symbol","value":"run_live"}]}
+{"id":"q-006","query":"how does the retrieval eval harness replay pinned fixture queries and compute recall at k and MRR","expected_memory_id":null,"scope":"repo","tags":["memory","eval"],"kind":"explain","gold_must":[{"kind":"file","value":"crates/gaviero-core/src/memory/eval.rs"},{"kind":"symbol","value":"build_report"}]}
 {"id":"q-007","query":"where are cross encoder logits turned into calibrated scores before blending with the composite ranking","expected_memory_id":null,"scope":"repo","tags":["memory","reranker"],"kind":"explain","gold_must":[{"kind":"file","value":"crates/gaviero-core/src/memory/reranker.rs"},{"kind":"symbol","value":"build_reranker"}]}
 {"id":"q-008","query":"what runs during the idle weekly sleeptime hygiene pass over stored memories","expected_memory_id":null,"scope":"repo","tags":["memory","sleeptime"],"kind":"explain","gold_must":[{"kind":"file","value":"crates/gaviero-core/src/memory/sleeptime.rs"},{"kind":"symbol","value":"run_sleeptime"}]}
 {"id":"q-009","query":"which struct carries one full stored memory row for the panel and the memory_get MCP tool","expected_memory_id":null,"scope":"repo","tags":["memory","panel"],"kind":"explain","gold_must":[{"kind":"file","value":"crates/gaviero-core/src/memory/store/panel_ops.rs"},{"kind":"symbol","value":"MemoryRow"}]}

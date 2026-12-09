@@ -125,6 +125,26 @@ impl Embedder for NullEmbedder {
     }
 }
 
+/// Test embedder whose every call fails, for retrieval error paths.
+#[cfg(test)]
+pub(crate) struct FailingEmbedder;
+
+#[cfg(test)]
+#[async_trait]
+impl Embedder for FailingEmbedder {
+    fn name(&self) -> &str {
+        "failing"
+    }
+
+    fn dimension(&self) -> usize {
+        8
+    }
+
+    async fn embed(&self, _text: &str, _purpose: EmbeddingPurpose) -> Result<Vec<f32>> {
+        Err(anyhow::anyhow!("embedder offline"))
+    }
+}
+
 /// Runs a primary embedder plus a comparison embedder and returns the primary result.
 ///
 /// This is intentionally log-only: it lets a workspace evaluate a candidate model
