@@ -1136,20 +1136,20 @@ pub(super) fn handle_memory_panel_action(app: &mut App, action: Action) {
             };
             let tx = app.event_tx.clone();
             tokio::spawn(async move {
-                let body = match writer.restore_deletion(row.id).await {
+                let aid = format!("{}/{}", row.store.label(), row.id);
+                let body = match writer.restore_deletion(row.store.clone(), row.id).await {
                     Ok(outcome) => match outcome {
                         gaviero_core::memory::RestoreOutcome::Inserted {
                             new_memory_id, ..
-                        } => format!("✓ restored audit {} as memory {}", row.id, new_memory_id),
+                        } => format!("✓ restored audit {aid} as memory {new_memory_id}"),
                         gaviero_core::memory::RestoreOutcome::Deduplicated {
                             surviving_memory_id,
                             ..
                         } => format!(
-                            "✓ audit {} merged into existing memory {}",
-                            row.id, surviving_memory_id
+                            "✓ audit {aid} merged into existing memory {surviving_memory_id}"
                         ),
                         gaviero_core::memory::RestoreOutcome::AlreadyCovered { .. } => {
-                            format!("✓ audit {} covered at a broader scope", row.id)
+                            format!("✓ audit {aid} covered at a broader scope")
                         }
                         gaviero_core::memory::RestoreOutcome::Refused { reason, .. } => {
                             format!("✗ restore refused: {reason}")
@@ -1252,7 +1252,7 @@ pub(super) fn handle_memory_panel_action(app: &mut App, action: Action) {
 fn commit_panel_prompt(app: &mut App) {
     use crate::panels::memory_panel::{PanelPromptMode, ScopeChoice};
     use gaviero_core::memory::writer::PanelEditOp;
-    use gaviero_core::memory::{WriteScope, hash_path};
+    use gaviero_core::memory::{WriteScope, repo_id_for_folder};
 
     let mode = std::mem::replace(&mut app.memory_panel.prompt_mode, PanelPromptMode::None);
     let writer = match app.memory_writer.clone() {
@@ -1288,7 +1288,7 @@ fn commit_panel_prompt(app: &mut App) {
                 .get(app.active_buffer)
                 .and_then(|b| b.path.as_deref());
             let focused_folder = active_path.and_then(|path| app.workspace.folder_for_path(path));
-            let repo_id = hash_path(focused_folder.unwrap_or(workspace_root));
+            let repo_id = repo_id_for_folder(focused_folder.unwrap_or(workspace_root));
             let new_scope = match selected {
                 ScopeChoice::Global => WriteScope::Global,
                 ScopeChoice::Workspace => WriteScope::Workspace,
@@ -1675,12 +1675,13 @@ fn refresh_deletions_rows(app: &mut App) {
     };
     let tx = app.event_tx.clone();
     tokio::spawn(async move {
-        if let Ok(rows) = mem.workspace().recent_deletions(50).await {
+        if let Ok(rows) = mem.recent_deletions_all(50).await {
             let panel_rows: Vec<crate::panels::memory_panel::DeletionRow> = rows
                 .into_iter()
-                .map(|d| {
+                .map(|(store, d)| {
                     let restorable = d.is_restorable();
                     crate::panels::memory_panel::DeletionRow {
+                        store,
                         id: d.id,
                         memory_id: d.memory_id,
                         memory_kind: d.memory_kind,
@@ -2279,7 +2280,8 @@ pub(crate) fn dispatch_prompt_core(
     // scope root: if the user is editing `frontend/Cargo.toml`, scope graph
     // and memory queries to the `frontend` folder rather than the whole
     // workspace. Falls back to `None` when there's no buffer or the buffer
-    // is outside every workspace folder; downstream code then uses `root`.
+    // is outside every workspace folder; downstream code then uses `root`
+    // (memory through `chat_memory::memory_scope_folder`).
     // The CLI cwd (`SessionConstruction.workspace_root`) is *not* affected —
     // the agent still runs from the primary `root` and reaches siblings via
     // `--add-dir`, so cross-folder reads/edits still work.
@@ -2961,6 +2963,9 @@ pub(crate) fn dispatch_prompt_core(
         )
         .as_bool()
         .unwrap_or(true);
+    // The project's card dir (beside a workspace file, else the first
+    // folder): its pinned follow-ups go into the turn with the memory arm.
+    let follow_ups_dir = app.workspace.gaviero_dir().parent().map(|p| p.to_path_buf());
     let task = tokio::spawn(async move {
         {
             let mut gate = wg.lock().await;
@@ -3177,7 +3182,13 @@ pub(crate) fn dispatch_prompt_core(
                         stores: mem,
                         writer: memory_writer.as_ref(),
                         workspace_root: &root,
-                        folder_root: focused_folder.as_deref(),
+                        // Same folder the post-turn writer uses (controller),
+                        // so a turn with no tab inside a folder still reads
+                        // the primary folder's repo memories.
+                        folder_root: Some(super::chat_memory::memory_scope_folder(
+                            focused_folder.as_deref(),
+                            &root,
+                        )),
                         user_prompt: &prompt,
                         turn_id: &turn_id_clone,
                         session_id: &conv_id_clone,
@@ -3199,6 +3210,12 @@ pub(crate) fn dispatch_prompt_core(
                     pool_size: outcome.summary.pool_size,
                     tokens_used: outcome.summary.tokens_used,
                     token_budget: outcome.summary.token_budget,
+                    // With chat injection off, the planner retrieved memory
+                    // itself; either failure is reported the same way.
+                    error: outcome
+                        .error
+                        .clone()
+                        .or_else(|| selections.metadata.memory_error.clone()),
                 });
                 // The memory call and its response: the rendered block that goes
                 // into the prompt, plus the manifest the writer task persists.
@@ -3276,6 +3293,12 @@ pub(crate) fn dispatch_prompt_core(
         // MemorySelection. Provider-agnostic; lives in core so CLI
         // callers do the same thing.
         gaviero_core::context_planner::splice_into_selections(chat_injection, &mut selections);
+        // Pinned follow-ups ride the memory arm (so `/lite` drops them) but
+        // need no memory store.
+        let follow_ups_tok = match follow_ups_dir.as_deref().filter(|_| bootstrap_memory) {
+            Some(dir) => gaviero_core::context_planner::splice_follow_ups(dir, &mut selections),
+            None => 0,
+        };
 
         let file_ref_tok: usize = selections
             .file_refs
@@ -3288,6 +3311,7 @@ pub(crate) fn dispatch_prompt_core(
                 .metadata
                 .graph_token_estimate
                 .saturating_add(memory_tok)
+                .saturating_add(follow_ups_tok)
                 .saturating_add(file_ref_tok)
         } else {
             0

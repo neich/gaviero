@@ -218,6 +218,7 @@ impl AcpObserver for TuiAcpObserver {
             pool_size: summary.pool_size,
             tokens_used: summary.tokens_used,
             token_budget: summary.token_budget,
+            error: None,
         });
     }
 

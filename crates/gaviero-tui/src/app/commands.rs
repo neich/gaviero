@@ -128,7 +128,7 @@ fn resolve_remember_scope(
     ),
     String,
 > {
-    use gaviero_core::memory::{WriteScope, hash_path};
+    use gaviero_core::memory::{WriteScope, repo_id_for_folder};
     use gaviero_core::workspace::settings as S;
 
     let workspace_root = app
@@ -142,7 +142,7 @@ fn resolve_remember_scope(
         .get(app.active_buffer)
         .and_then(|b| b.path.as_deref());
     let focused_folder = active_path.and_then(|path| app.workspace.folder_for_path(path));
-    let repo_id = hash_path(focused_folder.unwrap_or(workspace_root));
+    let repo_id = repo_id_for_folder(focused_folder.unwrap_or(workspace_root));
 
     match variant {
         "here" => {
@@ -262,7 +262,7 @@ pub(crate) fn auto_session_consolidation(
         .graph_workspace_root
         .clone()
         .or_else(|| app.workspace.roots().first().map(|p| p.to_path_buf()))?;
-    let repo_id = gaviero_core::memory::hash_path(&root);
+    let repo_id = gaviero_core::memory::repo_id_for_folder(&root);
     session_consolidation_for(app, conv_id, repo_id, None)
 }
 
@@ -307,7 +307,7 @@ pub(super) fn handle_consolidate_session_command(app: &mut App) {
                         .first()
                         .map(|p| p.to_path_buf())
                         .unwrap_or_else(|| std::path::PathBuf::from("."));
-                    gaviero_core::memory::hash_path(&workspace_root)
+                    gaviero_core::memory::repo_id_for_folder(&workspace_root)
                 }
             };
             (repo_id, None)
@@ -397,7 +397,7 @@ pub(super) fn handle_consolidate_command(app: &mut App) {
             };
             let tx = app.event_tx.clone();
             tokio::spawn(async move {
-                let msg = match stores.workspace().recent_consolidation_runs(limit).await {
+                let msg = match stores.recent_consolidation_runs(limit).await {
                     Ok(runs) if runs.is_empty() => {
                         "No consolidation runs recorded yet.".to_string()
                     }
@@ -694,14 +694,14 @@ fn format_forget_report(
     if dry_run {
         format!(
             "{header}\n  matches: {}\n  kinds:   {}\n  scopes:  {}\n  Re-run with --yes to confirm. \
-             /restore <audit-id> can undo each row within the retention window.",
+             /restore <store>/<audit-id> (ids in the Deletions tab) can undo each row within the retention window.",
             report.candidates.len(),
             kinds.join(", "),
             scopes.join(", "),
         )
     } else {
         format!(
-            "{header}\n  deleted: {} (audit ids written; use /restore <id> to undo)\n  kinds:   {}\n  scopes:  {}",
+            "{header}\n  deleted: {} (audit rows written; undo with /restore <store>/<id> or /restore --since)\n  kinds:   {}\n  scopes:  {}",
             report.deleted,
             kinds.join(", "),
             scopes.join(", "),
@@ -860,8 +860,9 @@ pub(super) fn handle_forget_history_command(app: &mut App) {
     });
 }
 
-/// Tier C / C2.2: `/restore <id>` and `/restore --since <duration>`.
-/// Replays soft-deleted rows through the dedup pipeline. Refused for
+/// Tier C / C2.2: `/restore <id>` (`<store>/<id>`, or a bare id that
+/// names a deletion in one store) and `/restore --since <duration>`
+/// (every store). Replays soft-deleted rows through the dedup pipeline. Refused for
 /// `user_redaction` audit rows (see C2.4). `--since` accepts SQLite
 /// relative-datetime fragments (`2 hours`, `7 days`, `30 minutes`).
 pub(super) fn handle_restore_command(app: &mut App) {
@@ -877,7 +878,7 @@ pub(super) fn handle_restore_command(app: &mut App) {
 
     if rest.is_empty() {
         app.chat_state.add_system_message(
-            "Usage: /restore <deletion-id>\n       /restore --since <N hours|N days|N minutes>",
+            "Usage: /restore <store>/<deletion-id>  (or a bare id)\n       /restore --since <N hours|N days|N minutes>",
         );
         return;
     }
@@ -916,20 +917,22 @@ pub(super) fn handle_restore_command(app: &mut App) {
         return;
     }
 
-    let id: i64 = match rest.parse() {
-        Ok(v) => v,
-        Err(_) => {
-            app.chat_state.add_system_message(
-                "/restore: expected a numeric audit id or `--since <duration>`.",
-            );
-            return;
-        }
+    let Some(stores) = app.memory.clone() else {
+        app.chat_state
+            .add_system_message("Memory not initialised; cannot restore.");
+        return;
     };
 
     tokio::spawn(async move {
-        let body = match writer.restore_deletion(id).await {
-            Ok(outcome) => format_restore_outcome(&outcome),
-            Err(e) => format!("/restore failed: {e}"),
+        let body = match stores.resolve_deletion_ref(&rest).await {
+            Err(e) => format!("/restore: {e}"),
+            Ok((store, id)) => {
+                let aid = format!("{}/{id}", store.label());
+                match writer.restore_deletion(store, id).await {
+                    Ok(outcome) => format_restore_outcome(&aid, &outcome),
+                    Err(e) => format!("/restore {aid} failed: {e}"),
+                }
+            }
         };
         let _ = tx.send(Event::MessageComplete {
             conv_id: String::new(),
@@ -968,28 +971,23 @@ fn parse_restore_since_window(spec: &str) -> Result<String, String> {
     Ok(format!("-{n} {unit}"))
 }
 
-fn format_restore_outcome(o: &gaviero_core::memory::RestoreOutcome) -> String {
+/// `aid` is the qualified audit id (`<store>/<id>`).
+fn format_restore_outcome(aid: &str, o: &gaviero_core::memory::RestoreOutcome) -> String {
     use gaviero_core::memory::RestoreOutcome::*;
     match o {
-        Inserted {
-            deletion_id,
-            new_memory_id,
-        } => {
-            format!("✓ /restore: audit {deletion_id} reinstated as new memory id {new_memory_id}.")
+        Inserted { new_memory_id, .. } => {
+            format!("✓ /restore: audit {aid} reinstated as new memory id {new_memory_id}.")
         }
         Deduplicated {
-            deletion_id,
             surviving_memory_id,
+            ..
         } => format!(
-            "✓ /restore: audit {deletion_id} merged into existing memory {surviving_memory_id} (dedup hit)."
+            "✓ /restore: audit {aid} merged into existing memory {surviving_memory_id} (dedup hit)."
         ),
-        AlreadyCovered { deletion_id } => format!(
-            "✓ /restore: audit {deletion_id} already covered at a broader scope; nothing new written."
+        AlreadyCovered { .. } => format!(
+            "✓ /restore: audit {aid} already covered at a broader scope; nothing new written."
         ),
-        Refused {
-            deletion_id,
-            reason,
-        } => format!("✗ /restore refused for audit {deletion_id}: {reason}"),
+        Refused { reason, .. } => format!("✗ /restore refused for audit {aid}: {reason}"),
     }
 }
 

@@ -900,7 +900,13 @@ fn start_agent_services(
                     let _ = tx.send(event::Event::MemoryReady(stores));
                 }
                 Ok(Err(e)) => {
-                    tracing::warn!("Memory initialization failed: {}", e);
+                    // Shown in the chat (and logged by the handler): an
+                    // unknown `memory.embedder.model` lands here.
+                    let _ = tx.send(event::Event::MessageComplete {
+                        conv_id: String::new(),
+                        role: "system".to_string(),
+                        content: format!("Memory unavailable: {e:#}"),
+                    });
                 }
                 Err(e) => {
                     tracing::warn!("Memory initialization panicked: {}", e);
