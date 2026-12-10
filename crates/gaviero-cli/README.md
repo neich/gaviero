@@ -60,6 +60,9 @@ gaviero-cli --repo ~/my-project \
 # Multi-agent workflow, test-first
 gaviero-cli --script workflows/feature.gaviero --test-first --max-retries 3
 
+# Pick the model's reasoning effort
+gaviero-cli --task "Untangle the retry logic" --model claude:opus --effort xhigh
+
 # Local Ollama
 gaviero-cli --task "Update docstrings" \
   --model ollama:qwen2.5-coder:7b --ollama-base-url http://localhost:11434
@@ -165,6 +168,7 @@ No public library API. The `Cli` struct in `src/main.rs` is authoritative; this 
 | Flag | Argument | Purpose |
 |---|---|---|
 | `--model` | `<spec>` | Execution model (default: workspace `agent.model`, then `claude:sonnet`) |
+| `--effort` | `<effort>` | Reasoning effort for the `--task` agent (`low`, `medium`, `high`, `xhigh`, `max`, … or `auto` / `off`). The model must offer it — a wrong pair is refused before the agent starts; `cursor:` / `agy:` set effort in the model id instead. Requires `--task`; not with `--coordinated` (scripts use `--tier-effort`) |
 | `--coordinator-model` | `<spec>` | Planner model for `--coordinated` |
 | `--ollama-base-url` | `<url>` | Ollama server URL |
 

@@ -961,6 +961,7 @@ fn expand_prompt_skills(
             name: skill.name,
             scope_level: skill.scope_level,
             rendered_body: skill.rendered_body,
+            folder: skill.folder,
         })
         .collect();
     let expanded = match gaviero_core::swarm::backend::shared::render_skill_block(&selections) {

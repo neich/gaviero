@@ -32,6 +32,10 @@ pub struct ResolvedSkill {
     pub name: String,
     pub scope_level: i32,
     pub rendered_body: String,
+    /// The skill's folder when it holds more than `SKILL.md`
+    /// ([`Skill::resource_folder`]); the prompt names it so the paths the
+    /// body mentions resolve.
+    pub folder: Option<PathBuf>,
 }
 
 /// Non-fatal warning emitted while loading or resolving skills.
@@ -48,6 +52,29 @@ pub const EXTRA_ROOT_WARNING_NAME: &str = "skills.extraRoots";
 impl Skill {
     pub fn render(&self, args: &[String], raw_arguments: &str) -> String {
         template::substitute(&self.body, args, raw_arguments, &self.arguments)
+    }
+
+    /// This skill rendered for one turn.
+    pub fn for_turn(&self, args: &[String], raw_arguments: &str) -> ResolvedSkill {
+        ResolvedSkill {
+            name: self.name.clone(),
+            scope_level: self.scope_level,
+            rendered_body: self.render(args, raw_arguments),
+            folder: self.resource_folder(),
+        }
+    }
+
+    /// The folder holding `SKILL.md` when it also holds other entries
+    /// (scripts, references, assets), else `None`.
+    pub fn resource_folder(&self) -> Option<PathBuf> {
+        let folder = self.source_path.parent()?;
+        let has_more = std::fs::read_dir(folder).ok()?.flatten().any(|entry| {
+            !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case("SKILL.md"))
+        });
+        has_more.then(|| folder.to_path_buf())
     }
 }
 
@@ -169,11 +196,7 @@ pub fn union_path_lazy_skills(
             continue;
         }
         seen.insert(skill.name.clone());
-        out.push(ResolvedSkill {
-            name: skill.name.clone(),
-            scope_level: skill.scope_level,
-            rendered_body: skill.render(&[], ""),
-        });
+        out.push(skill.for_turn(&[], ""));
         auto += 1;
     }
     out
@@ -226,6 +249,21 @@ mod tests {
         let rendered = skill.render(&args, "React Vue");
         assert!(rendered.contains("React"));
         assert!(rendered.contains("Vue"));
+    }
+
+    #[test]
+    fn for_turn_names_the_folder_only_when_it_ships_more_than_skill_md() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("bare");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::write(bare.join("SKILL.md"), sample_skill_md()).unwrap();
+        let skill = parse_skill(&bare.join("SKILL.md"), sample_skill_md()).unwrap();
+        assert_eq!(skill.for_turn(&[], "").folder, None);
+
+        std::fs::create_dir_all(bare.join("references")).unwrap();
+        let turn = skill.for_turn(&["React".into(), "Vue".into()], "React Vue");
+        assert_eq!(turn.folder, Some(bare));
+        assert_eq!(turn.rendered_body, skill.render(&["React".into(), "Vue".into()], "React Vue"));
     }
 
     #[test]
@@ -327,6 +365,7 @@ metadata:\n  author: Juan Antonio Bre\u{f1}a Moral\n  version: 0.19.0\n\
             name: "other".into(),
             scope_level: SCOPE_REPO,
             rendered_body: "explicit other".into(),
+            folder: None,
         }];
         let mixed = union_path_lazy_skills(
             &catalog,

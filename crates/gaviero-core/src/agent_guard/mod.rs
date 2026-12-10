@@ -21,7 +21,10 @@
 //! capture, indexing, memory scope or `GAVIERO.md` discovery, and no writes.
 //! The same list carries the `.gaviero` directory of the settings file
 //! itself when it lies outside every workspace folder (workspace mode), so
-//! an agent can read the policy that governs it without a permission prompt.
+//! an agent can read the policy that governs it without a permission prompt,
+//! and the skill folders outside the workspace (the user-wide
+//! `$GAVIERO_ROOT/.gaviero/skills` among them), so a skill's own files —
+//! scripts, references — can be read.
 //! TUI chat's `/add-dir` adds per-conversation entries to the same read-only
 //! set ([`SensitivePolicy::with_session_read_folders`], checked by
 //! [`check_session_read_folder`]); `/reset`, `/clear` and `/handoff` drop them.
@@ -77,6 +80,13 @@ fn root_keys(workspace_root: &Path, additional_roots: &[impl AsRef<Path>]) -> Ve
 /// stays denied: Claude anchors those rules at its parent
 /// ([`claude::claude_read_rules`]), Codex denies the existing entries by
 /// path, and `deepseek:` matches the floor by path component.
+///
+/// Then the skill folders `$name` resolves against
+/// ([`SensitivePolicy::skill_folders`]: the user-wide
+/// `$GAVIERO_ROOT/.gaviero/skills`, the workspace layer's, and
+/// `skills.extraRoots`) that are not readable already, so the files a skill
+/// keeps beside its `SKILL.md` can be opened. Read-only like the rest:
+/// agents do not edit skills outside the workspace.
 pub fn read_only_folders(
     policy: &SensitivePolicy,
     workspace_root: &Path,
@@ -112,6 +122,31 @@ pub fn read_only_folders(
     if let Some(dir) = settings_dir_outside(policy, &roots)
         && !seen.contains(&path_key(&dir))
     {
+        out.push(dir);
+    }
+    // The skill folders, so an agent can open what a skill ships beside its
+    // `SKILL.md` (scripts, references). One already readable — inside a
+    // workspace folder, a scratch folder or a folder listed above, like the
+    // workspace layer's inside the settings `.gaviero` — is left out.
+    let scratch: Vec<String> = policy.scratch_folders().iter().map(|f| path_key(f)).collect();
+    for dir in policy.skill_folders(workspace_root) {
+        let key = path_key(&dir);
+        let listed = out.iter().any(|f| within(&key, &path_key(f)));
+        if !dir.is_absolute()
+            || listed
+            || roots.iter().any(|r| within(&key, r))
+            || scratch.iter().any(|s| within(&key, s))
+        {
+            continue;
+        }
+        if roots.iter().any(|r| within(r, &key)) {
+            tracing::warn!(
+                target: "agent_guard",
+                folder = %dir.display(),
+                "skill folder contains a workspace folder; not made readable"
+            );
+            continue;
+        }
         out.push(dir);
     }
     out
@@ -447,6 +482,97 @@ pub(crate) mod tests {
         let (root, app, lib) = workspace_layout(dir.path());
         assert_eq!(
             read_only_folders_for(&app, std::slice::from_ref(&lib)),
+            vec![root.join(".gaviero")]
+        );
+    }
+
+    /// `<tmp>/global/<name>/SKILL.md` plus a `scripts/run.sh` beside it.
+    fn write_global_skill(global: &Path, name: &str) {
+        let skill = global.join(name);
+        std::fs::create_dir_all(skill.join("scripts")).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\ndescription: d\n---\nbody\n").unwrap();
+        std::fs::write(skill.join("scripts/run.sh"), "echo hi\n").unwrap();
+    }
+
+    #[test]
+    fn read_only_folders_add_the_global_skills_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let global = dir.path().join("root").join(".gaviero").join("skills");
+        write_global_skill(&global, "explain");
+        write_settings(&ws, &[]);
+        let policy = SensitivePolicy::resolve(&ws).with_skills_global_dir(global.clone());
+        let folders = read_only_folders(&policy, &ws, &[] as &[PathBuf]);
+        assert_eq!(folders, vec![global.clone()]);
+        // Every provider's read check now lets the skill's own files through.
+        let script = global.join("explain/scripts/run.sh");
+        assert!(folders.iter().any(|f| script.starts_with(f)));
+        assert!(policy.read_refusal(&script, &ws).is_none());
+        // Listed for the agent, like any read-only folder.
+        let block = read_only_folders_block(&folders).unwrap();
+        assert!(block.contains(&global.display().to_string()), "{block}");
+    }
+
+    #[test]
+    fn read_only_folders_skip_a_missing_or_already_readable_skills_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        write_settings(&ws, &[]);
+        // Missing.
+        let missing = dir.path().join("absent").join("skills");
+        let policy = SensitivePolicy::resolve(&ws).with_skills_global_dir(missing);
+        assert!(read_only_folders(&policy, &ws, &[] as &[PathBuf]).is_empty());
+        // Inside the workspace folder.
+        let inside = ws.join("vendor").join("skills");
+        write_global_skill(&inside, "x");
+        let policy = SensitivePolicy::resolve(&ws).with_skills_global_dir(inside);
+        assert!(read_only_folders(&policy, &ws, &[] as &[PathBuf]).is_empty());
+        // Inside a read.extraFolders entry: listed once, through the entry.
+        let docs = dir.path().join("docs");
+        let nested = docs.join("skills");
+        write_global_skill(&nested, "y");
+        write_settings(&ws, &["../docs"]);
+        let policy = SensitivePolicy::resolve(&ws).with_skills_global_dir(nested);
+        assert_eq!(read_only_folders(&policy, &ws, &[] as &[PathBuf]), vec![docs]);
+    }
+
+    #[test]
+    fn read_only_folders_list_the_workspace_skills_once_through_the_settings_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, app, lib) = workspace_layout(dir.path());
+        write_global_skill(&root.join(".gaviero").join("skills"), "shared");
+        let policy =
+            SensitivePolicy::resolve(&app).with_skills_global_dir(dir.path().join("no-global"));
+        assert_eq!(
+            read_only_folders(&policy, &app, std::slice::from_ref(&lib)),
+            vec![root.join(".gaviero")]
+        );
+    }
+
+    #[test]
+    fn read_only_folders_add_skills_extra_roots_unless_a_settings_layer_is_broken() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, app, lib) = workspace_layout(dir.path());
+        let extra = root.join("outside").join("claude").join("skills");
+        write_global_skill(&extra, "deploy");
+        std::fs::write(
+            app.join(".gaviero/settings.json"),
+            serde_json::json!({"skills": {"extraRoots": [extra]}}).to_string(),
+        )
+        .unwrap();
+        let no_global = dir.path().join("no-global");
+        let policy = SensitivePolicy::resolve(&app).with_skills_global_dir(no_global.clone());
+        assert_eq!(
+            read_only_folders(&policy, &app, std::slice::from_ref(&lib)),
+            vec![root.join(".gaviero"), extra]
+        );
+
+        // The workspace layer no longer parses: the repo layer's extraRoots
+        // still load skills, but no longer widen what agents may read.
+        std::fs::write(root.join(".gaviero/settings.json"), "{ not json").unwrap();
+        let policy = SensitivePolicy::resolve(&app).with_skills_global_dir(no_global);
+        assert_eq!(
+            read_only_folders(&policy, &app, std::slice::from_ref(&lib)),
             vec![root.join(".gaviero")]
         );
     }

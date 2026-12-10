@@ -3725,6 +3725,112 @@ mod tests {
         render_app(app);
     }
 
+    /// Rows (relative to `area`) of its scrollbar column holding a diff mark.
+    fn diff_marks(screen: &ratatui::buffer::Buffer, area: Rect) -> Vec<u16> {
+        let x = area.right() - 1;
+        (area.y..area.bottom())
+            .filter(|&y| screen[(x, y)].fg == crate::widgets::scrollbar::DIFF_MARKER_FG)
+            .map(|y| y - area.y)
+            .collect()
+    }
+
+    /// Diff marks present, and all in the bottom quarter of `area`.
+    fn assert_marks_at_bottom(screen: &ratatui::buffer::Buffer, area: Rect, what: &str) {
+        let marks = diff_marks(screen, area);
+        assert!(!marks.is_empty(), "{what}: no diff mark on the scrollbar");
+        let floor = area.height * 3 / 4;
+        assert!(marks.iter().all(|&r| r >= floor), "{what}: marks {marks:?} above row {floor}");
+    }
+
+    #[test]
+    fn diff_marks_follow_word_wrap_and_every_preview_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.md");
+        let long = "word ".repeat(30);
+        let original: String = (0..40).map(|i| format!("para {i} {long}\n")).collect();
+        let current = format!("{original}the only change\n");
+        std::fs::write(&path, &current).unwrap();
+        let mut app = agent_edit_app(dir.path());
+        open_diff_view(&mut app, &path, original, current);
+        app.focus = Focus::Editor;
+        app.buffers[app.active_buffer].word_wrap = false;
+        let preview_bar = |app: &App| {
+            let area = app.layout.preview_area.expect("preview on screen");
+            super::super::render::markdown_preview_inner(area, app.preview_mode())
+        };
+
+        let screen = render_app(&mut app);
+        assert_marks_at_bottom(&screen, app.layout.editor_area, "source, no wrap");
+
+        // Alt+Z: wrapped rows must not drag the mark up the bar.
+        super::super::controller::handle_action(&mut app, Action::ToggleWordWrap);
+        assert!(app.buffers[app.active_buffer].word_wrap);
+        let screen = render_app(&mut app);
+        assert_marks_at_bottom(&screen, app.layout.editor_area, "source, wrapped");
+
+        // Alt+P: split — both panes carry the marks.
+        toggle_preview(&mut app);
+        assert_eq!(app.preview_mode(), MarkdownPreviewMode::Split);
+        let screen = render_app(&mut app);
+        assert_marks_at_bottom(&screen, app.layout.editor_area, "split source");
+        assert_marks_at_bottom(&screen, preview_bar(&app), "split preview");
+
+        // Alt+P: preview only — the marks stay on the preview's bar.
+        toggle_preview(&mut app);
+        assert_eq!(app.preview_mode(), MarkdownPreviewMode::PreviewOnly);
+        let screen = render_app(&mut app);
+        assert_marks_at_bottom(&screen, preview_bar(&app), "preview only");
+
+        // Alt+P: back to the source.
+        toggle_preview(&mut app);
+        assert_eq!(app.preview_mode(), MarkdownPreviewMode::Off);
+        let screen = render_app(&mut app);
+        assert_marks_at_bottom(&screen, app.layout.editor_area, "source again");
+        cleanup_session(dir.path());
+    }
+
+    #[test]
+    fn preview_shows_diff_rows_like_the_source_pane() {
+        use crate::editor::view::{DIFF_ADD_BG, DIFF_REM_BG};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.md");
+        let table = |b: &str| format!("| k | v |\n|---|---|\n| a | 1 |\n| b | {b} |\n| c | 3 |\n");
+        let original = format!("# Notes\n\nkeep this line\nold wording here\n\n{}\ntail\n", table("2"));
+        let current = format!("# Notes\n\nkeep this line\nnew wording here\n\n{}\ntail\n", table("22"));
+        std::fs::write(&path, &current).unwrap();
+        let mut app = agent_edit_app(dir.path());
+        open_diff_view(&mut app, &path, original, current);
+        app.focus = Focus::Editor;
+        app.set_preview_mode(MarkdownPreviewMode::PreviewOnly);
+        let screen = render_app(&mut app);
+        let inner = super::super::render::markdown_preview_inner(
+            app.layout.preview_area.expect("preview on screen"),
+            MarkdownPreviewMode::PreviewOnly,
+        );
+        // (needle, background of its first cell, sign in the padding column)
+        let expect = [
+            ("old wording", Some(DIFF_REM_BG), "-"),
+            ("new wording", Some(DIFF_ADD_BG), "+"),
+            ("keep this line", None, " "),
+            ("b │ 2 ", Some(DIFF_REM_BG), "-"),
+            ("b │ 22", Some(DIFF_ADD_BG), "+"),
+            ("│ a │ 1", None, " "),
+            ("│ c │ 3", None, " "),
+        ];
+        for (needle, bg, sign) in expect {
+            let (x, y) = preview_cell_of(&app, &screen, needle);
+            match bg {
+                Some(bg) => assert_eq!(screen[(x, y)].bg, bg, "{needle:?}"),
+                None => assert!(
+                    ![DIFF_ADD_BG, DIFF_REM_BG].contains(&screen[(x, y)].bg),
+                    "{needle:?} is tinted"
+                ),
+            }
+            assert_eq!(screen[(inner.x, y)].symbol(), sign, "{needle:?}");
+        }
+        cleanup_session(dir.path());
+    }
+
     #[test]
     fn alt_p_keeps_the_reading_position_in_every_layout() {
         let dir = tempfile::tempdir().unwrap();

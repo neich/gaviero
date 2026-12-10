@@ -10,7 +10,7 @@ const TRACK_FG: Color = Color::Rgb(60, 65, 75);
 const TRACK_BG: Color = Color::Rgb(36, 40, 47);
 const THUMB_FG: Color = Color::Rgb(110, 118, 135);
 const THUMB_BG: Color = Color::Rgb(80, 86, 100);
-const DIFF_MARKER_FG: Color = Color::Rgb(220, 80, 80);
+pub(crate) const DIFF_MARKER_FG: Color = Color::Rgb(220, 80, 80);
 
 /// Render a vertical scrollbar on the right edge of `area`.
 ///
@@ -34,6 +34,11 @@ pub fn render_scrollbar(
 /// Render a vertical scrollbar with red marks at the rows that map to
 /// `diff_indices` (item indices that contain a diff change). The marks make it
 /// easy to navigate to changes that lie outside the current viewport.
+///
+/// `diff_indices` count in the same unit as `total_items` and `scroll_offset`:
+/// the rows the panel draws. A panel that wraps or folds has to translate its
+/// changed lines into those rows first, or the marks drift away from the
+/// thumb that scrolls over them.
 pub fn render_scrollbar_with_diff_markers(
     area: Rect,
     buf: &mut Buffer,
@@ -87,14 +92,9 @@ fn render_scrollbar_inner(
     let thumb_end = thumb_start + thumb_size;
 
     let mut rows_with_diff = vec![false; track_height];
-    if !diff_indices.is_empty() && total_items > 0 && track_height > 0 {
-        for &idx in diff_indices {
-            if idx < total_items {
-                let row = (idx * track_height) / total_items.max(1);
-                if row < track_height {
-                    rows_with_diff[row] = true;
-                }
-            }
+    for &idx in diff_indices {
+        if let Some(row) = marker_row(idx, total_items, visible_items, track_height) {
+            rows_with_diff[row] = true;
         }
     }
 
@@ -118,5 +118,61 @@ fn render_scrollbar_inner(
                 }
             }
         }
+    }
+}
+
+/// Track row of the mark for item `idx`, `None` when there is no such item.
+///
+/// Scrollable content is mapped onto the whole track, like the thumb. Content
+/// that fits is not stretched: the track then stands for the viewport, so the
+/// mark sits beside the row the item is drawn on.
+fn marker_row(
+    idx: usize,
+    total_items: usize,
+    visible_items: usize,
+    track_height: usize,
+) -> Option<usize> {
+    if idx >= total_items || track_height == 0 {
+        return None;
+    }
+    let span = total_items.max(visible_items);
+    Some((idx * track_height / span).min(track_height - 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn column(area: Rect, buf: &Buffer) -> String {
+        let x = area.right() - 1;
+        (area.y..area.bottom()).map(|y| buf[(x, y)].symbol().to_string()).collect()
+    }
+
+    #[test]
+    fn scrollable_content_is_mapped_onto_the_whole_track() {
+        assert_eq!(marker_row(0, 100, 20, 20), Some(0));
+        assert_eq!(marker_row(50, 100, 20, 20), Some(10));
+        assert_eq!(marker_row(99, 100, 20, 20), Some(19));
+        assert_eq!(marker_row(100, 100, 20, 20), None, "past the last item");
+    }
+
+    #[test]
+    fn content_that_fits_marks_the_row_it_is_drawn_on() {
+        // Ten rows in a twenty-row pane: item 5 is drawn on row 5, not row 10.
+        assert_eq!(marker_row(5, 10, 20, 20), Some(5));
+        assert_eq!(marker_row(9, 10, 20, 20), Some(9));
+        assert_eq!(marker_row(0, 0, 20, 20), None, "nothing to mark");
+        assert_eq!(marker_row(0, 10, 20, 0), None, "no track");
+    }
+
+    #[test]
+    fn marks_are_drawn_on_track_and_thumb() {
+        let area = Rect::new(0, 0, 1, 10);
+        let mut buf = Buffer::empty(area);
+        // 100 rows, 10 visible, scrolled to the top: rows 0 and 95 changed.
+        render_scrollbar_with_diff_markers(area, &mut buf, 100, 10, 0, &[0, 95]);
+        assert_eq!(column(area, &buf), "█││││││││▎");
+        assert_eq!(buf[(0, 0)].fg, DIFF_MARKER_FG, "a mark under the thumb stays red");
+        assert_eq!(buf[(0, 9)].fg, DIFF_MARKER_FG);
     }
 }

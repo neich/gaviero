@@ -123,6 +123,7 @@ impl<'a> ContextPlanner<'a> {
                 name: skill.name.clone(),
                 scope_level: skill.scope_level,
                 rendered_body: skill.rendered_body.clone(),
+                folder: skill.folder.clone(),
             });
         }
 
@@ -919,6 +920,7 @@ mod tests {
             name: "lint".to_string(),
             scope_level: crate::memory::scope::SCOPE_REPO,
             rendered_body: "run clippy".to_string(),
+            folder: None,
         }];
         let input = PlannerInput {
             user_message: "follow up",

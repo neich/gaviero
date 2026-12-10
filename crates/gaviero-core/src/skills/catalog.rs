@@ -100,6 +100,23 @@ impl SkillCatalog {
         (catalog, warnings)
     }
 
+    /// Every existing folder [`Self::scan`] reads skills from for
+    /// `workspace`, in scan order: each workspace folder's `.gaviero/skills`,
+    /// the workspace layer's, `global_dir`, then the `skills.extraRoots`
+    /// entries when `extra_roots` is true. Lists folders only and parses no
+    /// skill, so the read policy can afford it on every tool check.
+    pub fn skill_roots(workspace: &Workspace, global_dir: &Path, extra_roots: bool) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = native_roots(workspace, SKILLS_SUBDIR, global_dir)
+            .into_iter()
+            .map(|root| root.path)
+            .collect();
+        if extra_roots {
+            out.extend(workspace.resolve_skill_extra_roots(None));
+        }
+        out.retain(|dir| dir.is_dir());
+        out
+    }
+
     fn note_scanned(&mut self, scope: String, path: &Path) {
         self.scanned.push(ScannedDir {
             scope,
