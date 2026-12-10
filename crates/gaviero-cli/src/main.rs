@@ -94,6 +94,23 @@ struct Cli {
     #[arg(long)]
     model: Option<String>,
 
+    /// Reasoning effort for the `--task` agent: `minimal`, `low`, `medium`,
+    /// `high`, `xhigh`, `max`, `ultra`, or `auto` / `off` to send the
+    /// provider none. The model must offer the level (e.g. `claude:opus`
+    /// stops at `max`); otherwise the run is refused before the agent
+    /// starts. Models that set effort in their id (`cursor:`, `agy:`) take
+    /// no level here. Only valid with `--task`, without `--coordinated`.
+    #[arg(
+        long,
+        value_name = "EFFORT",
+        requires = "task",
+        // Explicit: clap drops `requires = "task"` when an arg that
+        // conflicts with `--task` (e.g. `--script`) is present.
+        conflicts_with_all = ["coordinated", "script", "work_units", "plan"],
+        value_parser = parse_effort
+    )]
+    effort: Option<String>,
+
     /// Model spec to use for coordinated planning.
     /// Defaults to --model, then workspace agent.coordinator.model, then `claude:sonnet`.
     #[arg(long)]
@@ -2556,6 +2573,20 @@ fn workspace_setting_string(
         .filter(|s| !s.is_empty())
 }
 
+/// `--effort`: an effort name gaviero knows, lower-cased. Whether the model
+/// offers it is checked later, by `preflight_plan_models`.
+fn parse_effort(value: &str) -> std::result::Result<String, String> {
+    use gaviero_core::swarm::backend::effort::{is_known_effort, known_effort_names};
+    if is_known_effort(value) {
+        Ok(value.trim().to_ascii_lowercase())
+    } else {
+        Err(format!(
+            "unknown effort `{value}`; use one of: {}",
+            known_effort_names()
+        ))
+    }
+}
+
 fn resolve_execution_model(
     cli: &Cli,
     workspace: &gaviero_core::workspace::Workspace,
@@ -3613,6 +3644,8 @@ async fn main() -> Result<()> {
             "[model] execution={}, coordinator={}",
             execution_model, coord_model
         );
+    } else if let Some(ref effort) = cli.effort {
+        eprintln!("[model] execution={}, effort={}", execution_model, effort);
     } else {
         eprintln!("[model] execution={}", execution_model);
     }
@@ -3740,7 +3773,7 @@ async fn main() -> Result<()> {
             #[allow(deprecated)]
             backend: Default::default(),
             model: Some(execution_model.clone()),
-            effort: None,
+            effort: cli.effort.clone(),
             extra: Vec::new(),
             tier: Default::default(),
             privacy: Default::default(),
@@ -4527,6 +4560,59 @@ mod tests {
         assert_eq!(
             cli.ollama_base_url.as_deref(),
             Some("http://localhost:11434")
+        );
+    }
+
+    #[test]
+    fn task_takes_an_effort() {
+        let cli = Cli::try_parse_from([
+            "gaviero-cli",
+            "--task",
+            "fix it",
+            "--model",
+            "claude:opus",
+            "--effort",
+            " XHigh ",
+        ])
+        .unwrap();
+        assert_eq!(cli.effort.as_deref(), Some("xhigh"));
+        for control in ["auto", "off"] {
+            let cli = Cli::try_parse_from(["gaviero-cli", "--task", "x", "--effort", control])
+                .unwrap();
+            assert_eq!(cli.effort.as_deref(), Some(control));
+        }
+    }
+
+    #[test]
+    fn effort_refuses_unknown_names_and_other_modes() {
+        let err = Cli::try_parse_from(["gaviero-cli", "--task", "x", "--effort", "hgih"])
+            .err()
+            .expect("misspelled effort is refused");
+        assert!(err.to_string().contains("unknown effort"), "{err}");
+        // Scripts set effort through their profile and `--tier-effort`;
+        // work units and plans carry their own.
+        for (mode, value) in [
+            ("--script", "a.gaviero"),
+            ("--work-units", "[]"),
+            ("--plan", "p.json"),
+        ] {
+            assert!(
+                Cli::try_parse_from(["gaviero-cli", mode, value, "--effort", "high"]).is_err(),
+                "{mode}"
+            );
+        }
+        assert!(Cli::try_parse_from(["gaviero-cli", "--effort", "high"]).is_err());
+        // Coordinated planning never runs the task agent.
+        assert!(
+            Cli::try_parse_from([
+                "gaviero-cli",
+                "--task",
+                "x",
+                "--coordinated",
+                "--effort",
+                "high"
+            ])
+            .is_err()
         );
     }
 
