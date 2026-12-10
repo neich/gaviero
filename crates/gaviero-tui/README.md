@@ -99,7 +99,8 @@ Chat input supports `$skill` invocation with `$`-prefix autocomplete. Full slash
 | Ctrl+B / Ctrl+P / Ctrl+J | Toggle file tree / side panel / terminal |
 | Ctrl+S / Ctrl+Z / Ctrl+Y | Save / undo / redo |
 | Ctrl+F / F3 | Find in file / workspace search |
-| Alt+P (markdown) | Cycle source → split → preview-only. Each switch keeps the line you are reading at the top; leaving preview-only also moves a cursor left off screen into view |
+| Alt+P (markdown, `.tex`) | Cycle source → split → preview-only. Each switch keeps the line you are reading at the top; leaving preview-only also moves a cursor left off screen into view. Everything below for the markdown preview works on a `.tex` preview too |
+| Alt+P (`.tex`) | A reading view of the LaTeX, not a typeset page: the preamble is skipped (`\title` / `\author` / `\date` show at `\maketitle`); sections become numbered headings (`\section` → `#` when it is the top level); `\ref` / `\eqref` show section, figure, table and `equation` numbers; lists, quotes, `abstract`, theorem-like environments, `tabular` (as a table), `verbatim` / `lstlisting` / `minted` (as code); math as one line of Unicode (`$\alpha \leq \beta^2$` → `α ≤ β²`, display math in a block, one line per `\\` row); TikZ pictures as a `[tikzpicture]` line. Unknown commands show their last argument. `.sty` / `.cls` / `.bib` have no preview |
 | Ctrl+F (markdown preview-only, Alt+P) | Find in the rendered preview: the bar takes the preview's top row; Enter / Down / F3 next, Up previous, Esc closes. A match hidden in a collapsed section expands the sections |
 | F5 / F7 | Format buffer / toggle word wrap |
 | F10 / Shift+F10 | Fold block at cursor / fold all — or click the `▾` in the gutter |

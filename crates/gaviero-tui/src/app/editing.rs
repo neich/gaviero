@@ -148,7 +148,7 @@ fn unfold_preview_for_query(app: &mut App, query: &str) -> bool {
     if buf.preview_folds.is_empty() {
         return false;
     }
-    let expanded = super::render::layout_preview(&buf.text.to_string(), &Default::default(), width, style);
+    let expanded = super::render::layout_preview(&buf.preview_source(), &Default::default(), width, style);
     if preview_find_matches(&expanded.lines, query).is_empty() {
         return false;
     }
@@ -253,7 +253,7 @@ pub(super) fn handle_editor_action(app: &mut App, action: Action) {
         }
     }
 
-    if app.preview_mode() == MarkdownPreviewMode::PreviewOnly && is_current_buffer_markdown(app) {
+    if app.preview_mode() == MarkdownPreviewMode::PreviewOnly && current_buffer_has_preview(app) {
         match action {
             Action::PageUp => {
                 scroll_preview_lines(app, -(app.preview_viewport_lines as i32));
@@ -662,7 +662,7 @@ pub(super) fn clear_preview_link_hover(app: &mut App) {
 fn scroll_preview_to_fragment(app: &mut App, fragment: &str) {
     use crate::panels::chat_markdown;
 
-    if !is_current_buffer_markdown(app) {
+    if !current_buffer_has_preview(app) {
         return;
     }
     let Some(preview) = app.layout.preview_area else {
@@ -674,7 +674,7 @@ fn scroll_preview_to_fragment(app: &mut App, fragment: &str) {
     let Some(buf) = app.buffers.get_mut(app.active_buffer) else {
         return;
     };
-    let source = buf.text.to_string();
+    let source = buf.preview_source();
     let mut lines = super::render::layout_preview(&source, &buf.preview_folds, width, style).lines;
     let mut idx = chat_markdown::preview_line_for_fragment(&lines, fragment);
     if idx.is_none() && !buf.preview_folds.is_empty() {
@@ -870,7 +870,7 @@ pub(super) fn cycle_preview_outline(app: &mut App) {
     let Some(buf) = app.buffers.get_mut(app.active_buffer) else {
         return;
     };
-    let headings = preview_headings(&buf.text.to_string());
+    let headings = preview_headings(&buf.preview_source().text);
     let next = next_outline_depth(&headings, buf.preview_outline);
     let message = match next {
         None if buf.preview_outline.is_none() && buf.preview_folds.is_empty() => {
@@ -891,7 +891,7 @@ pub(super) fn cycle_preview_outline(app: &mut App) {
 /// Whether F10 / Shift+F10 act on the preview instead of the source folds:
 /// only when the preview is all there is on screen.
 pub(super) fn preview_owns_folding(app: &App) -> bool {
-    app.preview_mode() == MarkdownPreviewMode::PreviewOnly && is_current_buffer_markdown(app)
+    app.preview_mode() == MarkdownPreviewMode::PreviewOnly && current_buffer_has_preview(app)
 }
 
 pub(super) fn handle_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
@@ -2681,7 +2681,7 @@ fn visible_top_source_line(app: &App) -> Option<usize> {
     {
         let inner = super::render::markdown_preview_inner(preview, buf.preview_mode);
         let layout = super::render::layout_preview(
-            &buf.text.to_string(),
+            &buf.preview_source(),
             &buf.preview_folds,
             super::render::preview_content_width(inner),
             app.theme.default_style(),
@@ -2706,7 +2706,7 @@ fn visible_top_source_line(app: &App) -> Option<usize> {
 /// belongs to the outgoing buffer and has to go; the next preview render
 /// rebuilds it.
 pub(super) fn sync_preview_mode_for_active_buffer(app: &mut App) {
-    if !is_current_buffer_markdown(app) && app.preview_mode() != MarkdownPreviewMode::Off {
+    if !current_buffer_has_preview(app) && app.preview_mode() != MarkdownPreviewMode::Off {
         // A buffer that stopped being markdown (rename, language change) must
         // not keep a preview layout no renderer will honour.
         app.set_preview_mode(MarkdownPreviewMode::Off);
@@ -2964,11 +2964,14 @@ fn stage_file_if_conflict_resolved(app: &mut App, path: &std::path::Path) {
     }
 }
 
-pub(super) fn is_current_buffer_markdown(app: &App) -> bool {
-    app.buffers
-        .get(app.active_buffer)
-        .and_then(|b| b.lang_name.as_deref())
-        == Some("markdown")
+/// What Alt+P previews for the active buffer, `None` when it has no preview.
+pub(super) fn current_preview_format(app: &App) -> Option<crate::editor::markdown::PreviewFormat> {
+    app.buffers.get(app.active_buffer)?.preview_format()
+}
+
+/// Whether the active buffer has an Alt+P preview (markdown or LaTeX).
+pub(super) fn current_buffer_has_preview(app: &App) -> bool {
+    current_preview_format(app).is_some()
 }
 
 #[cfg(test)]
@@ -3871,6 +3874,127 @@ mod tests {
             "cursor on line {} is off screen",
             buf.cursor.line
         );
+        cleanup_session(dir.path());
+    }
+
+    /// Text of every preview line on the last render.
+    fn preview_texts(app: &App) -> Vec<String> {
+        app.preview_lines.iter().map(|l| l.text()).collect()
+    }
+
+    /// A paper: preamble, title, two sections, 120 paragraphs between them.
+    fn write_paper(dir: &Path) -> (std::path::PathBuf, String) {
+        let path = dir.join("paper.tex");
+        let paras: String = (0..120).map(|i| format!("para {i}\n\n")).collect();
+        let src = format!(
+            "\\documentclass{{article}}\n\\usepackage{{amsmath}}\n\\title{{Paper}}\n\
+             \\begin{{document}}\n\\maketitle\n\\section{{Introduction}}\\label{{sec:intro}}\n\
+             Inline $\\alpha + \\beta \\leq \\gamma$ as in Section~\\ref{{sec:two}}.\n\n\
+             {paras}\\section{{Second}}\\label{{sec:two}}\ntail\n\\end{{document}}\n"
+        );
+        std::fs::write(&path, &src).unwrap();
+        (path, src)
+    }
+
+    #[test]
+    fn alt_p_previews_a_latex_file_and_keeps_the_reading_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, src) = write_paper(dir.path());
+        let line_of = |needle: &str| src.lines().position(|l| l == needle).unwrap();
+        let mut app = agent_edit_app(dir.path());
+        open_file(&mut app, &path);
+        app.focus = Focus::Editor;
+        app.buffers[0].scroll.top_line = line_of("para 50");
+        render_app(&mut app);
+
+        // Off → split: rendered LaTeX, following the source's top line.
+        toggle_preview(&mut app);
+        assert_eq!(app.preview_mode(), MarkdownPreviewMode::Split);
+        assert!(status_text(&app).starts_with("LaTeX preview"), "{}", status_text(&app));
+        assert_eq!(preview_top_text(&app), "para 50");
+        let texts = preview_texts(&app);
+        for shown in ["Paper", "1 Introduction", "Inline α + β ≤ γ as in Section 2.", "2 Second"] {
+            assert!(texts.iter().any(|t| t.contains(shown)), "{shown:?} not in {texts:?}");
+        }
+        assert!(!texts.iter().any(|t| t.contains("documentclass") || t.contains("\\")), "{texts:?}");
+
+        // Split → preview only → back: the same paragraph throughout.
+        toggle_preview(&mut app);
+        assert_eq!(app.preview_mode(), MarkdownPreviewMode::PreviewOnly);
+        assert_eq!(preview_top_text(&app), "para 50");
+        scroll_preview_lines(&mut app, 40);
+        render_app(&mut app);
+        assert_eq!(preview_top_text(&app), "para 70");
+        toggle_preview(&mut app);
+        assert_eq!(app.preview_mode(), MarkdownPreviewMode::Off);
+        assert_eq!(editor_top_line(&app), line_of("para 70"));
+        cleanup_session(dir.path());
+    }
+
+    #[test]
+    fn latex_preview_folds_at_section_headings() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = write_paper(dir.path());
+        let mut app = agent_edit_app(dir.path());
+        app.clipboard = None;
+        open_file(&mut app, &path);
+        app.focus = Focus::Editor;
+        app.set_preview_mode(MarkdownPreviewMode::PreviewOnly);
+        let screen = render_app(&mut app);
+        let (x, y) = preview_cell_of(&app, &screen, "1 Introduction");
+
+        handle_mouse(&mut app, left(MouseEventKind::Down(MouseButton::Left), x, y));
+        handle_mouse(&mut app, left(MouseEventKind::Up(MouseButton::Left), x, y));
+        assert_eq!(app.buffers[0].preview_folds.len(), 1);
+        render_app(&mut app);
+        let texts = preview_texts(&app);
+        assert!(!texts.iter().any(|t| t == "para 0"), "folded section still shows its body");
+        assert!(texts.iter().any(|t| t.contains("2 Second")), "{texts:?}");
+        cleanup_session(dir.path());
+    }
+
+    #[test]
+    fn only_tex_files_get_the_latex_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("macros.sty");
+        std::fs::write(&path, "\\newcommand{\\R}{\\mathbb{R}}\n").unwrap();
+        let mut app = agent_edit_app(dir.path());
+        open_file(&mut app, &path);
+        app.focus = Focus::Editor;
+        toggle_preview(&mut app);
+        assert_eq!(app.preview_mode(), MarkdownPreviewMode::Off);
+        assert!(status_text(&app).contains(".tex"), "{}", status_text(&app));
+        cleanup_session(dir.path());
+    }
+
+    #[test]
+    fn latex_diff_tab_preview_tints_the_changed_line() {
+        use crate::editor::view::{DIFF_ADD_BG, DIFF_REM_BG};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paper.tex");
+        // Preamble and comment lines show nothing: the tint must still land
+        // on the rows the changed lines became.
+        let doc = |w: &str| {
+            format!(
+                "\\documentclass{{article}}\n\\usepackage{{amsmath}}\n\\begin{{document}}\n\\section{{Notes}}\n\
+                 % a comment\nkeep this line\n{w} wording here\n\\begin{{itemize}}\n\\item tail\n\\end{{itemize}}\n\\end{{document}}\n"
+            )
+        };
+        let (original, current) = (doc("old"), doc("new"));
+        std::fs::write(&path, &current).unwrap();
+        let mut app = agent_edit_app(dir.path());
+        open_diff_view(&mut app, &path, original, current);
+        app.focus = Focus::Editor;
+        app.set_preview_mode(MarkdownPreviewMode::PreviewOnly);
+        let screen = render_app(&mut app);
+        let bg = |needle: &str| {
+            let (x, y) = preview_cell_of(&app, &screen, needle);
+            screen[(x, y)].bg
+        };
+        assert_eq!(bg("old wording"), DIFF_REM_BG);
+        assert_eq!(bg("new wording"), DIFF_ADD_BG);
+        assert!(![DIFF_ADD_BG, DIFF_REM_BG].contains(&bg("keep this line")));
+        assert!(![DIFF_ADD_BG, DIFF_REM_BG].contains(&bg("tail")));
         cleanup_session(dir.path());
     }
 

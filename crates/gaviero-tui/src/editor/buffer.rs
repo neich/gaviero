@@ -2689,6 +2689,40 @@ impl Buffer {
     pub fn line_count(&self) -> usize {
         self.text.len_lines()
     }
+
+    /// What Alt+P previews for this buffer, `None` when it has no preview.
+    ///
+    /// LaTeX only for `.tex`: `.sty`, `.cls` and `.bib` share the grammar but
+    /// are macro packages and bibliographies, not documents.
+    pub fn preview_format(&self) -> Option<super::markdown::PreviewFormat> {
+        use super::markdown::PreviewFormat;
+        match self.lang_name.as_deref() {
+            Some("markdown") => Some(PreviewFormat::Markdown),
+            Some("latex")
+                if self
+                    .path
+                    .as_deref()
+                    .and_then(|p| p.extension())
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("tex")) =>
+            {
+                Some(PreviewFormat::Latex)
+            }
+            _ => None,
+        }
+    }
+
+    /// The markdown Alt+P renders for this buffer: its own text, or a LaTeX
+    /// document converted line by line (see `editor::latex_preview`).
+    pub fn preview_source(&self) -> super::markdown::PreviewSource {
+        use super::markdown::{PreviewFormat, PreviewSource};
+        match self.preview_format() {
+            Some(PreviewFormat::Latex) => {
+                super::latex_preview::to_markdown(&self.text.to_string(), self.tree.as_ref())
+            }
+            _ => PreviewSource::markdown(self.text.to_string()),
+        }
+    }
 }
 
 // ── Built-in formatters ─────────────────────────────────────────

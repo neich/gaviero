@@ -2260,15 +2260,15 @@ pub(super) fn handle_action(app: &mut App, action: Action) {
         }
         Action::Save => app.save_current_buffer(),
         Action::TogglePreview => {
-            if app.is_current_buffer_markdown() {
+            if let Some(format) = super::editing::current_preview_format(app) {
                 super::editing::cycle_preview_mode(app);
                 app.status_message = Some((
-                    format!("Markdown preview: {}", app.preview_mode().title_label()),
+                    format!("{} preview: {}", format.name(), app.preview_mode().title_label(format)),
                     std::time::Instant::now(),
                 ));
             } else {
                 app.status_message = Some((
-                    "Markdown preview: open a .md file first".to_string(),
+                    "Preview: open a .md or .tex file first".to_string(),
                     std::time::Instant::now(),
                 ));
             }

@@ -28,7 +28,7 @@ Workspace dispatch: directory → `Workspace::single_folder`; `*.gaviero-workspa
 - [`keymap.rs`](src/keymap.rs) — Ctrl = editor, Alt = workspace. **F7** = word-wrap primary (`Alt+Shift+Z` fallback — NVIDIA steals plain `Alt+Z`). `Ctrl+Up/Down` when hosts steal `Alt+arrows`. `Ctrl+Alt+Left/Right` resize explorer/editor/side widths (`Alt+Left/Right` reserved for tmux/psmux).
 - [`platform.rs`](src/platform.rs) — all platform quirks (ConPTY mouse, AltGr normalization, kitty key disambiguation, Ctrl+C forwarder). New quirks go here, not inline.
 - [`setup.rs`](src/setup.rs) — pre-TUI first-run screen; editor-only, or writes `.gaviero/settings.json` (`{}`, or a copy of the global file / built-in full settings) and, with `--workspace`, the `.gaviero-workspace` file. Runs before `App` exists, so it holds no `App` state.
-- [`editor/`](src/editor) — buffer, view, highlight, markdown, diff overlay, LCS diff, wrap, [`fold`](src/editor/fold.rs).
+- [`editor/`](src/editor) — buffer, view, highlight, markdown, diff overlay, LCS diff, wrap, [`fold`](src/editor/fold.rs). **Preview (Alt+P)** has one pipeline: `Buffer::preview_source` gives markdown plus, for `.tex`, a buffer-line → markdown-line map ([`latex_preview`](src/editor/latex_preview.rs) walks the buffer's own tree-sitter tree; math via [`latex_math`](src/editor/latex_math.rs)), and `render::layout_preview` composes it with the fold and render maps. A new previewable format adds a `PreviewFormat` and a converter there; scroll sync, folds, find, selection and diff tints come for free.
 - [`panels/`](src/panels) — file tree, agent chat, history ([`history_panel.rs`](src/panels/history_panel.rs), `Alt+h`), git, terminal, search, memory, status bar.
 - [`widgets/`](src/widgets), [`theme.rs`](src/theme.rs).
 

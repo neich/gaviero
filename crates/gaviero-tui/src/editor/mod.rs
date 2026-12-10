@@ -3,6 +3,8 @@ pub mod diff;
 pub mod diff_overlay;
 pub mod fold;
 pub mod highlight;
+pub mod latex_math;
+pub mod latex_preview;
 pub mod markdown;
 pub mod preview_fold;
 pub mod view;

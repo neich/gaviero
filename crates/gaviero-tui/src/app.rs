@@ -1476,8 +1476,8 @@ impl App {
         editing::save_current_buffer(self);
     }
 
-    fn is_current_buffer_markdown(&self) -> bool {
-        editing::is_current_buffer_markdown(self)
+    fn current_buffer_has_preview(&self) -> bool {
+        editing::current_buffer_has_preview(self)
     }
 
     // ── Markdown preview (per-buffer state) ──────────────────────
