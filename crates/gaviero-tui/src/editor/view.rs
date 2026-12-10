@@ -9,11 +9,12 @@ use super::fold::FoldMarker;
 use super::highlight::{HighlightConfig, StyledSpan, run_highlights};
 use crate::theme::Theme;
 
-/// Per-line backgrounds used to tint a diff-view buffer's rendered lines.
-const DIFF_ADD_BG: Color = Color::Rgb(40, 65, 42);
-const DIFF_REM_BG: Color = Color::Rgb(65, 40, 40);
-const DIFF_ADD_GUTTER_FG: Color = Color::Rgb(80, 200, 80);
-const DIFF_REM_GUTTER_FG: Color = Color::Rgb(220, 80, 80);
+/// Per-line backgrounds used to tint a diff-view buffer's rendered lines (the
+/// markdown preview of a diff tab uses the same ones).
+pub(crate) const DIFF_ADD_BG: Color = Color::Rgb(40, 65, 42);
+pub(crate) const DIFF_REM_BG: Color = Color::Rgb(65, 40, 40);
+pub(crate) const DIFF_ADD_GUTTER_FG: Color = Color::Rgb(80, 200, 80);
+pub(crate) const DIFF_REM_GUTTER_FG: Color = Color::Rgb(220, 80, 80);
 /// Settings keys a more specific layer overrides: dimmed and struck out.
 const SETTINGS_OVERRIDDEN_FG: Color = Color::Rgb(128, 134, 148);
 /// Settings keys overriding a broader layer: amber, underlined.
@@ -121,21 +122,14 @@ impl<'a> EditorView<'a> {
         // Render scrollbar on the right edge. In diff-view mode, mark the rows
         // that contain Added/Removed lines in red so the user can navigate to
         // changes that lie outside the current viewport.
-        if let Some(dv) = self.buffer.diff_view.as_ref() {
-            let diff_indices: Vec<usize> = dv
-                .kinds
-                .iter()
-                .enumerate()
-                .filter(|(_, k)| !matches!(k, DiffKind::Context))
-                .map(|(i, _)| i)
-                .collect();
+        if self.buffer.diff_view.is_some() {
             crate::widgets::scrollbar::render_scrollbar_with_diff_markers(
                 area,
                 buf,
                 scroll_lines,
                 area.height as usize,
                 self.buffer.scroll.top_line,
-                &diff_indices,
+                &diff_marked_rows(self.buffer, &layout),
             );
         } else {
             crate::widgets::scrollbar::render_scrollbar(
@@ -586,6 +580,27 @@ impl<'a> EditorView<'a> {
     }
 }
 
+/// Visual rows of `layout` drawn from a changed line of a diff-view buffer.
+///
+/// The scrollbar counts rows, not file lines: with word wrap a line takes
+/// several rows, so its file-line number would mark a spot above it.
+fn diff_marked_rows(buffer: &Buffer, layout: &super::wrap::WrapLayout) -> Vec<usize> {
+    let Some(dv) = buffer.diff_view.as_ref() else {
+        return Vec::new();
+    };
+    layout
+        .segments
+        .iter()
+        .enumerate()
+        .filter(|(_, seg)| {
+            dv.kinds
+                .get(seg.logical_line)
+                .is_some_and(|k| !matches!(k, DiffKind::Context))
+        })
+        .map(|(row, _)| row)
+        .collect()
+}
+
 /// Calculate gutter width based on total line count.
 ///
 /// Layout is `[fold arrow][line number][separator]`. The arrow column is always
@@ -646,6 +661,61 @@ mod tests {
         let key_x = row.find('"').unwrap() as u16;
         assert!(out[(key_x, 1)].modifier.contains(ratatui::style::Modifier::CROSSED_OUT));
         assert_eq!(out[(key_x, 1)].fg, SETTINGS_OVERRIDDEN_FG);
+    }
+
+    /// Rows of the scrollbar column (the area's last) that carry a diff mark.
+    fn marked_rows(area: Rect, out: &RataBuf) -> Vec<u16> {
+        let x = area.right() - 1;
+        (area.y..area.bottom())
+            .filter(|&y| out[(x, y)].fg == crate::widgets::scrollbar::DIFF_MARKER_FG)
+            .map(|y| y - area.y)
+            .collect()
+    }
+
+    fn render_marks(buffer: &Buffer, area: Rect) -> Vec<u16> {
+        let theme = Theme::builtin_default();
+        let mut out = RataBuf::empty(area);
+        EditorView::new(buffer, &theme, None, false).render(area, &mut out);
+        marked_rows(area, &out)
+    }
+
+    #[test]
+    fn diff_marks_stay_beside_the_change_with_word_wrap() {
+        // Thirty long lines that wrap to several rows each, then one added
+        // line at the end: its mark belongs at the bottom of the bar whether
+        // or not the lines wrap.
+        let long = "word ".repeat(30);
+        let old: String = (0..30).map(|i| format!("{i} {long}\n")).collect();
+        let new = format!("{old}added tail line\n");
+        let mut buffer = Buffer::open_diff_view(std::path::Path::new("x.txt"), old, new).unwrap();
+        let area = Rect::new(0, 0, 40, 20);
+
+        buffer.word_wrap = false;
+        assert_eq!(render_marks(&buffer, area), vec![18]);
+
+        buffer.word_wrap = true;
+        assert_eq!(render_marks(&buffer, area), vec![19], "file line 30 is visual row ~150");
+    }
+
+    #[test]
+    fn a_wrapped_changed_line_is_marked_beside_every_row_it_takes() {
+        // Short enough to fit the pane, so each mark sits on its own row.
+        let long = "word ".repeat(15);
+        let old = "keep\n".to_string();
+        let new = format!("keep\n{long}\n");
+        let mut buffer = Buffer::open_diff_view(std::path::Path::new("x.txt"), old, new).unwrap();
+        buffer.word_wrap = true;
+        let area = Rect::new(0, 0, 30, 20);
+        let layout = buffer.wrap_layout((30 - gutter_width(buffer.line_count()) - 1) as usize);
+        let changed: Vec<u16> = layout
+            .segments
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.logical_line == 1)
+            .map(|(row, _)| row as u16)
+            .collect();
+        assert!(changed.len() > 1, "the added line wraps: {changed:?}");
+        assert_eq!(render_marks(&buffer, area), changed);
     }
 
     #[test]

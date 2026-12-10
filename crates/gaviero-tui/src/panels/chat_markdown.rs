@@ -127,10 +127,11 @@ pub fn format_chat_markdown(text: &str, width: usize, base_style: Style) -> Vec<
 ///
 /// `map[i]` is the first output line produced by source line `i`, so the
 /// markdown preview can scroll to the rendered position of the editor's top
-/// visible line. Source lines swallowed by a multi-line construct (table rows,
-/// fenced code) inherit the index of the line that opened it, and the map is
-/// non-decreasing, so it is safe to index with any source line and compare
-/// results.
+/// visible line. Each table row (the header with the top border, each body
+/// row) gets its own entry; a source line that draws nothing of its own
+/// shares a neighbour's — a table separator the header's, a fence the line
+/// after it. The map is non-decreasing, so it is safe to index with any source
+/// line and compare results.
 pub fn format_chat_markdown_mapped(
     text: &str,
     width: usize,
@@ -272,6 +273,7 @@ fn format_markdown(
             && i + 1 < src_lines.len()
             && is_table_separator(src_lines[i + 1].trim())
         {
+            let header = i;
             let mut rows: Vec<Vec<String>> = Vec::new();
             rows.push(parse_table_cells(trimmed));
             i += 2; // skip header + separator
@@ -279,7 +281,7 @@ fn format_markdown(
                 rows.push(parse_table_cells(src_lines[i].trim()));
                 i += 1;
             }
-            render_table(
+            let starts = render_table(
                 &rows,
                 width,
                 base_style,
@@ -287,6 +289,14 @@ fn format_markdown(
                 table_header_style,
                 &mut output,
             );
+            // Body row r is source line header + 1 + r (the separator sits
+            // between); it keeps its own place. The separator inherits the
+            // header's.
+            for (r, &start) in starts.iter().enumerate().skip(1) {
+                if let Some(entry) = src_map.get_mut(header + 1 + r) {
+                    *entry = start;
+                }
+            }
             continue;
         }
 
@@ -1183,6 +1193,8 @@ fn parse_table_cells(line: &str) -> Vec<String> {
         .collect()
 }
 
+/// Draw `rows` as a box table onto `output`. Returns the `output` index where
+/// each row's first line went, one per row (empty when nothing was drawn).
 fn render_table(
     rows: &[Vec<String>],
     max_width: usize,
@@ -1190,14 +1202,14 @@ fn render_table(
     border_style: Style,
     header_style: Style,
     output: &mut Vec<ChatLine>,
-) {
+) -> Vec<usize> {
     if rows.is_empty() {
-        return;
+        return Vec::new();
     }
 
     let num_cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
     if num_cols == 0 {
-        return;
+        return Vec::new();
     }
 
     // Compute column widths
@@ -1223,7 +1235,9 @@ fn render_table(
 
     output.push(ChatLine::single(top, border_style));
 
+    let mut starts = Vec::with_capacity(rows.len());
     for (row_idx, row) in rows.iter().enumerate() {
+        starts.push(output.len());
         let style = if row_idx == 0 {
             header_style
         } else {
@@ -1251,6 +1265,7 @@ fn render_table(
     }
 
     output.push(ChatLine::single(bot, border_style));
+    starts
 }
 
 /// Fit columns whose natural (unwrapped) widths are `natural` into `budget`
@@ -1567,10 +1582,27 @@ mod tests {
         assert!(lines[map[0]].text().contains("Title"));
         assert!(lines[map[3]].text().contains("let x = 1;"));
         assert!(lines[map[9]].text().contains("last"));
-        // Table rows 6 and 7 are swallowed by the row-5 iteration, so they
-        // inherit its start rather than pointing past the table.
+        // The separator (line 6) draws nothing and shares the header's
+        // entry; the body row (line 7) points at its own table line.
         assert_eq!(map[5], map[6]);
-        assert_eq!(map[6], map[7]);
+        assert!(map[7] > map[6]);
+        assert!(lines[map[7]].text().contains('1'), "{:?}", lines[map[7]].text());
+        assert!(map[8] > map[7], "the paragraph after the table");
+    }
+
+    #[test]
+    fn source_map_gives_every_table_row_its_own_line() {
+        // A body row whose cell wraps takes several lines; the next row still
+        // starts on its own line, and a row after a wrapped one is not shifted.
+        let text = "| k | v |\n|---|---|\n| a | short |\n| b | a cell long enough to wrap twice |\n| c | z |\nafter";
+        let (lines, map) = format_chat_markdown_mapped(text, 24, Style::default());
+        assert!(lines[map[0]].text().starts_with('┌'), "header entry starts at the top border");
+        assert_eq!(map[1], map[0], "separator shares the header's");
+        for (line, cell) in [(2, "short"), (3, "a cell"), (4, "z")] {
+            assert!(lines[map[line]].text().contains(cell), "line {line}: {:?}", lines[map[line]].text());
+        }
+        assert!(map[4] - map[3] > 1, "row b wraps over several lines: {map:?}");
+        assert!(lines[map[5]].text().contains("after"));
     }
 
     #[test]
