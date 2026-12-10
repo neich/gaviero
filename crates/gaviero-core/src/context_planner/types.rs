@@ -944,6 +944,8 @@ pub struct SkillSelection {
     pub name: String,
     pub scope_level: i32,
     pub rendered_body: String,
+    /// [`crate::skills::ResolvedSkill::folder`].
+    pub folder: Option<PathBuf>,
 }
 
 /// Replay payload for `StatelessReplay` providers.

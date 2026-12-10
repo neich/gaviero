@@ -99,6 +99,8 @@ What happens to a command that is available but neither approved nor allow-liste
 
 These rules come from the same three settings layers as everything else (user, workspace, repo). In a multi-folder workspace the workspace's `.gaviero` folder, beside the `*.gaviero-workspace` file, usually lies outside every workspace folder, so agents get it as a read-only folder (like `agent.permissions.read.extraFolders`) and can check the settings without a permission prompt. Its hard-floor entries stay blocked.
 
+Skill folders outside the workspace are read-only folders too: the user-wide `$GAVIERO_ROOT/.gaviero/skills` (`~/.gaviero/skills` when `GAVIERO_ROOT` is unset), the workspace's `.gaviero/skills`, and every `skills.extraRoots` entry (dropped while a settings layer does not parse). So a skill's own files, such as `scripts/` and `references/` next to its `SKILL.md`, can be read without a prompt. Agents cannot edit them. When a `$skill` folder holds more than `SKILL.md`, its `<skill>` block starts with `Base directory for this skill: <folder>`, so the agent can find the paths the skill names.
+
 **Antigravity CLI (`agy:`).** `providers.agy.command` (default `"agy"`) is the binary gaviero launches as `<command> acp`; `providers.agy.args` (default `[]`) are extra arguments after `acp`, and `--disable-telemetry` is added unless they already carry it. agy uses its own Google sign-in (run `agy` once to log in). Effort is part of the model id (`agy:gemini-4-neon-high`), and `/model` lists what agy offers. Besides `.agents/hooks.json`, gaviero adds a `.gaviero/skills` entry to `<folder>/.agents/skills.json` when that folder exists, so agy's own skill list includes the repository's gaviero skills.
 
 **How each provider gets the policy:**

@@ -1120,6 +1120,7 @@ async fn skill_selection_is_rendered_into_the_acp_prompt() {
             name: "migrate-component".into(),
             scope_level: 0,
             rendered_body: "SKILL-BODY-SENTINEL".into(),
+            folder: None,
         });
     let events = drain_turn(&mut session, t).await;
     let report = inspect_prompt(&events);

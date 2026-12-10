@@ -878,7 +878,9 @@ pub fn render_memory_block(
     }
 }
 
-/// Format skill selections into `<skill name="…">` blocks.
+/// Format skill selections into `<skill name="…">` blocks. A skill whose
+/// folder ships more than `SKILL.md` opens with its base directory, so the
+/// relative paths in its body (`scripts/…`, `references/…`) resolve.
 pub fn render_skill_block(
     skill_selections: &[crate::context_planner::SkillSelection],
 ) -> Option<String> {
@@ -887,7 +889,14 @@ pub fn render_skill_block(
     }
     let blocks: Vec<String> = skill_selections
         .iter()
-        .map(|s| format!("<skill name=\"{}\">\n{}\n</skill>", s.name, s.rendered_body))
+        .map(|s| {
+            let base = s
+                .folder
+                .as_ref()
+                .map(|dir| format!("Base directory for this skill: {}\n\n", dir.display()))
+                .unwrap_or_default();
+            format!("<skill name=\"{}\">\n{base}{}\n</skill>", s.name, s.rendered_body)
+        })
         .collect();
     Some(blocks.join("\n\n"))
 }
@@ -1013,10 +1022,30 @@ mod tests {
             name: "lint".to_string(),
             scope_level: 2,
             rendered_body: "run clippy".to_string(),
+            folder: None,
         }])
         .expect("block");
-        assert!(block.contains("<skill name=\"lint\">"));
-        assert!(block.contains("run clippy"));
+        assert_eq!(block, "<skill name=\"lint\">\nrun clippy\n</skill>");
+    }
+
+    #[test]
+    fn render_skill_block_names_the_folder_of_a_skill_with_files() {
+        use crate::context_planner::SkillSelection;
+        let dir = std::path::PathBuf::from("/srv/skills/explain");
+        let block = render_skill_block(&[SkillSelection {
+            name: "explain".to_string(),
+            scope_level: 0,
+            rendered_body: "Run scripts/check.sh".to_string(),
+            folder: Some(dir.clone()),
+        }])
+        .expect("block");
+        assert_eq!(
+            block,
+            format!(
+                "<skill name=\"explain\">\nBase directory for this skill: {}\n\nRun scripts/check.sh\n</skill>",
+                dir.display()
+            )
+        );
     }
 
     #[test]
@@ -1034,6 +1063,7 @@ mod tests {
                 name: "migrate-component".to_string(),
                 scope_level: 2,
                 rendered_body: "Migrate the SearchBar component from React to Vue.".to_string(),
+                folder: None,
             }],
             ..PlannerSelections::default()
         };

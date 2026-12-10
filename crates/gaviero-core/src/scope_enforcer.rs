@@ -308,6 +308,15 @@ pub struct SensitivePolicy {
     /// The workspace-level `.gaviero` directory, when it holds a
     /// `settings.json` ([`crate::workspace::settings_root_for`]).
     settings_dir: Option<PathBuf>,
+    /// The user-wide skills folder
+    /// ([`crate::skills::SkillCatalog::global_skills_dir`]), set by
+    /// [`Self::resolve`]. With it, [`crate::agent_guard::read_only_folders`]
+    /// adds every skill folder outside the workspace, so the files a skill
+    /// ships beside its `SKILL.md` can be read. `None` adds none.
+    skills_global_dir: Option<PathBuf>,
+    /// `skills.extraRoots` count among those skill folders. False when a
+    /// settings layer does not parse, like the other widening keys.
+    skill_extra_roots: bool,
 }
 
 fn non_blank(list: Vec<String>) -> Vec<String> {
@@ -397,10 +406,12 @@ impl SensitivePolicy {
             read_deny: list(READ_DENY),
             root: Some(workspace_root.to_path_buf()),
             settings_dir,
+            skills_global_dir: Some(crate::skills::SkillCatalog::global_skills_dir()),
             ..Self::strict()
         };
         if settings.broken().is_empty() {
             policy.allow = list(ALLOW);
+            policy.skill_extra_roots = true;
             // Each entry resolves against the layer that wrote it, since
             // `extraFolders+` can collect entries from several layers.
             let folders = |key| -> Vec<PathBuf> {
@@ -438,6 +449,24 @@ impl SensitivePolicy {
     /// `*.gaviero-workspace` file, usually outside every workspace folder.
     pub fn settings_dir(&self) -> Option<&Path> {
         self.settings_dir.as_deref()
+    }
+
+    /// Use `dir` as the user-wide skills folder instead of
+    /// [`crate::skills::SkillCatalog::global_skills_dir`].
+    pub fn with_skills_global_dir(mut self, dir: PathBuf) -> Self {
+        self.skills_global_dir = Some(dir);
+        self
+    }
+
+    /// Every existing folder `$name` skills are read from for a session over
+    /// `workspace_root` ([`crate::skills::SkillCatalog::skill_roots`]), or
+    /// nothing when this policy was not built by [`Self::resolve`].
+    pub fn skill_folders(&self, workspace_root: &Path) -> Vec<PathBuf> {
+        let Some(global) = self.skills_global_dir.as_deref() else {
+            return Vec::new();
+        };
+        let workspace = crate::workspace::Workspace::single_folder(workspace_root.to_path_buf());
+        crate::skills::SkillCatalog::skill_roots(&workspace, global, self.skill_extra_roots)
     }
 
     /// `agent.permissions.read.deny` globs.

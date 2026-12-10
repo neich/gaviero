@@ -5599,12 +5599,7 @@ pub fn parse_skill_invocations(
                 consumed,
             } = parsed;
             if let Some(skill) = catalog.resolve(qualifier.as_deref(), name, active_repo_id) {
-                let rendered = skill.render(&args, &raw_args);
-                resolved.push(gaviero_core::skills::ResolvedSkill {
-                    name: skill.name.clone(),
-                    scope_level: skill.scope_level,
-                    rendered_body: rendered,
-                });
+                resolved.push(skill.for_turn(&args, &raw_args));
                 i += consumed;
                 continue;
             }

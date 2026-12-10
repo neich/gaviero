@@ -431,6 +431,7 @@ mod tests {
                 name: "lint".to_string(),
                 scope_level: 2,
                 rendered_body: "run clippy".to_string(),
+                folder: None,
             }],
             replay_history: Some(ReplayPayload {
                 entries: vec![(Role::User, "hi".to_string())],
