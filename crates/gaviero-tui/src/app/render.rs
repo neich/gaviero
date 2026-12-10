@@ -150,7 +150,7 @@ pub(super) fn render(app: &mut App, frame: &mut Frame) {
         app.layout.preview_area = None;
 
         let preview_mode = app.preview_mode();
-        let md_active = app.is_current_buffer_markdown() && preview_mode.is_active();
+        let md_active = app.current_buffer_has_preview() && preview_mode.is_active();
 
         let (actual_editor_area, preview_area) = match preview_mode {
             MarkdownPreviewMode::Off => (editor_content, None),
@@ -783,7 +783,7 @@ pub(super) fn render_tree_dialog(
 /// Default status-bar hints when the editor is focused and idle.
 fn editor_status_key_hints(app: &App, buf: &crate::editor::buffer::Buffer) -> String {
     let mut parts: Vec<&str> = Vec::new();
-    if app.is_current_buffer_markdown() {
+    if app.current_buffer_has_preview() {
         parts.push("Alt+P: preview");
     }
     parts.push("Alt+Z: wrap");
@@ -1378,14 +1378,20 @@ pub(super) fn render_markdown_preview(app: &mut App, frame: &mut Frame, area: Re
     let block = Block::default()
         .borders(borders)
         .border_style(Style::default().fg(theme::BORDER_DIM))
-        .title(format!(" {} ", mode.title_label()));
+        .title(format!(
+            " {} ",
+            mode.title_label(
+                super::editing::current_preview_format(app)
+                    .unwrap_or(crate::editor::markdown::PreviewFormat::Markdown)
+            )
+        ));
     frame.render_widget(block, area);
     let inner = markdown_preview_inner(area, mode);
 
     let (layout, editor_top) = match app.buffers.get(app.active_buffer) {
         Some(buf) => (
             layout_preview(
-                &buf.text.to_string(),
+                &buf.preview_source(),
                 &buf.preview_folds,
                 preview_content_width(inner),
                 app.theme.default_style(),
@@ -1519,16 +1525,23 @@ pub(super) struct PreviewLayout {
 }
 
 pub(super) fn layout_preview(
-    source: &str,
+    source: &crate::editor::markdown::PreviewSource,
     folds: &std::collections::HashSet<HeadingKey>,
     width: usize,
     base_style: Style,
 ) -> PreviewLayout {
-    let folded = crate::editor::preview_fold::fold_source(source, folds);
+    let folded = crate::editor::preview_fold::fold_source(&source.text, folds);
     let (lines, map) =
         crate::panels::chat_markdown::format_chat_markdown_mapped(&folded.text, width, base_style);
     let at = |k: usize| map.get(k).copied().unwrap_or(lines.len());
-    let source_map = folded.line_map.iter().map(|&k| at(k)).collect();
+    // Markdown line → rendered row; a converted source (LaTeX) goes through
+    // its own buffer line → markdown line map first, so `source_map` is
+    // always indexed by buffer line.
+    let md_row = |m: usize| folded.line_map.get(m).map_or(lines.len(), |&k| at(k));
+    let source_map = match &source.line_map {
+        None => (0..folded.line_map.len()).map(md_row).collect(),
+        Some(buffer_to_md) => buffer_to_md.iter().map(|&m| md_row(m)).collect(),
+    };
     let headings = folded
         .headings
         .iter()
@@ -2704,7 +2717,9 @@ mod tests {
 
     #[test]
     fn preview_layout_maps_folded_lines_to_their_heading() {
-        let source = "# Top\nintro\n## Sub\nline one\nline two\n\n## Next\nend\n";
+        let source = &crate::editor::markdown::PreviewSource::markdown(
+            "# Top\nintro\n## Sub\nline one\nline two\n\n## Next\nend\n".into(),
+        );
         let open = layout_preview(source, &Default::default(), 40, Style::default());
         let sub = open.headings.iter().find(|h| h.key.title == "Sub").unwrap();
         assert!(!sub.collapsed);

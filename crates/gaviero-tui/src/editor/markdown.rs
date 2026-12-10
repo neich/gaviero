@@ -11,6 +11,45 @@ use crate::theme::Theme;
 
 // ── Preview layout ──
 
+/// Source format a buffer's Alt+P preview renders. A LaTeX buffer is
+/// converted to markdown first (`editor::latex_preview`), so everything after
+/// that conversion is the markdown preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewFormat {
+    Markdown,
+    Latex,
+}
+
+impl PreviewFormat {
+    /// Name shown in the preview title and status messages.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Markdown => "Markdown",
+            Self::Latex => "LaTeX",
+        }
+    }
+}
+
+/// The markdown a preview renders, and where each buffer line went in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewSource {
+    pub text: String,
+    /// Buffer line → line of `text`, one entry per buffer line and never
+    /// decreasing; a buffer line that produced nothing points at the next line
+    /// that did. `None`: the buffer *is* the markdown (line `i` is line `i`).
+    pub line_map: Option<Vec<usize>>,
+}
+
+impl PreviewSource {
+    /// A markdown buffer's own text.
+    pub fn markdown(text: String) -> Self {
+        Self {
+            text,
+            line_map: None,
+        }
+    }
+}
+
 /// Markdown buffer preview layout, cycled with Alt+P.
 ///
 /// Lives on the [`Buffer`](super::buffer::Buffer), not on `App`: each open
@@ -40,11 +79,12 @@ impl MarkdownPreviewMode {
         !matches!(self, Self::Off)
     }
 
-    pub fn title_label(self) -> &'static str {
+    pub fn title_label(self, format: PreviewFormat) -> String {
+        let name = format.name();
         match self {
-            Self::Off => "Markdown",
-            Self::Split => "Markdown · split (Alt+P)",
-            Self::PreviewOnly => "Markdown · preview (Alt+P · F10 fold)",
+            Self::Off => name.to_string(),
+            Self::Split => format!("{name} · split (Alt+P)"),
+            Self::PreviewOnly => format!("{name} · preview (Alt+P · F10 fold)"),
         }
     }
 
