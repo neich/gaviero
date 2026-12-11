@@ -304,19 +304,53 @@ impl SearchPanelState {
         self.searching = true;
 
         if !query.trim().is_empty() {
-            if !self
-                .file_index
-                .as_ref()
-                .is_some_and(|index| index.matches(roots, excludes))
-            {
-                self.file_index = Some(FileIndex::build(roots, excludes));
-            }
+            self.ensure_file_index(roots, excludes);
             match self.mode {
                 SearchMode::Content => self.search_contents(),
                 SearchMode::FileName => self.search_file_names(),
             }
         }
         self.searching = false;
+    }
+
+    /// Walk the workspace unless the cached file list is still good.
+    fn ensure_file_index(&mut self, roots: &[&Path], excludes: &[String]) {
+        if !self
+            .file_index
+            .as_ref()
+            .is_some_and(|index| index.matches(roots, excludes))
+        {
+            self.file_index = Some(FileIndex::build(roots, excludes));
+        }
+    }
+
+    /// The workspace files whose path ends with `suffix`, whole components
+    /// only (`mod.rs` is not the end of `x_mod.rs`), sorted by path. Leaves
+    /// the panel's own query and results alone.
+    pub fn files_ending_with(
+        &mut self,
+        suffix: &Path,
+        roots: &[&Path],
+        excludes: &[String],
+    ) -> Vec<SearchResult> {
+        // The empty path ends every path.
+        if suffix.file_name().is_none() {
+            return Vec::new();
+        }
+        self.ensure_file_index(roots, excludes);
+        let Some(index) = &self.file_index else {
+            return Vec::new();
+        };
+        // Workspace folders may be nested, which lists a file twice.
+        let mut seen = std::collections::HashSet::new();
+        let mut hits: Vec<SearchResult> = index
+            .files
+            .iter()
+            .filter(|f| f.abs.ends_with(suffix) && seen.insert(f.abs.as_path()))
+            .map(file_name_hit)
+            .collect();
+        hits.sort_by(|a, b| a.path.cmp(&b.path));
+        hits
     }
 
     /// Run a search using the current input text. Called on every keystroke.
@@ -369,15 +403,7 @@ impl SearchPanelState {
                 .then(a.display_lower.len().cmp(&b.display_lower.len()))
                 .then_with(|| a.display_lower.cmp(&b.display_lower))
         });
-        self.results = hits
-            .into_iter()
-            .map(|(_, f)| SearchResult {
-                path: f.display.clone(),
-                abs_path: f.abs.clone(),
-                line_number: 0,
-                line_text: String::new(),
-            })
-            .collect();
+        self.results = hits.into_iter().map(|(_, f)| file_name_hit(f)).collect();
     }
 
     /// Get the selected result.
@@ -649,6 +675,15 @@ impl SearchPanelState {
     }
 }
 
+fn file_name_hit(file: &IndexedFile) -> SearchResult {
+    SearchResult {
+        path: file.display.clone(),
+        abs_path: file.abs.clone(),
+        line_number: 0,
+        line_text: String::new(),
+    }
+}
+
 /// The index covers every root; a scope only filters it, so moving the scope
 /// never re-walks the workspace and paths stay workspace-relative.
 fn in_scope(file: &IndexedFile, scope: Option<&Path>) -> bool {
@@ -904,6 +939,38 @@ mod tests {
         let elsewhere = tempfile::tempdir().unwrap();
         assert!(panel.set_scope(Some(elsewhere.path()), &[a.path(), b.path()]));
         assert!(panel.scope.is_none());
+    }
+
+    #[test]
+    fn files_ending_with_matches_whole_components_and_leaves_the_search_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for rel in ["b/mod.rs", "a/mod.rs", "a/x_mod.rs", "mod.rs"] {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        let mut panel = SearchPanelState::new();
+        panel.mode = SearchMode::FileName;
+        panel.search("x_mod", &[root], &[]);
+
+        let mut found = |suffix: &str| -> Vec<PathBuf> {
+            // The second root is inside the first: no file is listed twice.
+            panel
+                .files_ending_with(Path::new(suffix), &[root, &root.join("a")], &[])
+                .into_iter()
+                .map(|hit| hit.abs_path)
+                .collect()
+        };
+        let mut all = found("mod.rs");
+        all.sort();
+        assert_eq!(all, [root.join("a/mod.rs"), root.join("b/mod.rs"), root.join("mod.rs")]);
+        assert_eq!(found("a/mod.rs"), [root.join("a/mod.rs")]);
+        assert!(found("od.rs").is_empty());
+        assert!(found("").is_empty());
+
+        assert_eq!(panel.query, "x_mod");
+        assert_eq!(panel.results.len(), 1);
     }
 
     #[test]

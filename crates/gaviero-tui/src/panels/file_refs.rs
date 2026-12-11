@@ -24,10 +24,10 @@ pub(crate) struct FileRef {
 /// left out on purpose: prose names libraries `Node.js`, `Three.js`.
 const BARE_EXTENSIONS: &[&str] = &[
     "bash", "bib", "c", "cc", "cfg", "cjs", "cls", "conf", "cpp", "cs", "css", "csv", "dart",
-    "fish", "gaviero", "go", "h", "hpp", "htm", "html", "ini", "java", "json", "jsonc", "jsx",
-    "kt", "kts", "lock", "log", "lua", "md", "mjs", "nix", "php", "proto", "ps1", "py", "rb", "rs",
-    "scss", "sh", "sql", "sty", "svelte", "swift", "tex", "toml", "ts", "tsx", "txt", "vue", "xml",
-    "yaml", "yml", "zig", "zsh",
+    "fish", "gaviero", "go", "h", "hpp", "htm", "html", "ini", "ipynb", "java", "json", "jsonc",
+    "jsx", "kt", "kts", "lock", "log", "lua", "md", "mjs", "nix", "pdf", "php", "png", "proto",
+    "ps1", "py", "rb", "rs", "scss", "sh", "sql", "sty", "svelte", "swift", "tex", "toml", "ts",
+    "tsx", "txt", "vue", "xml", "yaml", "yml", "zig", "zsh",
 ];
 
 /// File names without an extension that still count as files.
@@ -220,6 +220,9 @@ mod tests {
             ]
         );
         assert_eq!(found("main.rs:7"), vec![("main.rs:7", "main.rs#L7".to_string())]);
+        for name in ["paper.pdf", "plot.png", "run.ipynb"] {
+            assert_eq!(found(name), vec![(name, name.to_string())]);
+        }
         assert_eq!(
             found("@crates/a/b.rs"),
             vec![("crates/a/b.rs", "crates/a/b.rs".to_string())]
