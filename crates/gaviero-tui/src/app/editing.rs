@@ -590,19 +590,15 @@ fn follow_preview_link_at(app: &mut App, col: u16, row: u16) {
 }
 
 /// Follow a link clicked in the agent chat transcript — a markdown link or a
-/// file reference (`src/app.rs:42` arrives as `src/app.rs#L42`). Relative
-/// paths resolve against the first workspace folder, the agents' working
-/// directory, then the other folders. An opened file takes the focus.
+/// file reference (`src/app.rs:42` arrives as `src/app.rs#L42`). An opened
+/// file takes the focus.
 pub(super) fn follow_chat_link(app: &mut App, href: &str) {
     use crate::editor::markdown::{MarkdownLinkTarget, classify_markdown_link};
 
     match classify_markdown_link(href) {
         Some(MarkdownLinkTarget::External(url)) => open_external_link(app, &url),
         Some(MarkdownLinkTarget::Local { path, fragment }) => {
-            let base_dir = app.workspace.roots().first().map(|p| p.to_path_buf());
-            if follow_local_link(app, &path, fragment.as_deref(), base_dir.as_deref()) {
-                app.focus = Focus::Editor;
-            }
+            follow_chat_file(app, &path, fragment);
         }
         Some(MarkdownLinkTarget::Fragment(_)) | None => {
             app.status_message = Some((
@@ -611,6 +607,141 @@ pub(super) fn follow_chat_link(app: &mut App, href: &str) {
             ));
         }
     }
+}
+
+/// Open the file an agent named, however little of its path it wrote. When
+/// several files fit, the one the conversation also names by a longer path is
+/// meant; when that is none or more than one, the user picks.
+fn follow_chat_file(app: &mut App, path: &Path, fragment: Option<String>) {
+    use super::nav::{Location, LocationPicker, LocationTarget};
+
+    let hits = chat_file_hits(app, path);
+    match hits.as_slice() {
+        [] => {
+            app.status_message = Some((
+                format!("Link target not found: {}", path.display()),
+                std::time::Instant::now(),
+            ));
+            return;
+        }
+        [only] => {
+            open_chat_file(app, &only.abs_path, fragment.as_deref());
+            return;
+        }
+        _ => {}
+    }
+
+    let named = hits_named_in_chat(app, path, &hits);
+    let (mut hits, rest): (Vec<_>, Vec<_>) =
+        hits.into_iter().partition(|hit| named.contains(&hit.abs_path));
+    if let [only] = hits.as_slice() {
+        if open_chat_file(app, &only.abs_path, fragment.as_deref()) {
+            // Not the only file it could have been: say which one it is.
+            app.status_message = Some((
+                format!("Opened {}", only.path.display()),
+                std::time::Instant::now(),
+            ));
+        }
+        return;
+    }
+    hits.extend(rest);
+    let items = hits
+        .into_iter()
+        .map(|hit| Location {
+            label: hit.path.display().to_string(),
+            path: hit.abs_path,
+            target: LocationTarget::FileLink { fragment: fragment.clone() },
+        })
+        .collect();
+    app.location_picker = Some(LocationPicker {
+        title: format!("FILES — {}", path.display()),
+        items,
+        selected: 0,
+    });
+}
+
+/// The files `path`, as an agent wrote it, can mean. With a folder in it, a
+/// path that exists as written — from the first workspace folder, the agents'
+/// working directory, or else another one — means that file alone. Otherwise,
+/// and for a lone file name, it is every workspace file whose path ends so.
+fn chat_file_hits(app: &mut App, path: &Path) -> Vec<crate::panels::search::SearchResult> {
+    let roots = app.workspace.roots();
+    let abs_path = crate::editor::markdown::resolve_local_markdown_path(
+        path,
+        roots.first().copied(),
+        &roots,
+    );
+    let as_written = abs_path.exists().then(|| crate::panels::search::SearchResult {
+        path: path.to_path_buf(),
+        abs_path,
+        line_number: 0,
+        line_text: String::new(),
+    });
+    let lone_name = path.parent() == Some(Path::new(""));
+    let mut hits = if path.is_absolute() || (as_written.is_some() && !lone_name) {
+        Vec::new()
+    } else {
+        let excludes = &app.file_tree.exclude_patterns;
+        app.search_panel.files_ending_with(&without_leading_dots(path), &roots, excludes)
+    };
+    if let Some(as_written) = as_written
+        && !hits.iter().any(|hit| hit.abs_path == as_written.abs_path)
+    {
+        hits.insert(0, as_written);
+    }
+    hits
+}
+
+/// Which of `hits` — the files `path` can mean — the active conversation
+/// names: by a path longer than `path` that fits that one only. `path` itself
+/// is the full name of a file at the top of the first workspace folder.
+fn hits_named_in_chat(
+    app: &App,
+    path: &Path,
+    hits: &[crate::panels::search::SearchResult],
+) -> std::collections::HashSet<std::path::PathBuf> {
+    let mut named = std::collections::HashSet::new();
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return named;
+    };
+    if let Some(root) = app.workspace.roots().first() {
+        named.insert(root.join(path));
+    }
+    let depth = without_leading_dots(path).components().count();
+    for message in &app.chat_state.active_conversation().messages {
+        if !message.content.contains(name) {
+            continue;
+        }
+        for found in crate::panels::file_refs::find_file_refs(&message.content) {
+            let written = found.href.split('#').next().unwrap_or_default();
+            let written = without_leading_dots(Path::new(written));
+            if written.components().count() <= depth {
+                continue;
+            }
+            let mut fitting = hits.iter().filter(|hit| hit.abs_path.ends_with(&written));
+            if let (Some(hit), None) = (fitting.next(), fitting.next()) {
+                named.insert(hit.abs_path.clone());
+            }
+        }
+    }
+    named
+}
+
+/// `path` without the `./` and `../` it starts with.
+fn without_leading_dots(path: &Path) -> std::path::PathBuf {
+    use std::path::Component;
+    path.components()
+        .skip_while(|c| matches!(c, Component::CurDir | Component::ParentDir))
+        .collect()
+}
+
+/// Open a file an agent named, and give it the focus.
+pub(super) fn open_chat_file(app: &mut App, path: &Path, fragment: Option<&str>) -> bool {
+    let opened = open_link_target(app, path, fragment);
+    if opened {
+        app.focus = Focus::Editor;
+    }
+    opened
 }
 
 /// Hand an http(s)/mailto link to the OS handler.
@@ -623,21 +754,26 @@ fn open_external_link(app: &mut App, url: &str) {
 }
 
 /// Open a local link target relative to `base_dir` (then the workspace
-/// roots). `#L<n>` / `#L<n>-L<m>` places the cursor on that line; any other
-/// fragment is a heading in the opened markdown preview. Returns whether a
-/// file was opened.
+/// roots). Returns whether a file was opened.
 fn follow_local_link(
     app: &mut App,
     path: &Path,
     fragment: Option<&str>,
     base_dir: Option<&Path>,
 ) -> bool {
-    use crate::editor::markdown::{line_fragment, resolve_local_markdown_path};
-
     let resolved = {
         let roots = app.workspace.roots();
-        resolve_local_markdown_path(path, base_dir, &roots)
+        crate::editor::markdown::resolve_local_markdown_path(path, base_dir, &roots)
     };
+    open_link_target(app, &resolved, fragment)
+}
+
+/// Open the file a link leads to. `#L<n>` / `#L<n>-L<m>` places the cursor on
+/// that line; any other fragment is a heading in the opened markdown preview.
+/// Returns whether a file was opened.
+fn open_link_target(app: &mut App, resolved: &Path, fragment: Option<&str>) -> bool {
+    use crate::editor::markdown::line_fragment;
+
     if !resolved.exists() {
         app.status_message = Some((
             format!("Link target not found: {}", resolved.display()),
@@ -654,14 +790,14 @@ fn follow_local_link(
     }
     match fragment {
         Some(frag) => match line_fragment(frag) {
-            Some(line) => super::nav::open_file_at(app, &resolved, line, 0, None),
+            Some(line) => super::nav::open_file_at(app, resolved, line, 0, None),
             None => {
-                let opened = try_open_file(app, &resolved);
+                let opened = try_open_file(app, resolved);
                 scroll_preview_to_fragment(app, frag);
                 opened
             }
         },
-        None => try_open_file(app, &resolved),
+        None => try_open_file(app, resolved),
     }
 }
 
@@ -3832,6 +3968,130 @@ mod tests {
             "{}",
             status_text(&app)
         );
+        cleanup_session(dir.path());
+    }
+
+    /// Click the first `needle` in the chat transcript.
+    fn click_in_chat(app: &mut App, needle: &str) {
+        let screen = render_app(app);
+        let (x, y) = chat_cell_of(app, &screen, needle);
+        handle_mouse(app, left(MouseEventKind::Down(MouseButton::Left), x, y));
+        handle_mouse(app, left(MouseEventKind::Up(MouseButton::Left), x, y));
+    }
+
+    /// [`chat_link_app`] whose workspace also holds `files`.
+    fn chat_link_app_with(dir: &std::path::Path, files: &[&str], reply: &str) -> App {
+        for rel in files {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "one\ntwo\nthree\nfour\n").unwrap();
+        }
+        chat_link_app(dir, reply)
+    }
+
+    fn opened(app: &App, dir: &std::path::Path, rel: &str) -> bool {
+        active_path(app).is_some_and(|path| {
+            crate::editor::buffer::Buffer::paths_refer_to_same_file(&path, &dir.join(rel))
+        })
+    }
+
+    #[test]
+    fn chat_link_finds_a_bare_name_and_a_partial_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = chat_link_app_with(
+            dir.path(),
+            &["crates/a/src/only.rs", "crates/a/src/mod.rs", "crates/b/src/mod.rs"],
+            "Look at `only.rs:3` and at `b/src/mod.rs`.",
+        );
+
+        click_in_chat(&mut app, "only.rs");
+        assert!(opened(&app, dir.path(), "crates/a/src/only.rs"), "{:?}", active_path(&app));
+        assert_eq!(app.buffers[app.active_buffer].cursor.line, 2);
+        assert_eq!(app.focus, Focus::Editor);
+
+        click_in_chat(&mut app, "b/src/mod.rs");
+        assert!(opened(&app, dir.path(), "crates/b/src/mod.rs"), "{:?}", active_path(&app));
+        assert!(app.location_picker.is_none());
+        cleanup_session(dir.path());
+    }
+
+    /// A path that exists as written is taken at its word, whatever else
+    /// ends the same way.
+    #[test]
+    fn chat_link_with_an_existing_path_never_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = chat_link_app_with(dir.path(), &["crates/a/src/lib.rs"], "In `src/lib.rs`.");
+        click_in_chat(&mut app, "src/lib.rs");
+        assert!(opened(&app, dir.path(), "src/lib.rs"), "{:?}", active_path(&app));
+        assert!(app.location_picker.is_none());
+        cleanup_session(dir.path());
+    }
+
+    #[test]
+    fn chat_link_to_a_shared_name_opens_the_file_the_conversation_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = chat_link_app_with(
+            dir.path(),
+            &["crates/a/src/mod.rs", "crates/b/src/mod.rs", "crates/b/src/x_mod.rs"],
+            "Done, see `mod.rs:2`.\n[Read crates/b/src/mod.rs]\n[Read crates/a/src/x_mod.rs]",
+        );
+        click_in_chat(&mut app, "mod.rs:2");
+        assert!(opened(&app, dir.path(), "crates/b/src/mod.rs"), "{:?}", active_path(&app));
+        assert_eq!(app.buffers[app.active_buffer].cursor.line, 1);
+        assert_eq!(status_text(&app), "Opened crates/b/src/mod.rs");
+        cleanup_session(dir.path());
+    }
+
+    #[test]
+    fn chat_link_to_a_shared_name_asks_when_the_conversation_does_not_say() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = chat_link_app_with(
+            dir.path(),
+            &["crates/a/src/mod.rs", "crates/b/src/mod.rs", "crates/c/src/mod.rs"],
+            "Done, see `mod.rs:2`.\n[Read crates/b/src/mod.rs]\n[Read crates/c/src/mod.rs]",
+        );
+        let before = active_path(&app);
+
+        click_in_chat(&mut app, "mod.rs:2");
+        assert_eq!(active_path(&app), before, "nothing opens before the choice");
+        let picker = app.location_picker.as_ref().expect("a list to pick from");
+        let labels: Vec<&str> = picker.items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["crates/b/src/mod.rs", "crates/c/src/mod.rs", "crates/a/src/mod.rs"],
+            "the files the conversation names come first"
+        );
+
+        for code in [KeyCode::Down, KeyCode::Enter] {
+            app.handle_event(crate::event::Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        }
+        assert!(opened(&app, dir.path(), "crates/c/src/mod.rs"), "{:?}", active_path(&app));
+        assert_eq!(app.buffers[app.active_buffer].cursor.line, 1);
+        assert_eq!(app.focus, Focus::Editor);
+        cleanup_session(dir.path());
+    }
+
+    /// A bare `README.md` is the full name of the one at the top, so it opens
+    /// that one — unless the conversation also names another.
+    #[test]
+    fn chat_link_to_a_name_at_the_top_asks_only_when_another_is_named() {
+        let files = ["README.md", "crates/a/README.md", "crates/b/README.md"];
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = chat_link_app_with(dir.path(), &files, "I changed README.md.");
+        click_in_chat(&mut app, "README.md");
+        assert!(opened(&app, dir.path(), "README.md"), "{:?}", active_path(&app));
+        assert!(app.location_picker.is_none());
+        cleanup_session(dir.path());
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = chat_link_app_with(
+            dir.path(),
+            &files,
+            "I changed README.md.\n[Edit crates/a/README.md]",
+        );
+        click_in_chat(&mut app, "README.md");
+        assert_eq!(app.location_picker.as_ref().map(|p| p.items.len()), Some(3));
         cleanup_session(dir.path());
     }
 

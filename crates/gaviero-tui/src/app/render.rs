@@ -67,7 +67,7 @@ pub(super) fn render(app: &mut App, frame: &mut Frame) {
         if app.syntax_error_dialog.is_some() {
             app.render_syntax_error_dialog(frame, size);
         }
-        if app.definition_picker.is_some() {
+        if app.location_picker.is_some() {
             super::nav::render_picker(app, frame, size);
         }
         render_new_build_popup(app, frame, size);
@@ -237,7 +237,7 @@ pub(super) fn render(app: &mut App, frame: &mut Frame) {
     if app.syntax_error_dialog.is_some() {
         app.render_syntax_error_dialog(frame, size);
     }
-    if app.definition_picker.is_some() {
+    if app.location_picker.is_some() {
         super::nav::render_picker(app, frame, size);
     }
     render_new_build_popup(app, frame, size);

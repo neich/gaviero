@@ -189,6 +189,8 @@ pub(super) struct LayoutAreas {
     pub side_header_area: Option<Rect>,
     pub terminal_area: Option<Rect>,
     pub status_area: Rect,
+    /// The location picker's list, where it was last drawn.
+    pub picker_rows: Rect,
 }
 
 #[derive(Debug, Clone)]

@@ -332,9 +332,9 @@ pub struct App {
     /// CODE GRAPH panel (`Alt+r`): the rendered document for the active file.
     pub code_graph_panel: crate::panels::code_graph_panel::CodeGraphPanel,
 
-    /// Ambiguous go-to-definition picker (`F12` / `Alt+.`). Modal: while it
-    /// is open it consumes every key.
-    pub definition_picker: Option<nav::DefinitionPicker>,
+    /// The places an ambiguous go-to-definition (`F12` / `Alt+.`) or chat file
+    /// link can mean. Modal: while it is open it consumes every key.
+    pub location_picker: Option<nav::LocationPicker>,
 
     /// MCP server handle (Tier A / A5). Spawned on `Event::MemoryReady`
     /// when `mcp.gavieroServer.enabled` is true. On workspace close the
@@ -651,7 +651,7 @@ impl App {
             history_panel: crate::panels::history_panel::HistoryPanelState::new(),
             swarm_dashboard: crate::panels::swarm_dashboard::SwarmDashboardState::new(),
             code_graph_panel: Default::default(),
-            definition_picker: None,
+            location_picker: None,
             mcp_server: None,
             mcp_tool_server: None,
             history,

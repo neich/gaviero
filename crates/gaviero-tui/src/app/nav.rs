@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use gaviero_core::repo_map::store::DefinitionHit;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -17,15 +17,37 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use super::*;
 
-/// The modal definition picker for an ambiguous symbol.
-pub struct DefinitionPicker {
-    pub ident: String,
-    pub hits: Vec<DefinitionHit>,
+/// The modal list of the places an ambiguous symbol or an ambiguous file link
+/// in the agent chat can mean.
+pub struct LocationPicker {
+    pub title: String,
+    pub items: Vec<Location>,
     pub selected: usize,
-    /// Folder root the `hits`' workspace-relative paths are relative to.
-    /// Kept so the picker can rebuild an absolute path on a multi-folder
-    /// workspace, where `GraphServices` routes by root.
-    pub root: PathBuf,
+}
+
+/// One row of a [`LocationPicker`].
+pub struct Location {
+    /// The row's text.
+    pub label: String,
+    pub path: PathBuf,
+    pub target: LocationTarget,
+}
+
+/// Where in its file a [`Location`] leads.
+pub enum LocationTarget {
+    /// A symbol: its 0-based line and its name.
+    Definition { line: usize, name: String },
+    /// A file link: the fragment written after the path.
+    FileLink { fragment: Option<String> },
+}
+
+impl LocationPicker {
+    fn step(&mut self, delta: isize) {
+        self.selected = self
+            .selected
+            .saturating_add_signed(delta)
+            .min(self.items.len().saturating_sub(1));
+    }
 }
 
 /// Workspace-relative `/`-separated key for `abs`, plus the owning folder
@@ -172,11 +194,21 @@ pub(super) fn goto_definition(app: &mut App) {
         jump_to(app, &target, line, &name);
         return;
     }
-    app.definition_picker = Some(DefinitionPicker {
-        ident,
-        hits,
+    let items = hits
+        .into_iter()
+        .map(|hit| {
+            let line = hit.line_start.unwrap_or(0).max(0) as usize;
+            Location {
+                label: format!("{}:{}  {}  {}", hit.file_path, line + 1, hit.kind, hit.name),
+                path: root.join(&hit.file_path),
+                target: LocationTarget::Definition { line, name: hit.name },
+            }
+        })
+        .collect();
+    app.location_picker = Some(LocationPicker {
+        title: format!("DEFINITIONS — {ident}"),
+        items,
         selected: 0,
-        root,
     });
 }
 
@@ -234,41 +266,74 @@ pub(super) fn open_file_at(
 
 /// Consume every key while the picker is open. Returns false when it is closed.
 pub(super) fn handle_picker_key(app: &mut App, key: &KeyEvent) -> bool {
-    if app.definition_picker.is_none() {
+    let Some(picker) = app.location_picker.as_mut() else {
         return false;
-    }
+    };
     match key.code {
-        KeyCode::Up | KeyCode::Char('k') => {
-            if let Some(p) = app.definition_picker.as_mut() {
-                p.selected = p.selected.saturating_sub(1);
-            }
-        }
-        KeyCode::Down | KeyCode::Char('j') => {
-            if let Some(p) = app.definition_picker.as_mut() {
-                p.selected = (p.selected + 1).min(p.hits.len().saturating_sub(1));
-            }
-        }
-        KeyCode::Enter => {
-            if let Some(p) = app.definition_picker.take()
-                && let Some(hit) = p.hits.get(p.selected)
-            {
-                let target = p.root.join(&hit.file_path);
-                let line = hit.line_start.unwrap_or(0).max(0) as usize;
-                let name = hit.name.clone();
-                jump_to(app, &target, line, &name);
-            }
-        }
-        KeyCode::Esc | KeyCode::Char('q') => app.definition_picker = None,
+        KeyCode::Up | KeyCode::Char('k') => picker.step(-1),
+        KeyCode::Down | KeyCode::Char('j') => picker.step(1),
+        KeyCode::Enter => open_picked(app),
+        KeyCode::Esc | KeyCode::Char('q') => app.location_picker = None,
         _ => {}
     }
     true
 }
 
-pub(super) fn render_picker(app: &App, frame: &mut Frame, area: Rect) {
-    let Some(picker) = app.definition_picker.as_ref() else {
+/// The mouse while the picker is open: a click on a row opens it and the
+/// wheel moves the selection. A click anywhere else does nothing, so the
+/// second half of a double-click on a link never closes the list.
+pub(super) fn handle_picker_mouse(app: &mut App, mouse: &MouseEvent) {
+    let rows = app.layout.picker_rows;
+    let Some(picker) = app.location_picker.as_mut() else {
         return;
     };
-    let width = (area.width * 6 / 10).max(30).min(area.width);
+    match mouse.kind {
+        MouseEventKind::ScrollUp => picker.step(-1),
+        MouseEventKind::ScrollDown => picker.step(1),
+        MouseEventKind::Down(MouseButton::Left)
+            if rows.contains((mouse.column, mouse.row).into()) =>
+        {
+            let first = first_visible(picker.selected, rows.height as usize);
+            let row = first + (mouse.row - rows.y) as usize;
+            if row < picker.items.len() {
+                picker.selected = row;
+                open_picked(app);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Close the picker and go where its selected row leads.
+fn open_picked(app: &mut App) {
+    let Some(picker) = app.location_picker.take() else {
+        return;
+    };
+    let Some(picked) = picker.items.into_iter().nth(picker.selected) else {
+        return;
+    };
+    match picked.target {
+        LocationTarget::Definition { line, name } => jump_to(app, &picked.path, line, &name),
+        LocationTarget::FileLink { fragment } => {
+            super::editing::open_chat_file(app, &picked.path, fragment.as_deref());
+        }
+    }
+}
+
+/// The first row drawn, keeping the selected one on screen.
+fn first_visible(selected: usize, rows: usize) -> usize {
+    selected.saturating_sub(rows.saturating_sub(1))
+}
+
+pub(super) fn render_picker(app: &mut App, frame: &mut Frame, area: Rect) {
+    let Some(picker) = app.location_picker.as_ref() else {
+        return;
+    };
+    let longest = picker.items.iter().map(|item| item.label.chars().count()).max().unwrap_or(0);
+    let width = (area.width * 6 / 10)
+        .max(30)
+        .max(u16::try_from(longest + 2).unwrap_or(u16::MAX))
+        .min(area.width);
     let height = (area.height / 2).max(8).min(area.height);
     let popup = Rect {
         x: area.x + area.width.saturating_sub(width) / 2,
@@ -280,21 +345,17 @@ pub(super) fn render_picker(app: &App, frame: &mut Frame, area: Rect) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme::BORDER_DIM))
-        .title(format!(" DEFINITIONS — {} ", picker.ident));
+        .title(format!(" {} ", picker.title));
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
-    let rows = inner.height.saturating_sub(1) as usize;
-    let offset = picker.selected.saturating_sub(rows.saturating_sub(1));
+    // The last row is the key footer.
+    let rows_area = Rect { height: inner.height.saturating_sub(1), ..inner };
+    app.layout.picker_rows = rows_area;
+    let rows = rows_area.height as usize;
+    let offset = first_visible(picker.selected, rows);
     let mut lines: Vec<Line> = Vec::new();
-    for (i, hit) in picker.hits.iter().enumerate().skip(offset).take(rows) {
-        let text = format!(
-            "{}:{}  {}  {}",
-            hit.file_path,
-            hit.line_start.unwrap_or(0).max(0) + 1,
-            hit.kind,
-            hit.name
-        );
+    for (i, item) in picker.items.iter().enumerate().skip(offset).take(rows) {
         let style = if i == picker.selected {
             Style::default()
                 .fg(theme::PANEL_BG)
@@ -303,9 +364,9 @@ pub(super) fn render_picker(app: &App, frame: &mut Frame, area: Rect) {
         } else {
             Style::default()
         };
-        lines.push(Line::from(Span::styled(text, style)));
+        lines.push(Line::from(Span::styled(item.label.as_str(), style)));
     }
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(Paragraph::new(lines), rows_area);
     if inner.height >= 2 {
         let footer_y = inner.y + inner.height - 1;
         crate::widgets::render_utils::write_text(
@@ -313,7 +374,7 @@ pub(super) fn render_picker(app: &App, frame: &mut Frame, area: Rect) {
             inner.x,
             footer_y,
             inner.right(),
-            "Enter open  Esc cancel",
+            "Enter / click open  Esc cancel",
             Style::default().fg(theme::TOOL_DIM),
         );
     }
@@ -373,7 +434,7 @@ mod tests {
 
         goto_definition(&mut app);
 
-        assert!(app.definition_picker.is_none());
+        assert!(app.location_picker.is_none());
         assert_eq!(app.buffers[app.active_buffer].cursor.line, 0);
         assert_eq!(app.buffers[app.active_buffer].cursor.col, 7);
         cleanup_session(dir.path());
@@ -420,10 +481,11 @@ mod tests {
     fn nav_goto_definition_opens_picker_for_two_files() {
         let dir = tempfile::tempdir().unwrap();
         let app = picker_fixture(dir.path());
-        let picker = app.definition_picker.as_ref().expect("picker");
-        assert_eq!(picker.hits.len(), 2);
-        assert_eq!(picker.hits[0].file_path, "src/b.rs");
-        assert_eq!(picker.hits[1].file_path, "src/c.rs");
+        let picker = app.location_picker.as_ref().expect("picker");
+        assert_eq!(picker.items.len(), 2);
+        assert!(picker.items[0].path.ends_with("src/b.rs"));
+        assert!(picker.items[0].label.starts_with("src/b.rs:1 "), "{}", picker.items[0].label);
+        assert!(picker.items[1].path.ends_with("src/c.rs"));
         cleanup_session(dir.path());
     }
 
@@ -432,9 +494,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = picker_fixture(dir.path());
         assert!(handle_picker_key(&mut app, &key(KeyCode::Down)));
-        assert_eq!(app.definition_picker.as_ref().unwrap().selected, 1);
+        assert_eq!(app.location_picker.as_ref().unwrap().selected, 1);
         assert!(handle_picker_key(&mut app, &key(KeyCode::Enter)));
-        assert!(app.definition_picker.is_none());
+        assert!(app.location_picker.is_none());
         assert!(active_rel(&app).ends_with("/src/c.rs"), "{}", active_rel(&app));
         cleanup_session(dir.path());
     }
@@ -451,7 +513,7 @@ mod tests {
 
         goto_definition(&mut app);
 
-        assert!(app.definition_picker.is_none());
+        assert!(app.location_picker.is_none());
         let message = app
             .status_message
             .as_ref()
@@ -480,7 +542,7 @@ mod tests {
 
         goto_definition(&mut app);
 
-        assert!(app.definition_picker.is_none());
+        assert!(app.location_picker.is_none());
         assert_eq!(app.buffers[app.active_buffer].cursor.line, 1, "the cursor must not move");
         let message = app
             .status_message
@@ -510,7 +572,7 @@ mod tests {
 
         goto_definition(&mut app);
 
-        assert!(app.definition_picker.is_none());
+        assert!(app.location_picker.is_none());
         assert_eq!(app.buffers[app.active_buffer].cursor.line, 0);
         cleanup_session(dir.path());
     }
@@ -559,10 +621,10 @@ mod tests {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
         let dir = tempfile::tempdir().unwrap();
-        let app = picker_fixture(dir.path());
+        let mut app = picker_fixture(dir.path());
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal
-            .draw(|frame| render_picker(&app, frame, frame.area()))
+            .draw(|frame| render_picker(&mut app, frame, frame.area()))
             .unwrap();
         let rendered: String = terminal
             .backend()
@@ -572,7 +634,44 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(rendered.contains("DEFINITIONS"), "buffer: {rendered}");
-        assert!(rendered.contains("Enter open"), "buffer: {rendered}");
+        assert!(rendered.contains("Esc cancel"), "buffer: {rendered}");
+        cleanup_session(dir.path());
+    }
+
+    /// The whole route: the dialog gate lets the mouse through to the picker,
+    /// a click beside the list keeps it open and a click on a row opens that
+    /// row's file.
+    #[test]
+    fn nav_picker_click_opens_the_row_under_the_pointer() {
+        use crate::event::Event;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = picker_fixture(dir.path());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        let rows = app.layout.picker_rows;
+        let screen = terminal.backend().buffer().clone();
+        let second: String = (rows.x..rows.right())
+            .map(|x| screen[(x, rows.y + 1)].symbol())
+            .collect();
+        assert!(second.starts_with("src/c.rs:1 "), "{second}");
+        let click = |column, row| {
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+
+        app.handle_event(click(rows.x, rows.y - 5));
+        app.handle_event(click(rows.x, rows.y + 4));
+        assert!(app.location_picker.is_some(), "no row there");
+
+        app.handle_event(click(rows.x + 2, rows.y + 1));
+        assert!(app.location_picker.is_none());
+        assert!(active_rel(&app).ends_with("/src/c.rs"), "{}", active_rel(&app));
         cleanup_session(dir.path());
     }
 

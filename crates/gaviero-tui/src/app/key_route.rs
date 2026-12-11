@@ -38,7 +38,7 @@ pub(crate) enum Modal {
     QuitConfirm,
     BulkConfirm,
     TreeDialog,
-    DefinitionPicker,
+    LocationPicker,
 }
 
 /// The side panels that take Esc themselves (it steps back a level).
@@ -59,7 +59,7 @@ pub(crate) struct KeyContext {
     pub quit_confirm: bool,
     pub bulk_confirm: bool,
     pub tree_dialog: bool,
-    pub definition_picker: bool,
+    pub location_picker: bool,
     /// A diff or batch review is pending.
     pub review: bool,
     /// The terminal has focus and its active tab runs.
@@ -94,7 +94,7 @@ impl KeyContext {
                 )
             ),
             tree_dialog: app.tree_dialog.is_some(),
-            definition_picker: app.definition_picker.is_some(),
+            location_picker: app.location_picker.is_some(),
             review: app.has_active_review(),
             terminal: app.focus == Focus::Terminal
                 && app
@@ -127,7 +127,7 @@ impl KeyContext {
             (self.quit_confirm, Modal::QuitConfirm),
             (self.bulk_confirm, Modal::BulkConfirm),
             (self.tree_dialog, Modal::TreeDialog),
-            (self.definition_picker, Modal::DefinitionPicker),
+            (self.location_picker, Modal::LocationPicker),
         ]
         .into_iter()
         .find_map(|(open, modal)| open.then_some(modal))
@@ -211,7 +211,7 @@ mod tests {
         quit_confirm: false,
         bulk_confirm: false,
         tree_dialog: false,
-        definition_picker: false,
+        location_picker: false,
         review: false,
         terminal: false,
         terminal_selection: false,
@@ -240,7 +240,7 @@ mod tests {
             quit_confirm: true,
             bulk_confirm: true,
             tree_dialog: true,
-            definition_picker: true,
+            location_picker: true,
             terminal: true,
             review: true,
             ..NONE
@@ -255,7 +255,7 @@ mod tests {
             Modal::QuitConfirm,
             Modal::BulkConfirm,
             Modal::TreeDialog,
-            Modal::DefinitionPicker,
+            Modal::LocationPicker,
         ];
         let mut ctx = all;
         for modal in order {
@@ -269,7 +269,7 @@ mod tests {
                 Modal::QuitConfirm => ctx.quit_confirm = false,
                 Modal::BulkConfirm => ctx.bulk_confirm = false,
                 Modal::TreeDialog => ctx.tree_dialog = false,
-                Modal::DefinitionPicker => ctx.definition_picker = false,
+                Modal::LocationPicker => ctx.location_picker = false,
             }
         }
         assert_eq!(ctx.modal(), None);

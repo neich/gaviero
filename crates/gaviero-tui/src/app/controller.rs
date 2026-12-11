@@ -69,7 +69,7 @@ pub(super) fn handle_event(app: &mut App, event: Event) {
                 KeyRoute::Modal(Modal::QuitConfirm) => handle_quit_confirm_key(app, &key),
                 KeyRoute::Modal(Modal::BulkConfirm) => handle_bulk_confirm_key(app, &key),
                 KeyRoute::Modal(Modal::TreeDialog) => app.handle_dialog_key(&key),
-                KeyRoute::Modal(Modal::DefinitionPicker) => {
+                KeyRoute::Modal(Modal::LocationPicker) => {
                     super::nav::handle_picker_key(app, &key);
                 }
                 KeyRoute::TerminalCopy => {
@@ -140,8 +140,11 @@ pub(super) fn handle_event(app: &mut App, event: Event) {
             }
             // The same dialog gate as keys: no click lands behind a dialog.
             // (A pending review is handled inside, per region.)
-            if super::key_route::KeyContext::of(app).modal().is_none() {
-                app.handle_mouse(mouse);
+            use super::key_route::{KeyContext, Modal};
+            match KeyContext::of(app).modal() {
+                None => app.handle_mouse(mouse),
+                Some(Modal::LocationPicker) => super::nav::handle_picker_mouse(app, &mouse),
+                Some(_) => {}
             }
         }
         Event::Resize(_w, _h) => {
