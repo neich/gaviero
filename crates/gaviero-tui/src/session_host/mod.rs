@@ -20,6 +20,7 @@ pub(crate) mod shell;
 pub(crate) mod state;
 pub(crate) mod target;
 
+use crate::pictures::kitty;
 use anyhow::Context;
 use crossterm::event::{
     EnableMouseCapture, Event, KeyEvent, KeyEventKind, KeyModifiers, MouseButton,
@@ -235,6 +236,24 @@ pub(crate) struct Host {
     summary_tx: Option<std::sync::mpsc::Sender<overview::SummaryRequest>>,
     /// Whether the summary thread was last told the Overview is on screen.
     summary_visible: bool,
+    /// The host's terminal shows pictures, so its tabs may too.
+    pictures: bool,
+    /// The size of a cell in pixels, `(0, 0)` when not known or `pictures`
+    /// is off.
+    cell_px: (u16, u16),
+    /// The tabs' picture commands, not written to the terminal yet.
+    picture_out: Vec<u8>,
+}
+
+/// The command that deletes the pictures of every tab a host can have.
+fn every_picture_deleted() -> Vec<u8> {
+    kitty::delete_range(0x01_0000, 0xFF_FFFF)
+}
+
+/// The lowest picture slot no session holds: 1 to 255, as slot 0 belongs to
+/// a gaviero outside any host.
+fn lowest_free_slot(taken: &[u8]) -> Option<u8> {
+    (1..=u8::MAX).find(|slot| !taken.contains(slot))
 }
 
 /// The time mouse reporting stays off so the outer terminal can take
@@ -315,6 +334,41 @@ impl Host {
             overview_tx: None,
             summary_tx: None,
             summary_visible: false,
+            pictures: false,
+            cell_px: (0, 0),
+            picture_out: Vec::new(),
+        }
+    }
+
+    /// The host's terminal shows pictures (`pictures::support`).
+    fn turn_pictures_on(&mut self) {
+        self.pictures = true;
+        self.refresh_cell_px();
+        self.picture_out.extend(every_picture_deleted());
+    }
+
+    fn refresh_cell_px(&mut self) {
+        if self.pictures {
+            self.cell_px = crossterm::terminal::window_size()
+                .ok()
+                .and_then(|s| crate::pictures::cell_px_of(s.columns, s.rows, s.width, s.height))
+                .unwrap_or_default();
+        }
+    }
+
+    /// The picture slot for a new session on `target`.
+    fn free_slot(&self, target: &Target) -> Option<u8> {
+        if !self.pictures || target.is_shell() {
+            return None;
+        }
+        let taken: Vec<u8> = self.sessions.iter().filter_map(|s| s.slot).collect();
+        lowest_free_slot(&taken)
+    }
+
+    /// The session that had `slot` ended: its pictures go.
+    fn delete_pictures_of(&mut self, slot: Option<u8>) {
+        if let Some((lo, hi)) = slot.map(kitty::slot_range) {
+            self.picture_out.extend(kitty::delete_range(lo, hi));
         }
     }
 
@@ -781,6 +835,8 @@ impl Host {
             self.tx.clone(),
             self.restart.supervised(),
             program.as_deref(),
+            self.free_slot(&target),
+            self.cell_px,
         )?;
         s.custom_label = custom_label;
         tracing::info!(id, target = %target.display(), "session opened");
@@ -1011,7 +1067,10 @@ impl Host {
             return;
         };
         let before = self.sessions[i].activity;
-        self.sessions[i].feed(bytes);
+        // A background tab's pictures too: it draws its screen when it is
+        // made current, but sends a picture only once.
+        let pictures = self.sessions[i].feed(bytes);
+        self.picture_out.extend(pictures);
         if let Some(path) = self.sessions[i].take_reported_path() {
             self.sessions[i].focus_ready = true;
             // The child reports right before its event loop, after any
@@ -1196,9 +1255,9 @@ impl Host {
 
     /// Start the session at `i` again, in the same tab with the same id.
     fn relaunch(&mut self, i: usize) {
-        let (id, target, label, custom_label) = {
+        let (id, target, label, custom_label, slot) = {
             let s = &self.sessions[i];
-            (s.id, s.target.clone(), s.label.clone(), s.custom_label)
+            (s.id, s.target.clone(), s.label.clone(), s.custom_label, s.slot)
         };
         let program = self.gaviero_override(&target);
         match session::spawn(
@@ -1211,10 +1270,13 @@ impl Host {
             self.tx.clone(),
             self.restart.supervised(),
             program.as_deref(),
+            slot,
+            self.cell_px,
         ) {
             Ok(mut fresh) => {
                 fresh.custom_label = custom_label;
                 tracing::info!(id, "session restarted onto a new build");
+                self.delete_pictures_of(slot);
                 let old = std::mem::replace(&mut self.sessions[i], fresh);
                 retire(old);
                 self.notify(format!("{label} restarted onto a new build"));
@@ -1230,9 +1292,9 @@ impl Host {
     /// Enter on a disconnected SSH tab: connect again, in the same tab. The
     /// remote gaviero restores the session it saved when the link dropped.
     fn reconnect(&mut self, i: usize) {
-        let (id, target, label, custom_label) = {
+        let (id, target, label, custom_label, slot) = {
             let s = &self.sessions[i];
-            (s.id, s.target.clone(), s.label.clone(), s.custom_label)
+            (s.id, s.target.clone(), s.label.clone(), s.custom_label, s.slot)
         };
         let program = self.gaviero_override(&target);
         match session::spawn(
@@ -1245,10 +1307,13 @@ impl Host {
             self.tx.clone(),
             self.restart.supervised(),
             program.as_deref(),
+            slot,
+            self.cell_px,
         ) {
             Ok(mut fresh) => {
                 fresh.custom_label = custom_label;
                 tracing::info!(id, "reconnecting the SSH session");
+                self.delete_pictures_of(slot);
                 let old = std::mem::replace(&mut self.sessions[i], fresh);
                 retire(old);
                 self.dirty = true;
@@ -1286,6 +1351,7 @@ impl Host {
     /// before it becomes current.
     fn remove_tab(&mut self, i: usize) -> Session {
         let old = self.sessions.remove(i);
+        self.delete_pictures_of(old.slot);
         // A guard or rename popup targeting this tab has nothing left to act on.
         if self.confirm == Some(Confirm::Close { id: old.id }) {
             self.confirm = None;
@@ -1673,9 +1739,10 @@ impl Host {
             self.rows = rows;
             self.cols = cols;
         }
+        self.refresh_cell_px();
         let (rows, cols) = (self.session_rows(), self.cols);
         for s in &mut self.sessions {
-            s.resize(rows, cols);
+            s.resize(rows, cols, self.cell_px);
         }
         self.dirty = true;
     }
@@ -2122,6 +2189,15 @@ pub(crate) fn run(launch: HostLaunch) -> i32 {
     }
 }
 
+/// Write picture commands to the host's terminal.
+fn write_pictures(out: &mut impl std::io::Write, commands: &[u8]) -> std::io::Result<()> {
+    if commands.is_empty() {
+        return Ok(());
+    }
+    out.write_all(commands)?;
+    out.flush()
+}
+
 /// Runs the host until it ends; the exit code (the restart code when it
 /// ends to restart onto a new build). `initial.active` is the tab to make
 /// current after a restart, `usize::MAX` on a normal start (the last tab
@@ -2161,6 +2237,9 @@ async fn host_loop(
     spawn_input_reader(tx.clone());
     let (cols, rows) = crossterm::terminal::size().context("reading the terminal size")?;
     let mut host = Host::new(rows, cols, state_dir, tx, saved, state_path);
+    if crate::pictures::support_here().is_some() {
+        host.turn_pictures_on();
+    }
     host.start_overview();
     let mut last_error = None;
     let restarted = initial.active != usize::MAX;
@@ -2189,6 +2268,9 @@ async fn host_loop(
     let mut last_render: Option<Instant> = None;
     let mut last_poll = Instant::now();
     loop {
+        // Before the draw: its cells show what these send.
+        let pictures = std::mem::take(&mut host.picture_out);
+        write_pictures(terminal.backend_mut(), &pictures).context("sending pictures")?;
         if host.dirty && last_render.is_none_or(|at| at.elapsed() >= RENDER_EVERY) {
             terminal
                 .draw(|frame| render::draw(&host, frame))
@@ -2222,6 +2304,9 @@ async fn host_loop(
             break;
         }
     }
+    if host.pictures {
+        let _ = write_pictures(terminal.backend_mut(), &every_picture_deleted());
+    }
     drop(terminal);
     crate::restore_terminal().context("restoring terminal")?;
     wait_for_ending(std::mem::take(&mut host.ending));
@@ -2239,6 +2324,32 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<OsString> {
         list.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn the_lowest_free_slot_is_used() {
+        assert_eq!(lowest_free_slot(&[]), Some(1));
+        assert_eq!(lowest_free_slot(&[1, 2, 4]), Some(3));
+        assert_eq!(lowest_free_slot(&[3, 2]), Some(1));
+        let all: Vec<u8> = (1..=255).collect();
+        assert_eq!(lowest_free_slot(&all), None);
+        assert_eq!(lowest_free_slot(&all[..254]), Some(255));
+
+        // A shell tab gets none, nor does any tab of a host whose terminal
+        // shows no pictures.
+        let (tx, _rx) = unbounded_channel();
+        let state = state::HostState::default();
+        let mut host = Host::new(24, 80, PathBuf::new(), tx, state, None);
+        let local = Target::Local(PathBuf::from("/x"));
+        assert_eq!(host.free_slot(&local), None);
+        assert!(host.picture_out.is_empty());
+        host.pictures = true;
+        assert_eq!(host.free_slot(&local), Some(1));
+        assert_eq!(host.free_slot(&Target::Shell(PathBuf::from("/x"))), None);
+        host.delete_pictures_of(None);
+        assert!(host.picture_out.is_empty());
+        host.delete_pictures_of(Some(2));
+        assert_eq!(host.picture_out, b"\x1b_Ga=d,d=R,x=131073,y=196607,q=2\x1b\\");
     }
 
     #[test]

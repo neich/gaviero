@@ -145,9 +145,14 @@ impl Target {
     }
 
     /// The command `ssh` runs on the remote machine (one argument):
-    /// `exec $SHELL -l -c 'exec env GAVIERO_SESSION_HOST=1 <gaviero> <arg>'`,
-    /// with `<arg>` `--pick` when there is no path yet.
-    pub fn remote_command(&self, gaviero_override: Option<&str>) -> Result<String, String> {
+    /// `exec $SHELL -l -c 'exec env GAVIERO_SESSION_HOST=1
+    /// GAVIERO_PICTURES=<n> <gaviero> <arg>'`, with `<n>` the tab's picture
+    /// slot (0 = no pictures) and `<arg>` `--pick` when there is no path yet.
+    pub fn remote_command(
+        &self,
+        gaviero_override: Option<&str>,
+        pictures: u8,
+    ) -> Result<String, String> {
         let Target::Ssh { host, path } = self else {
             return Err("not an SSH target".to_string());
         };
@@ -167,7 +172,7 @@ impl Target {
             None => "--pick".to_string(),
         };
         Ok(format!(
-            "exec $SHELL -l -c 'exec env GAVIERO_SESSION_HOST=1 {gaviero} {arg}'"
+            "exec $SHELL -l -c 'exec env GAVIERO_SESSION_HOST=1 GAVIERO_PICTURES={pictures} {gaviero} {arg}'"
         ))
     }
 }
@@ -298,7 +303,7 @@ mod tests {
         assert!(shell.is_shell() && !shell.is_ssh());
         assert_eq!(shell.host(), None);
         assert_eq!(shell.display(), "shell in C:\\work\\a b");
-        assert!(shell.remote_command(None).is_err());
+        assert!(shell.remote_command(None, 0).is_err());
         assert!(!Target::Local(PathBuf::from("x")).is_shell());
     }
 
@@ -319,16 +324,16 @@ mod tests {
     #[test]
     fn remote_command_picks_when_there_is_no_path() {
         assert_eq!(
-            ssh("vps", None).remote_command(None).unwrap(),
-            "exec $SHELL -l -c 'exec env GAVIERO_SESSION_HOST=1 gaviero --pick'"
+            ssh("vps", None).remote_command(None, 0).unwrap(),
+            "exec $SHELL -l -c 'exec env GAVIERO_SESSION_HOST=1 GAVIERO_PICTURES=0 gaviero --pick'"
         );
     }
 
     #[test]
     fn remote_command_quotes_the_path() {
         assert_eq!(
-            ssh("vps", Some("/srv/my proj")).remote_command(None).unwrap(),
-            "exec $SHELL -l -c 'exec env GAVIERO_SESSION_HOST=1 gaviero \"/srv/my proj\"'"
+            ssh("vps", Some("/srv/my proj")).remote_command(None, 3).unwrap(),
+            "exec $SHELL -l -c 'exec env GAVIERO_SESSION_HOST=1 GAVIERO_PICTURES=3 gaviero \"/srv/my proj\"'"
         );
     }
 
@@ -336,9 +341,9 @@ mod tests {
     fn remote_command_expands_home_in_path_and_override() {
         assert_eq!(
             ssh("vps", Some("~/proj"))
-                .remote_command(Some("~/.cargo/bin/gaviero"))
+                .remote_command(Some("~/.cargo/bin/gaviero"), 255)
                 .unwrap(),
-            "exec $SHELL -l -c 'exec env GAVIERO_SESSION_HOST=1 \"$HOME/.cargo/bin/gaviero\" \"$HOME/proj\"'"
+            "exec $SHELL -l -c 'exec env GAVIERO_SESSION_HOST=1 GAVIERO_PICTURES=255 \"$HOME/.cargo/bin/gaviero\" \"$HOME/proj\"'"
         );
         assert_eq!(remote_word("~"), "\"$HOME\"");
         assert_eq!(remote_word("/opt/g"), "\"/opt/g\"");
@@ -346,10 +351,10 @@ mod tests {
 
     #[test]
     fn remote_command_refuses_quotes_and_dollars() {
-        assert!(ssh("vps", Some("/srv/a'b")).remote_command(None).is_err());
-        assert!(ssh("vps", Some("/srv/$x")).remote_command(None).is_err());
-        assert!(ssh("vps", None).remote_command(Some("/opt/\"g")).is_err());
-        assert!(Target::Local(PathBuf::from("/x")).remote_command(None).is_err());
+        assert!(ssh("vps", Some("/srv/a'b")).remote_command(None, 0).is_err());
+        assert!(ssh("vps", Some("/srv/$x")).remote_command(None, 0).is_err());
+        assert!(ssh("vps", None).remote_command(Some("/opt/\"g"), 0).is_err());
+        assert!(Target::Local(PathBuf::from("/x")).remote_command(None, 0).is_err());
     }
 
     #[test]

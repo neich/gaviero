@@ -7,6 +7,12 @@
 
 #[allow(dead_code)]
 mod common;
+#[allow(dead_code)]
+#[path = "../src/pictures/kitty.rs"]
+mod kitty;
+#[allow(dead_code)]
+#[path = "../src/pictures/testkit.rs"]
+mod testkit;
 
 use common::{Answers, Pty, count};
 use std::ffi::OsStr;
@@ -77,6 +83,133 @@ fn kitty_keys_reach_a_gaviero_tab_as_legacy_vt() {
     let raw = pty.raw();
     assert_eq!(count(&raw, POP), 1);
     assert!(rfind(&raw, POP) < rfind(&raw, LEAVE_ALT), "popped after leaving the alternate screen");
+}
+
+/// A host on `dir` in a terminal of type `term`, its tabs probes that show a
+/// picture.
+fn picture_host(root: &Path, dir: &Path, term: &str) -> Pty {
+    let state = root.join("state.json");
+    // `env -u`: whether pictures show is the test's to say, not the gaviero
+    // tab's it may run in.
+    let pty = Pty::spawn_exe(
+        Path::new("/usr/bin/env"),
+        &[
+            OsStr::new("-u"),
+            OsStr::new("GAVIERO_PICTURES"),
+            OsStr::new(env!("CARGO_BIN_EXE_gaviero")),
+            OsStr::new("--sessions"),
+            dir.as_os_str(),
+        ],
+        &[
+            ("TERM", OsStr::new(term)),
+            ("GAVIERO_NO_SUPERVISOR", OsStr::new("1")),
+            ("GAVIERO_INPUT_PROBE", OsStr::new("1")),
+            ("GAVIERO_PROBE_PICTURE", OsStr::new("1")),
+            ("GAVIERO_SESSION_HOST_STATE", state.as_os_str()),
+        ],
+        root,
+    );
+    pty.wait_for("the tab", |_, _| pty.row(0).contains("alpha-a"));
+    pty
+}
+
+/// The pictures a kitty terminal shows for what the host wrote so far.
+fn pictures(pty: &Pty) -> Result<Vec<testkit::Shown>, String> {
+    testkit::read_screen(&pty.raw(), common::ROWS, common::COLS)
+}
+
+/// Wait until the one picture on the screen is whole and has id `id`.
+fn wait_picture(pty: &Pty, id: u32) -> testkit::Shown {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        // An error may be a command still on its way.
+        let seen = pictures(pty);
+        if let Ok([shown]) = seen.as_deref()
+            && shown.id == id
+            && shown.cells == 8
+        {
+            return shown.clone();
+        }
+        assert!(std::time::Instant::now() < deadline, "{seen:?}; screen:\n{}", pty.contents());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn pictures_reach_a_kitty_terminal_from_a_tab() {
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("alpha-a");
+    std::fs::create_dir(&a).unwrap();
+    let mut pty = picture_host(root.path(), &a, "xterm-kitty");
+    pty.wait_text("PICTURES 1");
+
+    let shown = wait_picture(&pty, 0x1_0001);
+    assert_eq!((shown.cols, shown.rows), (8, 1));
+    assert!(shown.top_left.0 > 0, "below the tab bar: {shown:?}");
+    let raw = pty.raw();
+    assert_eq!(count(&raw, b"a=T,"), 1, "one picture got through");
+    assert_eq!(count(&raw, b"t=f"), 0, "the forbidden command did not");
+
+    pty.send("\x11");
+    let code = pty.wait_exit(Duration::from_secs(10));
+    assert_eq!(code, Some(0), "screen:\n{}", pty.contents());
+    let raw = pty.raw();
+    let gone = kitty::delete_range(0x1_0000, 0xFF_FFFF);
+    assert_eq!(count(&raw, &gone), 2, "at the host's start and end");
+    assert!(rfind(&raw, &gone) < rfind(&raw, LEAVE_ALT));
+}
+
+#[test]
+fn no_pictures_outside_kitty() {
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("alpha-a");
+    std::fs::create_dir(&a).unwrap();
+    let mut pty = picture_host(root.path(), &a, "xterm-256color");
+    pty.wait_text("PICTURES 0");
+
+    // The tab is up and drawn: nothing of a picture has been written.
+    pty.send("x");
+    pty.wait_text("KEY Char('x')");
+    pty.send("\x11");
+    let code = pty.wait_exit(Duration::from_secs(10));
+    assert_eq!(code, Some(0), "screen:\n{}", pty.contents());
+    assert_eq!(count(&pty.raw(), b"\x1b_G"), 0);
+}
+
+#[test]
+fn closing_a_tab_deletes_its_pictures() {
+    let root = tempfile::tempdir().unwrap();
+    let (a, b) = (root.path().join("alpha-a"), root.path().join("beta-b"));
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    let mut pty = picture_host(root.path(), &a, "xterm-kitty");
+    wait_picture(&pty, 0x1_0001);
+
+    // Alt+N: a second tab, with ids of its own.
+    let open_second = |pty: &mut Pty| {
+        pty.send("\x1bn");
+        pty.wait_text(" New session ");
+        pty.send(&b.display().to_string());
+        pty.send("\r");
+        pty.wait_for("both tabs", |_, _| pty.row(0).contains("beta-b"));
+        wait_picture(pty, 0x2_0001);
+    };
+    open_second(&mut pty);
+    let (lo, hi) = kitty::slot_range(2);
+    let gone = kitty::delete_range(lo, hi);
+    assert_eq!(count(&pty.raw(), &gone), 0);
+
+    // Alt+Q closes it; the first tab's picture is back, still in place.
+    pty.send("\x1bq");
+    pty.wait_for("one tab", |_, _| !pty.row(0).contains("beta-b"));
+    wait_picture(&pty, 0x1_0001);
+    assert_eq!(count(&pty.raw(), &gone), 1);
+
+    // The next tab gets its slot.
+    open_second(&mut pty);
+    pty.send("\x11");
+    let code = pty.wait_exit(Duration::from_secs(10));
+    assert_eq!(code, Some(0), "screen:\n{}", pty.contents());
 }
 
 /// The host's "finished" badge colour (`session_host/render.rs`).
