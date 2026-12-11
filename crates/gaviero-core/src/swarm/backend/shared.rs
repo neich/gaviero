@@ -257,10 +257,11 @@ pub fn default_editor_system_prompt(capabilities: &Capabilities) -> String {
     let retrieval_clause = retrieval_protocol_clause(&capabilities.retrieval);
 
     format!(
-        "You are a coding assistant working inside the gaviero editor.\n\n{}\n{}{shell}{retrieval_clause}{ann}",
+        "You are a coding assistant working inside the gaviero editor.\n\n{}\n{}{shell}{files}{retrieval_clause}{ann}",
         tool_clause,
         file_clause,
         shell = SHELL_COMMANDS_CONVENTION,
+        files = FILE_NAMES_CONVENTION,
         ann = TURN_ANNOTATIONS_CONVENTION,
     )
 }
@@ -276,6 +277,15 @@ pub const SHELL_COMMANDS_CONVENTION: &str = "SHELL COMMANDS — when you show th
      never prefix it with a prompt such as `$ ` or `PS>`. Give each step its own line, or chain \
      steps on one line with the shell's own operator (`&&`; Windows PowerShell 5 has none, use `;`). \
      The block must work when pasted as-is into the user's shell.\n\n";
+
+/// How files are named in a reply, so a click on one opens it. The editor
+/// looks up a bare name among the workspace files; a full path earlier in the
+/// conversation is what tells apart the files that share that name. Asked for
+/// the first mention only: repeated long paths make a reply hard to read.
+/// Session-stable, so it sits inside the prompt cache boundary.
+pub const FILE_NAMES_CONVENTION: &str = "FILE NAMES — the first time a reply mentions a file, write \
+     its path from your working directory (absolute if the file is outside it), with the line when \
+     it matters: `src/app.rs:42`. The user clicks it to open the file.\n\n";
 
 /// The retrieval-protocol ("pull") stanza for the system prompt.
 ///
@@ -941,8 +951,10 @@ mod tests {
         let none = default_editor_system_prompt(&caps);
         assert!(!none.contains("read-only repository tools"));
         assert!(!none.contains("node_doc"));
-        // Every provider gets the copy-paste-safe shell command rule.
+        // Every provider gets the copy-paste-safe shell command rule and the
+        // clickable file name rule.
         assert!(none.contains(SHELL_COMMANDS_CONVENTION));
+        assert!(none.contains(FILE_NAMES_CONVENTION));
 
         // graph_and_memory live → stanza names node_doc/blast_radius/memory_search
         // but NOT the symbol tools (enrichment off).
