@@ -36,6 +36,13 @@ ropey = "1.6"
 arboard = { version = "3", features = ["wayland-data-control"] }
 base64 = "0.22"
 png = "0.17"
+# Pictures (kitty terminal): reading and scaling image files.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+# …and typesetting equations.
+ratex-parser = { version = "=0.1.16", default-features = false }
+ratex-layout = { version = "=0.1.16", default-features = false }
+ratex-types = "=0.1.16"
+ratex-render = { version = "=0.1.16", default-features = false, features = ["embed-fonts"] }
 notify = "7"
 toml = "0.8"
 streaming-iterator = "0.1"
