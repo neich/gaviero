@@ -99,8 +99,8 @@ Chat input supports `$skill` invocation with `$`-prefix autocomplete. Full slash
 | Ctrl+B / Ctrl+P / Ctrl+J | Toggle file tree / side panel / terminal |
 | Ctrl+S / Ctrl+Z / Ctrl+Y | Save / undo / redo |
 | Ctrl+F / F3 | Find in file / workspace search |
-| Alt+P (markdown, `.tex`) | Cycle source → split → preview-only. Each switch keeps the line you are reading at the top; leaving preview-only also moves a cursor left off screen into view. Everything below for the markdown preview works on a `.tex` preview too |
-| Alt+P (`.tex`) | A reading view of the LaTeX, not a typeset page: the preamble is skipped (`\title` / `\author` / `\date` show at `\maketitle`); sections become numbered headings (`\section` → `#` when it is the top level); `\ref` / `\eqref` show section, figure, table and `equation` numbers; lists, quotes, `abstract`, theorem-like environments, `tabular` (as a table), `verbatim` / `lstlisting` / `minted` (as code); math as one line of Unicode (`$\alpha \leq \beta^2$` → `α ≤ β²`, display math in a block, one line per `\\` row); TikZ pictures as a `[tikzpicture]` line. Unknown commands show their last argument. `.sty` / `.cls` / `.bib` have no preview |
+| Alt+P (markdown, `.tex`) | Cycle source → split → preview-only. Each switch keeps the line you are reading at the top; leaving preview-only also moves a cursor left off screen into view. Everything below for the markdown preview works on a `.tex` preview too. In the kitty terminal a preview also shows pictures and typeset equations ([Pictures](#pictures-kitty)); an image or PDF tab has no source, so Alt+P does nothing there |
+| Alt+P (`.tex`) | A reading view of the LaTeX, not a typeset page: the preamble is skipped (`\title` / `\author` / `\date` show at `\maketitle`); sections become numbered headings (`\section` → `#` when it is the top level); `\ref` / `\eqref` show section, figure, table and `equation` numbers; lists, quotes, `abstract`, theorem-like environments, `tabular` (as a table), `verbatim` / `lstlisting` / `minted` (as code); math as one line of Unicode (`$\alpha \leq \beta^2$` → `α ≤ β²`, display math in a block, one line per `\\` row — in kitty it is typeset, and `\includegraphics` shows the picture); TikZ pictures as a `[tikzpicture]` line. Unknown commands show their last argument. `.sty` / `.cls` / `.bib` have no preview |
 | Ctrl+F (markdown preview-only, Alt+P) | Find in the rendered preview: the bar takes the preview's top row; Enter / Down / F3 next, Up previous, Esc closes. A match hidden in a collapsed section expands the sections |
 | F5 / F7 | Format buffer / toggle word wrap |
 | F10 / Shift+F10 | Fold block at cursor / fold all — or click the `▾` in the gutter |
@@ -109,8 +109,9 @@ Chat input supports `$skill` invocation with `$`-prefix autocomplete. Full slash
 | Ctrl+T / Ctrl+W | New tab / close tab |
 | Alt+Up/Down (Ctrl+Up/Down fallback) | Resize terminal split / chat input height |
 | Ctrl+Alt+Left/Right | Resize explorer / editor / side panel widths |
-| Double-click (explorer) | On a file the editor cannot open as text (images, PDFs, archives, …): show it selected in the OS file manager (Explorer / Finder / the freedesktop file manager) so you can open it with another app |
+| Double-click (explorer) | On a file the editor cannot open as text (archives, …; outside kitty also images and PDFs): show it selected in the OS file manager (Explorer / Finder / the freedesktop file manager) so you can open it with another app |
 | Click `[copy]` (agent chat) | Every finished fenced code block in an agent reply has a header row with its language and a `[copy]` button: one click copies the block exactly as the agent wrote it (tabs kept, no screen wrapping or indent, no trailing newline). It appears once the closing fence has arrived, never on a half-streamed block. Drag-select copies also rejoin wrapped rows and leave the header out |
+| Click a file reference (agent chat) | File references in an agent reply — `src/app.rs:42`, `` `Cargo.toml` ``, `path#L42`, a `[label](path#L42)` link, the path in a `[Read …]` marker or a table cell — are underlined and open in the editor at that line (the pointer highlights them). Relative paths resolve against the first workspace folder, then the others. A name without a `/` counts only with a common source extension, so `app.status` or `Node.js` stay text; code blocks and your own prompts are not linked. A missing file only says so on the status bar. http(s) links open in the browser. A drag still selects instead |
 | Ctrl+V (explorer) | Copy the files or folders copied in the OS file manager (Explorer / Finder / Files) into the selected folder — or the folder of the selected file — after a `y` confirmation. Dropping files on the terminal window works too where the terminal pastes their paths. Never overwrites: a taken name becomes `name (copy).ext`. Text that is not a list of existing paths copies nothing |
 | Alt+Left/Right (`--sessions` host) | Previous / next session (wrapping through the pinned Overview tab) |
 | Alt+Home (`--sessions` host) | The Overview tab; again: back to the tab you came from |
@@ -125,6 +126,25 @@ Chat input supports `$skill` invocation with `$`-prefix autocomplete. Full slash
 | Ctrl+Q (`--sessions` host) | Quit the host; every tab reopens next start (asks first when work is in progress) |
 
 F7 is the reliable word-wrap chord on every host. See [Root README](../../README.md) for the full editor keybinding tables.
+
+### Pictures (kitty)
+
+In the [kitty](https://sw.kovidgoyal.net/kitty/) terminal gaviero shows pictures. In every other terminal everything looks as it does without them. What shows:
+
+- **Image files** (PNG, JPEG, GIF, WebP, BMP) and **PDF files** open in a tab of their own. A PDF's pages are stacked as wide as the tab; recompile it while it is open and the tab follows, at the same place.
+- **In Alt+P previews**, an image on a line of its own — `![…](plot.png)` in Markdown, `\includegraphics{plot}` in LaTeX, where a PDF figure shows its first page — and display equations: `\[ … \]`, `equation`, `align` and the like in LaTeX; `$$ … $$`, `\[ … \]` and ` ```math ` blocks in Markdown. LaTeX equations keep their numbers and know the `\newcommand`s of their own file. One that cannot be typeset stays Unicode text.
+- **In agent replies**, the same, with images at most 8 rows tall. Click a picture to open it in a tab. Inline formulas (`$x_i$`) become Unicode, as they do in a Markdown preview.
+
+| Keys (image or PDF tab) | Action |
+|---|---|
+| ↑ / ↓, PgUp / PgDn, Home / End, mouse wheel | Scroll |
+| `o` | Open the file in your desktop's image or PDF app |
+| Ctrl+F (PDF) | Go to a page: type its label, such as `7 / 12` |
+
+- Pictures in previews and replies come only from the workspace folders, the configured scratch folders and the document's own folder. Nothing is downloaded: a picture on the web stays a link.
+- PDF needs `poppler-utils` (`pdfinfo` and `pdftocairo`).
+- Text inside a PDF page or a typeset equation cannot be found or selected. Selecting across an equation or an image copies its source.
+- `GAVIERO_PICTURES=0` turns pictures off: `GAVIERO_PICTURES=0 gaviero`. The session host (`gaviero --sessions`) passes its own choice on to its tabs.
 
 ## Configuration
 

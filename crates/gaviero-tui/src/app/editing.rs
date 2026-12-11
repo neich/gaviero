@@ -148,7 +148,8 @@ fn unfold_preview_for_query(app: &mut App, query: &str) -> bool {
     if buf.preview_folds.is_empty() {
         return false;
     }
-    let expanded = super::render::layout_preview(&buf.preview_source(), &Default::default(), width, style);
+    let expanded =
+        super::render::buffer_preview(buf, &Default::default(), width, style, &app.pictures);
     if preview_find_matches(&expanded.lines, query).is_empty() {
         return false;
     }
@@ -269,6 +270,19 @@ pub(super) fn handle_editor_action(app: &mut App, action: Action) {
             }
             Action::CursorDown => {
                 scroll_preview_lines(app, 1);
+                return;
+            }
+            // A document has no cursor to move: its top and bottom.
+            Action::Home if active_document(app).is_some() => {
+                scroll_preview_lines(app, -(app.preview_line_count as i32));
+                return;
+            }
+            Action::End if active_document(app).is_some() => {
+                scroll_preview_lines(app, app.preview_line_count as i32);
+                return;
+            }
+            Action::InsertChar('o') if active_document(app).is_some() => {
+                open_document_elsewhere(app);
                 return;
             }
             _ => {}
@@ -561,65 +575,93 @@ fn follow_preview_link_at(app: &mut App, col: u16, row: u16) {
         return;
     };
     match target {
-        MarkdownLinkTarget::External(url) => match crate::platform::open_external(&url) {
-            Ok(()) => {
-                app.status_message = Some((format!("Opened {url}"), std::time::Instant::now()));
-            }
-            Err(e) => {
-                app.status_message = Some((
-                    format!("Failed to open {url}: {e}"),
-                    std::time::Instant::now(),
-                ));
-            }
-        },
+        MarkdownLinkTarget::External(url) => open_external_link(app, &url),
         MarkdownLinkTarget::Fragment(frag) => scroll_preview_to_fragment(app, &frag),
         MarkdownLinkTarget::Local { path, fragment } => {
-            follow_local_preview_link(app, &path, fragment.as_deref());
+            let base_dir = app
+                .buffers
+                .get(app.active_buffer)
+                .and_then(|b| b.path.as_ref())
+                .and_then(|p| p.parent())
+                .map(|p| p.to_path_buf());
+            follow_local_link(app, &path, fragment.as_deref(), base_dir.as_deref());
         }
     }
 }
 
-/// Open a local link target relative to the current buffer's folder (then
-/// the workspace roots). `#L<n>` / `#L<n>-L<m>` places the cursor on that
-/// line; any other fragment is a heading in the opened markdown preview.
-fn follow_local_preview_link(app: &mut App, path: &Path, fragment: Option<&str>) {
+/// Follow a link clicked in the agent chat transcript — a markdown link or a
+/// file reference (`src/app.rs:42` arrives as `src/app.rs#L42`). Relative
+/// paths resolve against the first workspace folder, the agents' working
+/// directory, then the other folders. An opened file takes the focus.
+pub(super) fn follow_chat_link(app: &mut App, href: &str) {
+    use crate::editor::markdown::{MarkdownLinkTarget, classify_markdown_link};
+
+    match classify_markdown_link(href) {
+        Some(MarkdownLinkTarget::External(url)) => open_external_link(app, &url),
+        Some(MarkdownLinkTarget::Local { path, fragment }) => {
+            let base_dir = app.workspace.roots().first().map(|p| p.to_path_buf());
+            if follow_local_link(app, &path, fragment.as_deref(), base_dir.as_deref()) {
+                app.focus = Focus::Editor;
+            }
+        }
+        Some(MarkdownLinkTarget::Fragment(_)) | None => {
+            app.status_message = Some((
+                format!("Cannot follow link: {href}"),
+                std::time::Instant::now(),
+            ));
+        }
+    }
+}
+
+/// Hand an http(s)/mailto link to the OS handler.
+fn open_external_link(app: &mut App, url: &str) {
+    let message = match crate::platform::open_external(url) {
+        Ok(()) => format!("Opened {url}"),
+        Err(e) => format!("Failed to open {url}: {e}"),
+    };
+    app.status_message = Some((message, std::time::Instant::now()));
+}
+
+/// Open a local link target relative to `base_dir` (then the workspace
+/// roots). `#L<n>` / `#L<n>-L<m>` places the cursor on that line; any other
+/// fragment is a heading in the opened markdown preview. Returns whether a
+/// file was opened.
+fn follow_local_link(
+    app: &mut App,
+    path: &Path,
+    fragment: Option<&str>,
+    base_dir: Option<&Path>,
+) -> bool {
     use crate::editor::markdown::{line_fragment, resolve_local_markdown_path};
 
-    let base_dir = app
-        .buffers
-        .get(app.active_buffer)
-        .and_then(|b| b.path.as_ref())
-        .and_then(|p| p.parent())
-        .map(|p| p.to_path_buf());
     let resolved = {
         let roots = app.workspace.roots();
-        resolve_local_markdown_path(path, base_dir.as_deref(), &roots)
+        resolve_local_markdown_path(path, base_dir, &roots)
     };
     if !resolved.exists() {
         app.status_message = Some((
             format!("Link target not found: {}", resolved.display()),
             std::time::Instant::now(),
         ));
-        return;
+        return false;
     }
     if resolved.is_dir() {
         app.status_message = Some((
             format!("Link target is a directory: {}", resolved.display()),
             std::time::Instant::now(),
         ));
-        return;
+        return false;
     }
     match fragment {
         Some(frag) => match line_fragment(frag) {
-            Some(line) => {
-                super::nav::open_file_at(app, &resolved, line, 0, None);
-            }
+            Some(line) => super::nav::open_file_at(app, &resolved, line, 0, None),
             None => {
-                app.open_file(&resolved);
+                let opened = try_open_file(app, &resolved);
                 scroll_preview_to_fragment(app, frag);
+                opened
             }
         },
-        None => app.open_file(&resolved),
+        None => try_open_file(app, &resolved),
     }
 }
 
@@ -674,12 +716,13 @@ fn scroll_preview_to_fragment(app: &mut App, fragment: &str) {
     let Some(buf) = app.buffers.get_mut(app.active_buffer) else {
         return;
     };
-    let source = buf.preview_source();
-    let mut lines = super::render::layout_preview(&source, &buf.preview_folds, width, style).lines;
+    let mut lines =
+        super::render::buffer_preview(buf, &buf.preview_folds, width, style, &app.pictures).lines;
     let mut idx = chat_markdown::preview_line_for_fragment(&lines, fragment);
     if idx.is_none() && !buf.preview_folds.is_empty() {
         // The target may sit inside a collapsed section: expand to reach it.
-        let expanded = super::render::layout_preview(&source, &Default::default(), width, style);
+        let expanded =
+            super::render::buffer_preview(buf, &Default::default(), width, style, &app.pictures);
         idx = chat_markdown::preview_line_for_fragment(&expanded.lines, fragment);
         if idx.is_some() {
             buf.preview_folds.clear();
@@ -870,7 +913,7 @@ pub(super) fn cycle_preview_outline(app: &mut App) {
     let Some(buf) = app.buffers.get_mut(app.active_buffer) else {
         return;
     };
-    let headings = preview_headings(&buf.preview_source().text);
+    let headings = preview_headings(&buf.preview_source(app.pictures.on()).text);
     let next = next_outline_depth(&headings, buf.preview_outline);
     let message = match next {
         None if buf.preview_outline.is_none() && buf.preview_folds.is_empty() => {
@@ -1520,10 +1563,23 @@ pub(super) fn handle_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
                 app.chat_state.end_input_mouse_selection();
             }
             if app.chat_state.chat_dragging {
+                // Released without selecting anything: a click, which
+                // follows the link it landed on (a drag still selects).
+                let href = if app.chat_state.has_text_selection() {
+                    None
+                } else {
+                    app.chat_state
+                        .text_sel_anchor
+                        .and_then(|(line, ch)| app.chat_state.link_at_text_pos(line, ch))
+                        .map(str::to_owned)
+                };
                 if let Some(text) = app.chat_state.selected_chat_text() {
                     app.set_clipboard(&text);
                 }
                 app.chat_state.chat_dragging = false;
+                if let Some(href) = href {
+                    follow_chat_link(app, &href);
+                }
             }
             // Drag-release keeps the selection. Clipboard writes are Ctrl+C
             // and Ctrl+X; copying here made Delete/Backspace of a selected
@@ -1538,8 +1594,22 @@ pub(super) fn handle_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
         // event kind) by `scroll_preview_lines`; only motion-following is lost.
         MouseEventKind::Moved => {
             update_preview_hover(app, col, row);
+            update_chat_hover(app, col, row);
         }
         _ => {}
+    }
+}
+
+/// Track the chat transcript link under the pointer for the hover paint.
+fn update_chat_hover(app: &mut App, col: u16, row: u16) {
+    let href = if side_panel_chat_scroll_at(app, col, row) {
+        app.chat_state.link_at(col, row).map(str::to_owned)
+    } else {
+        None
+    };
+    if app.chat_state.hovered_href != href {
+        app.chat_state.hovered_href = href;
+        app.needs_immediate_render = true;
     }
 }
 
@@ -1548,6 +1618,8 @@ fn scroll_chat_output(app: &mut App, delta: i32) {
     if delta == 0 {
         return;
     }
+    // The rows move under the pointer; the next motion finds the link again.
+    app.chat_state.hovered_href = None;
     if delta < 0 {
         app.chat_state.scroll_offset = app
             .chat_state
@@ -2539,6 +2611,8 @@ pub(super) fn goto_next_search_result(app: &mut App) {
 /// editor converges on disk, and an open buffer with unsaved edits is left
 /// alone and reported on the status line. Nothing here writes to disk.
 pub(super) fn handle_file_changed(app: &mut App, path: &Path) {
+    app.pictures.forget(path);
+    reread_pdfs(app, |open| Buffer::paths_refer_to_same_file(open, path));
     super::agent_writes::reconcile_agent_writes(
         app,
         std::iter::once(path),
@@ -2680,11 +2754,12 @@ fn visible_top_source_line(app: &App) -> Option<usize> {
         && buf.preview_mode.is_active()
     {
         let inner = super::render::markdown_preview_inner(preview, buf.preview_mode);
-        let layout = super::render::layout_preview(
-            &buf.preview_source(),
+        let layout = super::render::buffer_preview(
+            buf,
             &buf.preview_folds,
             super::render::preview_content_width(inner),
             app.theme.default_style(),
+            &app.pictures,
         );
         return Some(super::render::source_line_at_preview_row(
             &layout.source_map,
@@ -2736,6 +2811,16 @@ pub(super) fn try_open_file(app: &mut App, path: &Path) -> bool {
             sync_preview_mode_for_active_buffer(app);
             return true;
         }
+    }
+
+    if let Some(document) = document_kind(app, &path) {
+        if matches!(document, crate::editor::buffer::Document::Pdf { .. }) {
+            app.pictures.want_pdf(&path);
+        }
+        app.buffers.push(Buffer::open_document(&path, document));
+        app.active_buffer = app.buffers.len() - 1;
+        sync_preview_mode_for_active_buffer(app);
+        return true;
     }
 
     match Buffer::open(&path) {
@@ -2796,6 +2881,47 @@ pub(super) fn try_open_file(app: &mut App, path: &Path) -> bool {
                 std::time::Instant::now(),
             ));
             false
+        }
+    }
+}
+
+/// How `path` opens when it is shown as pictures, `None` when it opens as
+/// text: pictures are off, or it is no such file.
+fn document_kind(app: &App, path: &Path) -> Option<crate::editor::buffer::Document> {
+    use crate::editor::buffer::Document;
+    use crate::pictures::{image_file, pdf};
+    let kind = if image_file::is_image(path) {
+        Document::Image
+    } else if pdf::is_pdf(path) {
+        Document::Pdf { pages: None }
+    } else {
+        return None;
+    };
+    (app.pictures.on() && path.is_file()).then_some(kind)
+}
+
+/// The pages of the PDF at `path` have been read. An error does not replace
+/// pages already there: LaTeX may be half-way through writing the file.
+pub(super) fn take_pdf_pages(app: &mut App, path: &Path, read: Result<Vec<(f32, f32)>, String>) {
+    use crate::editor::buffer::Document;
+    app.pictures.pdf_read(path);
+    for buf in app.buffers.iter_mut().filter(|b| b.path.as_deref() == Some(path)) {
+        if let Some(Document::Pdf { pages }) = &mut buf.document
+            && (read.is_ok() || !matches!(pages, Some(Ok(_))))
+        {
+            *pages = Some(read.clone());
+        }
+    }
+}
+
+/// Read the pages of the PDF tabs again whose path `changed` picks.
+pub(super) fn reread_pdfs(app: &App, changed: impl Fn(&Path) -> bool) {
+    use crate::editor::buffer::Document;
+    for buf in &app.buffers {
+        if let (Some(Document::Pdf { .. }), Some(path)) = (&buf.document, &buf.path)
+            && changed(path)
+        {
+            app.pictures.want_pdf(path);
         }
     }
 }
@@ -2969,9 +3095,27 @@ pub(super) fn current_preview_format(app: &App) -> Option<crate::editor::markdow
     app.buffers.get(app.active_buffer)?.preview_format()
 }
 
-/// Whether the active buffer has an Alt+P preview (markdown or LaTeX).
+/// Whether the active buffer has an Alt+P preview (markdown or LaTeX), or is
+/// a document tab, which is nothing but a preview.
 pub(super) fn current_buffer_has_preview(app: &App) -> bool {
     current_preview_format(app).is_some()
+}
+
+/// Open the active document tab's file in the program the desktop has for it.
+fn open_document_elsewhere(app: &mut App) {
+    let Some(path) = app.buffers.get(app.active_buffer).and_then(|buf| buf.path.clone()) else {
+        return;
+    };
+    let message = match crate::platform::open_document(&path) {
+        Ok(()) => format!("Opened {}", display_name(&path)),
+        Err(e) => format!("Failed to open {}: {e}", display_name(&path)),
+    };
+    app.status_message = Some((message, std::time::Instant::now()));
+}
+
+/// What the active tab shows as pictures, if it is a document tab.
+pub(super) fn active_document(app: &App) -> Option<&crate::editor::buffer::Document> {
+    app.buffers.get(app.active_buffer)?.document.as_ref()
 }
 
 #[cfg(test)]
@@ -3071,12 +3215,14 @@ mod tests {
             buf.cursor.line
         };
 
+        // The preview resolves against the open file's folder.
+        let base = notes.parent();
         open_notes(&mut app);
-        follow_local_preview_link(&mut app, Path::new("../../docs/x.tex"), Some("L4"));
+        follow_local_link(&mut app, Path::new("../../docs/x.tex"), Some("L4"), base);
         assert_eq!(cursor_in_tex(&app), 3);
 
         open_notes(&mut app);
-        follow_local_preview_link(&mut app, Path::new("../../docs/x.tex"), Some("L2-L5"));
+        follow_local_link(&mut app, Path::new("../../docs/x.tex"), Some("L2-L5"), base);
         assert_eq!(cursor_in_tex(&app), 1);
 
         cleanup_session(dir.path());
@@ -3587,6 +3733,106 @@ mod tests {
             wheel_target(Focus::Terminal, &hidden_term, None),
             WheelTarget::Hover
         );
+    }
+
+    // ── Agent chat links ─────────────────────────────────────────
+
+    /// A workspace with a 30-line `src/lib.rs`, the chat shown, and `reply`
+    /// as the agent's answer.
+    fn chat_link_app(dir: &std::path::Path, reply: &str) -> App {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let body: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(dir.join("src/lib.rs"), body).unwrap();
+        let mut app = agent_edit_app(dir);
+        app.clipboard = None;
+        app.panel_visible.side_panel = true;
+        app.side_panel = SidePanelMode::AgentChat;
+        let conv_id = app.chat_state.active_conversation_id().to_string();
+        app.chat_state.add_user_message("where is it?");
+        app.chat_state.finalize_message_to(&conv_id, "assistant", reply);
+        app
+    }
+
+    /// Screen cell of the first `needle` inside the chat transcript.
+    fn chat_cell_of(app: &App, screen: &ratatui::buffer::Buffer, needle: &str) -> (u16, u16) {
+        let area = app.chat_state.conv_area_cache.expect("chat on screen");
+        for y in area.y..area.bottom() {
+            let row: String = (area.x..area.right()).map(|x| screen[(x, y)].symbol()).collect();
+            if let Some(byte) = row.find(needle) {
+                return (area.x + row[..byte].chars().count() as u16, y);
+            }
+        }
+        panic!("{needle:?} not in the chat transcript");
+    }
+
+    fn active_path(app: &App) -> Option<std::path::PathBuf> {
+        app.buffers.get(app.active_buffer).and_then(|b| b.path.clone())
+    }
+
+    #[test]
+    fn chat_link_click_opens_the_file_at_the_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = chat_link_app(dir.path(), "The bug is in `src/lib.rs:12`, see there.");
+        let screen = render_app(&mut app);
+        let (x, y) = chat_cell_of(&app, &screen, "src/lib.rs:12");
+
+        handle_mouse(&mut app, left(MouseEventKind::Moved, x + 3, y));
+        assert_eq!(app.chat_state.hovered_href.as_deref(), Some("src/lib.rs#L12"));
+        let screen = render_app(&mut app);
+        assert_eq!(screen[(x, y)].bg, theme::ACCENT, "hovered link is highlighted");
+
+        handle_mouse(&mut app, left(MouseEventKind::Down(MouseButton::Left), x + 3, y));
+        handle_mouse(&mut app, left(MouseEventKind::Up(MouseButton::Left), x + 3, y));
+
+        let opened = active_path(&app).expect("a file is open");
+        assert!(
+            crate::editor::buffer::Buffer::paths_refer_to_same_file(
+                &opened,
+                &dir.path().join("src/lib.rs")
+            ),
+            "{opened:?}"
+        );
+        let buf = &app.buffers[app.active_buffer];
+        assert_eq!(buf.cursor.line, 11, "line 12, 1-based");
+        assert_eq!(app.focus, Focus::Editor);
+        cleanup_session(dir.path());
+    }
+
+    #[test]
+    fn chat_link_drag_selects_instead_of_opening() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = chat_link_app(dir.path(), "The bug is in `src/lib.rs:12`, see there.");
+        let screen = render_app(&mut app);
+        let (x, y) = chat_cell_of(&app, &screen, "src/lib.rs:12");
+        let before = active_path(&app);
+
+        handle_mouse(&mut app, left(MouseEventKind::Down(MouseButton::Left), x, y));
+        handle_mouse(&mut app, left(MouseEventKind::Drag(MouseButton::Left), x + 10, y));
+        handle_mouse(&mut app, left(MouseEventKind::Up(MouseButton::Left), x + 10, y));
+
+        assert_eq!(active_path(&app), before, "a drag never follows the link");
+        assert_eq!(app.internal_clipboard, "src/lib.rs");
+        cleanup_session(dir.path());
+    }
+
+    #[test]
+    fn chat_link_to_a_missing_file_only_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = chat_link_app(dir.path(), "Create src/gone.rs:3 next.");
+        let screen = render_app(&mut app);
+        let (x, y) = chat_cell_of(&app, &screen, "src/gone.rs");
+        let before = active_path(&app);
+
+        handle_mouse(&mut app, left(MouseEventKind::Down(MouseButton::Left), x, y));
+        handle_mouse(&mut app, left(MouseEventKind::Up(MouseButton::Left), x, y));
+
+        assert_eq!(active_path(&app), before);
+        assert!(
+            status_text(&app).starts_with("Link target not found"),
+            "{}",
+            status_text(&app)
+        );
+        cleanup_session(dir.path());
     }
 
     // ── Markdown preview text selection ──────────────────────────

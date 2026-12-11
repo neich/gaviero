@@ -119,6 +119,17 @@ pub struct DiffView {
     pub original_text: String,
 }
 
+/// A file opened to be looked at, in the kitty terminal (see `pictures`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Document {
+    Image,
+    /// `pages`: the size of every page in points, once the file was read, or
+    /// why it cannot be.
+    Pdf {
+        pages: Option<Result<Vec<(f32, f32)>, String>>,
+    },
+}
+
 /// The settings layer a buffer holds and its key highlights, computed by
 /// `app::settings_overlay` against the other layers' files on disk.
 #[derive(Clone, Debug, Default)]
@@ -196,6 +207,9 @@ pub struct Buffer {
     /// When set, the buffer is rendered as a unified diff: each rope line is
     /// tinted by `diff_view.kinds[i]` (Added=green / Removed=red / Context=plain).
     pub diff_view: Option<DiffView>,
+    /// Set on a tab that shows its file as pictures instead of as text: the
+    /// text is empty, and the preview is all there is to see.
+    pub document: Option<Document>,
     /// Git reports this path as unmerged (merge/rebase in progress).
     pub git_unmerged: bool,
     /// Tab label overriding the file name (`global:settings.json`).
@@ -257,6 +271,7 @@ impl Buffer {
             read_only: false,
             diff_view: None,
             git_unmerged: false,
+            document: None,
             tab_label: None,
             settings: None,
             conflict_regions: Vec::new(),
@@ -355,6 +370,7 @@ impl Buffer {
             read_only: false,
             diff_view: None,
             git_unmerged: false,
+            document: None,
             tab_label: None,
             settings: None,
             conflict_regions: Vec::new(),
@@ -363,6 +379,17 @@ impl Buffer {
             fold_cache: RefCell::new(None),
             disk_snapshot: Some(content.clone()),
         })
+    }
+
+    /// A tab that shows the file at `path` as pictures. Reads nothing.
+    pub fn open_document(path: &Path, document: Document) -> Self {
+        Self {
+            path: Some(Self::resolve_editor_path(path)),
+            read_only: true,
+            preview_mode: MarkdownPreviewMode::PreviewOnly,
+            document: Some(document),
+            ..Self::empty()
+        }
     }
 
     /// Open a buffer in read-only diff-view mode. The rope is built so that
@@ -437,6 +464,7 @@ impl Buffer {
                 original_text: original,
             }),
             git_unmerged: false,
+            document: None,
             tab_label: None,
             settings: None,
             conflict_regions: Vec::new(),
@@ -1590,6 +1618,9 @@ impl Buffer {
 
     /// Reload content from disk (for auto-reload).
     pub fn reload(&mut self) -> Result<()> {
+        if self.document.is_some() {
+            return Ok(());
+        }
         let path = self
             .path
             .as_ref()
@@ -2696,6 +2727,11 @@ impl Buffer {
     /// are macro packages and bibliographies, not documents.
     pub fn preview_format(&self) -> Option<super::markdown::PreviewFormat> {
         use super::markdown::PreviewFormat;
+        match self.document {
+            Some(Document::Image) => return Some(PreviewFormat::Image),
+            Some(Document::Pdf { .. }) => return Some(PreviewFormat::Pdf),
+            None => {}
+        }
         match self.lang_name.as_deref() {
             Some("markdown") => Some(PreviewFormat::Markdown),
             Some("latex")
@@ -2713,12 +2749,15 @@ impl Buffer {
     }
 
     /// The markdown Alt+P renders for this buffer: its own text, or a LaTeX
-    /// document converted line by line (see `editor::latex_preview`).
-    pub fn preview_source(&self) -> super::markdown::PreviewSource {
+    /// document converted line by line (see `editor::latex_preview`). `rich`:
+    /// for a terminal that shows pictures.
+    pub fn preview_source(&self, rich: bool) -> super::markdown::PreviewSource {
+        use super::latex_preview::{to_markdown, to_rich_markdown};
         use super::markdown::{PreviewFormat, PreviewSource};
         match self.preview_format() {
             Some(PreviewFormat::Latex) => {
-                super::latex_preview::to_markdown(&self.text.to_string(), self.tree.as_ref())
+                let convert = if rich { to_rich_markdown } else { to_markdown };
+                convert(&self.text.to_string(), self.tree.as_ref())
             }
             _ => PreviewSource::markdown(self.text.to_string()),
         }

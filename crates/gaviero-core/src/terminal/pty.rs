@@ -74,6 +74,9 @@ pub fn build_command(config: &ShellConfig, cwd: &Path) -> CommandBuilder {
     // Remove potentially interfering env vars
     cmd.env_remove("TMUX");
     cmd.env_remove("STY");
+    // The shell inherits TERM=xterm-kitty, but its screen is emulated and
+    // drops pictures: a gaviero started in it must not send any.
+    cmd.env("GAVIERO_PICTURES", "0");
 
     // Apply configured env overrides
     for (key, val) in &config.env_overrides {
@@ -125,4 +128,23 @@ pub fn spawn_reader_task(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_embedded_shell_never_shows_pictures() {
+        let mut config = ShellConfig::default_for_user();
+        let pictures = |config: &ShellConfig| {
+            build_command(config, Path::new("."))
+                .get_env("GAVIERO_PICTURES")
+                .map(|value| value.to_string_lossy().into_owned())
+        };
+        assert_eq!(pictures(&config).as_deref(), Some("0"));
+        // Still the user's to override.
+        config.env_overrides.insert("GAVIERO_PICTURES".into(), "1".into());
+        assert_eq!(pictures(&config).as_deref(), Some("1"));
+    }
 }

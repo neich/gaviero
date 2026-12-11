@@ -153,6 +153,7 @@ pub(super) fn render(app: &mut App, frame: &mut Frame) {
         let md_active = app.current_buffer_has_preview() && preview_mode.is_active();
 
         let (actual_editor_area, preview_area) = match preview_mode {
+            _ if review_covers_document(app) => (editor_content, None),
             MarkdownPreviewMode::Off => (editor_content, None),
             MarkdownPreviewMode::Split if md_active => {
                 // Keep at least a few columns for the source pane (gutter + scrollbar).
@@ -243,6 +244,14 @@ pub(super) fn render(app: &mut App, frame: &mut Frame) {
     render_disk_conflict_dialog(app, frame, size);
 }
 
+/// Whether the active tab is a document that has to make room for a review,
+/// which [`render_editor`] draws over whatever tab is open.
+fn review_covers_document(app: &App) -> bool {
+    super::editing::active_document(app).is_some()
+        && (app.has_active_review()
+            || (app.left_panel == LeftPanelMode::Changes && app.changes_state.is_some()))
+}
+
 pub(super) fn render_fullscreen(app: &mut App, frame: &mut Frame, area: Rect, panel: Focus) {
     let title = match panel {
         Focus::FileTree => app.left_panel_title(true).to_string(),
@@ -263,6 +272,13 @@ pub(super) fn render_fullscreen(app: &mut App, frame: &mut Frame, area: Rect, pa
         Focus::FileTree => {
             app.layout.file_tree_area = Some(content);
             app.render_left_panel_content(frame, content, true);
+        }
+        Focus::Editor
+            if super::editing::active_document(app).is_some() && !review_covers_document(app) =>
+        {
+            app.layout.editor_area = Rect::default();
+            app.layout.preview_area = Some(content);
+            app.render_markdown_preview(frame, content);
         }
         Focus::Editor => {
             app.layout.editor_area = content;
@@ -782,6 +798,9 @@ pub(super) fn render_tree_dialog(
 
 /// Default status-bar hints when the editor is focused and idle.
 fn editor_status_key_hints(app: &App, buf: &crate::editor::buffer::Buffer) -> String {
+    if buf.document.is_some() {
+        return String::new();
+    }
     let mut parts: Vec<&str> = Vec::new();
     if app.current_buffer_has_preview() {
         parts.push("Alt+P: preview");
@@ -1377,28 +1396,22 @@ pub(super) fn render_markdown_preview(app: &mut App, frame: &mut Frame, area: Re
 
     let block = Block::default()
         .borders(borders)
-        .border_style(Style::default().fg(theme::BORDER_DIM))
-        .title(format!(
-            " {} ",
-            mode.title_label(
-                super::editing::current_preview_format(app)
-                    .unwrap_or(crate::editor::markdown::PreviewFormat::Markdown)
-            )
-        ));
-    frame.render_widget(block, area);
+        .border_style(Style::default().fg(theme::BORDER_DIM));
     let inner = markdown_preview_inner(area, mode);
 
     let (layout, editor_top) = match app.buffers.get(app.active_buffer) {
         Some(buf) => (
-            layout_preview(
-                &buf.preview_source(),
+            buffer_preview(
+                buf,
                 &buf.preview_folds,
                 preview_content_width(inner),
                 app.theme.default_style(),
+                &app.pictures,
             ),
             editor_top_source_line(buf, app.layout.editor_area),
         ),
         None => {
+            frame.render_widget(block, area);
             app.preview_lines.clear();
             app.preview_headings.clear();
             return;
@@ -1408,6 +1421,8 @@ pub(super) fn render_markdown_preview(app: &mut App, frame: &mut Frame, area: Re
         mut lines,
         source_map,
         headings,
+        pages,
+        waiting,
     } = layout;
     let marker_style = Style::default().fg(theme::TOOL_DIM);
     for h in headings.iter().filter(|h| h.collapsed) {
@@ -1450,7 +1465,10 @@ pub(super) fn render_markdown_preview(app: &mut App, frame: &mut Frame, area: Re
         app.set_preview_scroll(preview_row_of_source_line(&source_map, line));
     }
     sync_preview_to_editor(app, editor_top, &source_map);
-    clamp_preview_scroll(app, app.preview_lines.len());
+    keep_page_in_view(app, &pages);
+    if !waiting {
+        clamp_preview_scroll(app, app.preview_lines.len());
+    }
 
     let scrollbar_col = inner.width.saturating_sub(1);
     let text_area = Rect {
@@ -1458,7 +1476,11 @@ pub(super) fn render_markdown_preview(app: &mut App, frame: &mut Frame, area: Re
         ..inner
     };
     let hover = app.preview_hover_href.clone();
-    let scroll = app.preview_scroll();
+    // A document still being read has nothing to scroll yet: it keeps the
+    // place it was left at.
+    let scroll = if waiting { 0 } else { app.preview_scroll() };
+    let title = preview_title(app, scroll, &pages);
+    frame.render_widget(block.title(format!(" {title} ")), area);
     chat_markdown::render_lines_to_buffer(
         &app.preview_lines,
         text_area,
@@ -1506,6 +1528,66 @@ pub(super) fn render_markdown_preview(app: &mut App, frame: &mut Frame, area: Re
         // top border row, so the preview's geometry (and hit-testing) stays put.
         app.render_find_bar(frame, Rect { height: 1, ..area });
     }
+
+    // Last: every highlight above recolours cells, and a picture cell's
+    // foreground says which picture it shows. One column wider than the text,
+    // whose last column is never drawn.
+    let picture_area = Rect {
+        width: scrollbar_col,
+        ..inner
+    };
+    chat_markdown::paint_pictures(
+        &app.preview_lines,
+        picture_area,
+        frame.buffer_mut(),
+        scroll,
+        &app.pictures,
+    );
+}
+
+/// The rows of a PDF's pages follow the width of the tab: when that changes,
+/// stay at the part of the page that was at the top of the view. `pages` are
+/// the rows the pages start at now.
+fn keep_page_in_view(app: &mut App, pages: &[usize]) {
+    let path = app.buffers.get(app.active_buffer).and_then(|buf| buf.path.clone());
+    let Some(path) = path.filter(|_| !pages.is_empty()) else {
+        return;
+    };
+    let rows: Vec<usize> = pages.iter().copied().chain([app.preview_line_count]).collect();
+    let before = app.preview_pages.replace((path.clone(), rows.clone()));
+    let Some((_, old)) = before.filter(|(old_path, old)| {
+        *old_path == path && old.len() == rows.len() && *old != rows
+    }) else {
+        return;
+    };
+    let top = app.preview_scroll();
+    let page = old.partition_point(|&start| start <= top).clamp(1, pages.len()) - 1;
+    let height = |rows: &[usize]| (rows[page + 1] - rows[page]).max(1) as f64;
+    let into = (top - old[page]) as f64 / height(&old);
+    app.set_preview_scroll(rows[page] + (into * height(&rows)).round() as usize);
+}
+
+/// The preview's title. `pages` are the rows a PDF's pages start at.
+fn preview_title(app: &App, scroll: usize, pages: &[usize]) -> String {
+    use crate::editor::markdown::PreviewFormat;
+
+    let format = super::editing::current_preview_format(app).unwrap_or(PreviewFormat::Markdown);
+    match format {
+        PreviewFormat::Markdown | PreviewFormat::Latex => app.preview_mode().title_label(format),
+        PreviewFormat::Image => "Image · o: open in your image app".to_string(),
+        PreviewFormat::Pdf => {
+            // The page at the middle of the view.
+            let shown = (app.preview_line_count - scroll.min(app.preview_line_count))
+                .min(app.preview_viewport_lines);
+            let middle = scroll + shown / 2;
+            let page = pages.partition_point(|&start| start <= middle);
+            let place = match pages.len() {
+                0 => String::new(),
+                all => format!(" · page {}/{all}", page.max(1)),
+            };
+            format!("PDF{place} · o: open in your PDF app")
+        }
+    }
 }
 
 /// Text width of the preview for an inner rect (one column of padding on each
@@ -1515,24 +1597,195 @@ pub(super) fn preview_content_width(inner: Rect) -> usize {
 }
 
 /// Rendered preview with the buffer's collapsed sections removed.
-pub(super) struct PreviewLayout {
+pub(crate) struct PreviewLayout {
     pub lines: Vec<crate::panels::chat_markdown::ChatLine>,
     /// Original source line → first rendered line; a line inside a collapsed
     /// section maps to its heading.
     pub source_map: Vec<usize>,
     /// Foldable headings on screen, top to bottom.
     pub headings: Vec<RenderedHeading>,
+    /// The row each page of a PDF starts at.
+    pub pages: Vec<usize>,
+    /// A document whose file is still being read: `lines` say so, and nothing
+    /// else yet.
+    pub waiting: bool,
 }
 
-pub(super) fn layout_preview(
-    source: &crate::editor::markdown::PreviewSource,
+impl PreviewLayout {
+    /// A document's rows: it has no source lines and no headings.
+    fn document(lines: Vec<crate::panels::chat_markdown::ChatLine>) -> Self {
+        Self {
+            lines,
+            source_map: Vec::new(),
+            headings: Vec::new(),
+            pages: Vec::new(),
+            waiting: false,
+        }
+    }
+}
+
+/// What the preview pane shows for `buf`, at most `width` columns wide: a
+/// document tab's file, or the buffer's text laid out.
+pub(super) fn buffer_preview(
+    buf: &crate::editor::buffer::Buffer,
+    folds: &std::collections::HashSet<HeadingKey>,
+    width: usize,
+    style: Style,
+    pictures: &crate::pictures::Pictures,
+) -> PreviewLayout {
+    use crate::editor::buffer::Document;
+    match (&buf.document, &buf.path) {
+        (Some(Document::Image), Some(path)) => {
+            return layout_image(path, width, style, pictures);
+        }
+        (Some(Document::Pdf { pages }), Some(path)) => {
+            return layout_pdf(path, pages.as_ref(), width, style, pictures);
+        }
+        _ => {}
+    }
+    let source = buf.preview_source(pictures.on());
+    if !pictures.on() {
+        return layout_preview(&source, folds, width, style);
+    }
+    let rich = crate::panels::chat_markdown::Rich {
+        pictures,
+        base: buf.path.as_deref().and_then(std::path::Path::parent),
+        latex: buf.preview_format() == Some(crate::editor::markdown::PreviewFormat::Latex),
+        macros: &source.macros,
+        graphics: &source.graphics,
+        image_rows: PREVIEW_IMAGE_ROWS,
+        waiting: std::cell::Cell::new(false),
+    };
+    layout_preview_with(&source, folds, width, style, Some(&rich))
+}
+
+/// The most rows an image takes in a document's preview.
+const PREVIEW_IMAGE_ROWS: u16 = 24;
+
+/// An image file, as large as it is or as `width` allows.
+fn layout_image(
+    path: &std::path::Path,
+    width: usize,
+    style: Style,
+    pictures: &crate::pictures::Pictures,
+) -> PreviewLayout {
+    use crate::panels::chat_markdown::{ChatLine, picture_lines};
+    use crate::pictures::{Key, Lookup, kitty};
+
+    let shown = path.to_string_lossy().into_owned();
+    let key = Key::File {
+        target: shown.clone(),
+        base: path.parent().map(std::path::Path::to_path_buf),
+        latex: false,
+        max: (width.min(usize::from(kitty::MAX_CELLS)) as u16, kitty::MAX_CELLS),
+    };
+    let dim = style.fg(theme::TEXT_DIM);
+    match pictures.get(&key) {
+        Lookup::Ready(placed) => PreviewLayout::document(picture_lines(placed, 0, shown, None)),
+        Lookup::Waiting => PreviewLayout {
+            waiting: true,
+            ..PreviewLayout::document(vec![ChatLine::single("Loading…", dim)])
+        },
+        Lookup::Failed(why) => PreviewLayout::document(vec![ChatLine::single(
+            format!("Cannot show this image: {why}"),
+            dim,
+        )]),
+    }
+}
+
+/// A PDF file: its pages below one another, `width` columns wide.
+fn layout_pdf(
+    path: &std::path::Path,
+    pages: Option<&Result<Vec<(f32, f32)>, String>>,
+    width: usize,
+    style: Style,
+    pictures: &crate::pictures::Pictures,
+) -> PreviewLayout {
+    use crate::panels::chat_markdown::ChatLine;
+    use crate::pictures::Key;
+
+    let dim = style.fg(theme::TEXT_DIM);
+    let pages = match pages {
+        Some(Ok(pages)) => pages,
+        Some(Err(why)) => {
+            let why = format!("Cannot show this PDF: {why}");
+            return PreviewLayout::document(vec![ChatLine::single(why, dim)]);
+        }
+        None => {
+            return PreviewLayout {
+                waiting: true,
+                ..PreviewLayout::document(vec![ChatLine::single("Reading…", dim)])
+            };
+        }
+    };
+    let mut lines: Vec<ChatLine> = Vec::new();
+    let mut starts = Vec::with_capacity(pages.len());
+    for (page, &size) in (1u32..).zip(pages) {
+        starts.push(lines.len());
+        lines.push(ChatLine::single(format!("── {page} / {} ──", pages.len()), dim));
+        let (cols, rows) = page_cells(size, width, pictures.cell_px());
+        let key = Key::Page {
+            path: path.to_path_buf(),
+            page,
+            cols,
+        };
+        let failure = pictures.failure(&key);
+        if let Some(why) = &failure {
+            let why = format!("Cannot show this page: {why}");
+            lines.push(ChatLine::single(why, dim));
+        }
+        // A page that failed keeps its room: what is below stays in place.
+        let placed = failure.is_none().then(|| pictures.reserve(key, cols, rows));
+        let taken = usize::from(failure.is_some());
+        lines.extend((0..rows).skip(taken).map(|row| ChatLine::page_row(placed, row)));
+        lines.push(ChatLine::single(String::new(), style));
+    }
+    PreviewLayout {
+        pages: starts,
+        ..PreviewLayout::document(lines)
+    }
+}
+
+/// The columns and rows of a PDF page of `size` points shown `width` columns
+/// wide, or narrower where it would be too tall for one picture.
+fn page_cells(size: (f32, f32), width: usize, cell_px: (u16, u16)) -> (u16, u16) {
+    use crate::pictures::kitty::MAX_CELLS;
+
+    let shape = f64::from(size.1) / f64::from(size.0);
+    let cell_shape = f64::from(cell_px.0) / f64::from(cell_px.1);
+    let rows = |cols: u16| (f64::from(cols) * cell_shape * shape).round().max(1.0);
+    let most = f64::from(MAX_CELLS);
+    let mut cols = width.clamp(1, usize::from(MAX_CELLS)) as u16;
+    if rows(cols) > most {
+        cols = (most / (cell_shape * shape)).floor().max(1.0) as u16;
+    }
+    (cols, rows(cols).min(most) as u16)
+}
+
+pub(crate) fn layout_preview(
+    source:&crate::editor::markdown::PreviewSource,
     folds: &std::collections::HashSet<HeadingKey>,
     width: usize,
     base_style: Style,
 ) -> PreviewLayout {
+    layout_preview_with(source, folds, width, base_style, None)
+}
+
+/// [`layout_preview`], with pictures where `rich` has them.
+fn layout_preview_with(
+    source: &crate::editor::markdown::PreviewSource,
+    folds: &std::collections::HashSet<HeadingKey>,
+    width: usize,
+    base_style: Style,
+    rich: Option<&crate::panels::chat_markdown::Rich>,
+) -> PreviewLayout {
     let folded = crate::editor::preview_fold::fold_source(&source.text, folds);
-    let (lines, map) =
-        crate::panels::chat_markdown::format_chat_markdown_mapped(&folded.text, width, base_style);
+    let (lines, map) = crate::panels::chat_markdown::format_chat_markdown_mapped_with(
+        &folded.text,
+        width,
+        base_style,
+        rich,
+    );
     let at = |k: usize| map.get(k).copied().unwrap_or(lines.len());
     // Markdown line → rendered row; a converted source (LaTeX) goes through
     // its own buffer line → markdown line map first, so `source_map` is
@@ -1563,6 +1816,8 @@ pub(super) fn layout_preview(
         lines,
         source_map,
         headings,
+        pages: Vec::new(),
+        waiting: false,
     }
 }
 
@@ -1734,6 +1989,7 @@ pub(super) fn render_side_panel(app: &mut App, frame: &mut Frame, area: Rect) {
                 frame.buffer_mut(),
                 app.focus == Focus::SidePanel,
                 &app.theme,
+                &app.pictures,
             );
         }
         SidePanelMode::GitPanel => {

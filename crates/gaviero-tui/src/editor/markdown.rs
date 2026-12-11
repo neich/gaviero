@@ -13,11 +13,14 @@ use crate::theme::Theme;
 
 /// Source format a buffer's Alt+P preview renders. A LaTeX buffer is
 /// converted to markdown first (`editor::latex_preview`), so everything after
-/// that conversion is the markdown preview.
+/// that conversion is the markdown preview. An image or a PDF file is a tab
+/// of its own ([`Document`](super::buffer::Document)), which has no other view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewFormat {
     Markdown,
     Latex,
+    Image,
+    Pdf,
 }
 
 impl PreviewFormat {
@@ -26,6 +29,8 @@ impl PreviewFormat {
         match self {
             Self::Markdown => "Markdown",
             Self::Latex => "LaTeX",
+            Self::Image => "Image",
+            Self::Pdf => "PDF",
         }
     }
 }
@@ -38,6 +43,11 @@ pub struct PreviewSource {
     /// decreasing; a buffer line that produced nothing points at the next line
     /// that did. `None`: the buffer *is* the markdown (line `i` is line `i`).
     pub line_map: Option<Vec<usize>>,
+    /// A LaTeX document's `\graphicspath` folders.
+    pub graphics: Vec<String>,
+    /// A LaTeX document's own commands, for its equations (see
+    /// `pictures::math::collect_macros`).
+    pub macros: String,
 }
 
 impl PreviewSource {
@@ -46,6 +56,8 @@ impl PreviewSource {
         Self {
             text,
             line_map: None,
+            graphics: Vec::new(),
+            macros: String::new(),
         }
     }
 }

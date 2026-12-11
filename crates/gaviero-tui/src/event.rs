@@ -33,6 +33,14 @@ pub enum Event {
     FileTreeChanged(Vec<PathBuf>),
     /// Terminal event from the bounded PTY channel.
     Terminal(TerminalEvent),
+    /// A picture is ready to be shown, or failed ([`crate::pictures::Job`]).
+    PictureDone(Box<crate::pictures::Done>),
+    /// The size of every page of a PDF file, in points, or why it cannot be
+    /// read ([`crate::pictures::Pictures::want_pdf`]).
+    PdfPages {
+        path: PathBuf,
+        result: Result<Vec<(f32, f32)>, String>,
+    },
 
     // Write gate events — proposal carries the full data so the TUI never
     // needs to lock the write gate to read it.

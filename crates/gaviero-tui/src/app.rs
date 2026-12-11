@@ -48,7 +48,7 @@ pub(crate) mod remote_files;
 pub(crate) mod remote_names;
 pub(crate) mod remote_setup;
 mod remote_status;
-mod render;
+pub(crate) mod render;
 mod restart;
 mod review;
 mod settings_overlay;
@@ -57,6 +57,10 @@ mod side_panel;
 mod state;
 mod swarm_run;
 mod turn_review;
+
+#[cfg(test)]
+#[path = "pictures/app_tests.rs"]
+mod picture_tests;
 
 use self::observers::{TuiAcpObserver, TuiWriteGateObserver};
 use self::state::{
@@ -214,6 +218,9 @@ pub struct App {
     /// Updated each preview render; used for PageUp/PageDown in preview-only mode.
     pub preview_viewport_lines: usize,
     pub preview_line_count: usize,
+    /// The PDF drawn last and the rows its pages started at, then the row
+    /// after the last one.
+    pub preview_pages: Option<(std::path::PathBuf, Vec<usize>)>,
     /// Last formatted preview lines, used for click/hover hit-testing.
     pub preview_lines: Vec<crate::panels::chat_markdown::ChatLine>,
     /// Foldable headings of the last preview render, for click / F10 folding.
@@ -412,6 +419,8 @@ pub struct App {
     pub(crate) last_digest: Option<gaviero_remote::dto::InstanceStatusDigest>,
     /// The project note for the remote headline, and when it was read.
     pub(crate) note_cache: Option<(std::time::Instant, Option<String>)>,
+    /// Pictures shown in a kitty terminal. Off until `main` turns them on.
+    pub(crate) pictures: crate::pictures::Pictures,
 }
 
 impl App {
@@ -584,6 +593,7 @@ impl App {
             preview_synced_top: None,
             preview_viewport_lines: 1,
             preview_line_count: 0,
+            preview_pages: None,
             preview_lines: Vec::new(),
             preview_headings: Vec::new(),
             preview_hover_href: None,
@@ -667,6 +677,7 @@ impl App {
             last_thread: None,
             last_digest: None,
             note_cache: None,
+            pictures: crate::pictures::Pictures::off(),
         };
         emit_extra_root_skill_warnings(&mut app, &skill_load_warnings);
         turn_review::restore_on_startup(&mut app);
@@ -1482,12 +1493,14 @@ impl App {
 
     // ── Markdown preview (per-buffer state) ──────────────────────
 
-    /// Preview layout of the active buffer; `Off` when no buffer is open.
+    /// Preview layout of the active buffer; `Off` when no buffer is open. A
+    /// document tab has one layout only, whatever a saved session says.
     pub(crate) fn preview_mode(&self) -> MarkdownPreviewMode {
-        self.buffers
-            .get(self.active_buffer)
-            .map(|buf| buf.preview_mode)
-            .unwrap_or_default()
+        match self.buffers.get(self.active_buffer) {
+            Some(buf) if buf.document.is_some() => MarkdownPreviewMode::PreviewOnly,
+            Some(buf) => buf.preview_mode,
+            None => MarkdownPreviewMode::default(),
+        }
     }
 
     pub(crate) fn set_preview_mode(&mut self, mode: MarkdownPreviewMode) {

@@ -556,6 +556,8 @@ pub fn project_hot_event(app: &App, event: &Event) -> Option<ServerFrame> {
         | Event::FileChanged(_)
         | Event::FileTreeChanged(_)
         | Event::Terminal(_)
+        | Event::PictureDone(_)
+        | Event::PdfPages { .. }
         | Event::ClaudeSessionStarted { .. }
         | Event::CursorSessionStarted { .. }
         | Event::AcpSessionStarted { .. }

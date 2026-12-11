@@ -119,10 +119,11 @@ pub(super) fn reconcile_agent_writes<'a>(
 /// A read-only diff tab carries the real file's path too (the turn review and
 /// the git panel open one per file), but it holds a diff, not the file: it is
 /// never the buffer to reload, and matching it first would leave the editable
-/// tab stale.
+/// tab stale. Nor is a tab that shows its file as pictures: it holds no text.
 fn buffer_index_for(app: &App, path: &Path) -> Option<usize> {
     app.buffers.iter().position(|b| {
         b.diff_view.is_none()
+            && b.document.is_none()
             && b.path
                 .as_deref()
                 .is_some_and(|buf_path| Buffer::paths_refer_to_same_file(buf_path, path))

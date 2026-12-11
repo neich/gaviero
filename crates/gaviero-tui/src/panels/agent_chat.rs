@@ -15,6 +15,7 @@ use unicode_width::UnicodeWidthChar;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::collapse_file_blocks;
+use crate::pictures::Pictures;
 use crate::theme;
 use crate::theme::Theme;
 use crate::widgets::render_utils::write_text;
@@ -1051,6 +1052,9 @@ struct ChatLineCache {
     /// these each frame and cut off again by the next sync.
     message_lines: usize,
     lines: Vec<TranscriptLine>,
+    /// `Pictures::epoch` and `Pictures::generation` it was laid out at.
+    picture_epoch: u64,
+    picture_generation: u64,
 }
 
 /// What a message's layout was built from, and where its rows start.
@@ -1062,6 +1066,8 @@ struct CachedMessage {
     /// than by trusting every mutation site to bump a revision.
     content: String,
     start: usize,
+    /// One of its pictures was still being made.
+    waiting: bool,
 }
 
 impl CachedMessage {
@@ -1142,6 +1148,9 @@ pub struct AgentChatState {
     pub text_sel_end: Option<(usize, usize)>,
     /// Whether mouse is currently dragging to select chat text.
     pub chat_dragging: bool,
+    /// Destination of the transcript link under the mouse pointer, painted
+    /// with the hover style (set from mouse motion, cleared on scroll).
+    pub hovered_href: Option<String>,
     /// Whether mouse is dragging a selection inside the prompt input.
     pub input_dragging: bool,
     /// Sticky column for Up/Down inside the prompt: `(cursor, column)` recorded
@@ -1230,6 +1239,7 @@ impl AgentChatState {
             text_sel_anchor: None,
             text_sel_end: None,
             chat_dragging: false,
+            hovered_href: None,
             input_dragging: false,
             input_goal_col: None,
             chat_output_kb_cursor: None,
@@ -3801,6 +3811,32 @@ impl AgentChatState {
             .then_some(button.text.as_str())
     }
 
+    /// Destination of the transcript link under `(col, row)`: a markdown link
+    /// or a file reference in an agent reply.
+    pub fn link_at(&self, col: u16, row: u16) -> Option<&str> {
+        let area = self.conv_area_cache?;
+        if !area.contains((col, row).into()) {
+            return None;
+        }
+        let (line_idx, char_idx) = self.screen_to_text_pos(col, row)?;
+        self.link_at_text_pos(line_idx, char_idx)
+    }
+
+    /// Destination of the link covering char `char_idx` of rendered row
+    /// `line_idx` (the positions [`Self::screen_to_text_pos`] returns).
+    pub fn link_at_text_pos(&self, line_idx: usize, char_idx: usize) -> Option<&str> {
+        let (segments, _, _) = self.line_cache.lines.get(line_idx)?;
+        let mut start = 0;
+        for seg in segments {
+            let len = seg.text.chars().count();
+            if char_idx < start + len {
+                return seg.href.as_deref();
+            }
+            start += len;
+        }
+        None
+    }
+
     /// Map screen coordinates to a position in the rendered lines cache.
     /// Returns (line_index, char_index) where char_index is the character offset.
     pub fn screen_to_text_pos(&self, col: u16, row: u16) -> Option<(usize, usize)> {
@@ -4816,7 +4852,14 @@ impl AgentChatState {
 
     // ── Rendering ──────────────────────────────────────────────
 
-    pub fn render(&mut self, area: Rect, buf: &mut RataBuf, focused: bool, theme: &Theme) {
+    pub fn render(
+        &mut self,
+        area: Rect,
+        buf: &mut RataBuf,
+        focused: bool,
+        theme: &Theme,
+        pictures: &Pictures,
+    ) {
         let border_style = if focused {
             Style::default().fg(theme::ACCENT)
         } else {
@@ -4880,7 +4923,7 @@ impl AgentChatState {
         self.input_area_cache = Some(input_area);
 
         // Render conversation
-        self.render_conversation(conv_area, buf, theme);
+        self.render_conversation(conv_area, buf, theme, pictures);
 
         // Render separator
         let sep_style = Style::default().fg(theme::BORDER_DIM);
@@ -4993,21 +5036,26 @@ impl AgentChatState {
 
     /// Bring `line_cache.lines` and `rendered_lines_cache` up to date with the
     /// active conversation at `width`, re-laying out only from the first
-    /// message that changed. Both end up holding message rows only.
-    fn sync_chat_lines(&mut self, width: usize) {
+    /// message that changed, or whose pictures arrived. Both end up holding
+    /// message rows only.
+    fn sync_chat_lines_with(&mut self, width: usize, pictures: Option<&Pictures>) {
         let conv = &self.conversations[self.active_conv];
         let cache = &mut self.line_cache;
-        if cache.width != width || cache.conv_id != conv.id {
+        let (epoch, generation) = pictures.map_or((0, 0), |p| (p.epoch(), p.generation()));
+        if cache.width != width || cache.conv_id != conv.id || cache.picture_epoch != epoch {
             cache.entries.clear();
             cache.message_lines = 0;
             cache.width = width;
             cache.conv_id.clone_from(&conv.id);
+            cache.picture_epoch = epoch;
         }
+        let arrived = cache.picture_generation != generation;
+        cache.picture_generation = generation;
         let keep = cache
             .entries
             .iter()
             .zip(&conv.messages)
-            .take_while(|(entry, msg)| entry.matches(msg))
+            .take_while(|(entry, msg)| entry.matches(msg) && !(arrived && entry.waiting))
             .count();
         let start = cache
             .entries
@@ -5019,7 +5067,7 @@ impl AgentChatState {
         self.rendered_lines_cache.truncate(start);
         for (msg_idx, msg) in conv.messages.iter().enumerate().skip(keep) {
             let first = cache.lines.len();
-            layout_message(msg_idx, msg, width, &mut cache.lines);
+            let waiting = layout_message_with(msg_idx, msg, width, &mut cache.lines, pictures);
             self.rendered_lines_cache.extend(
                 cache.lines[first..]
                     .iter()
@@ -5031,12 +5079,24 @@ impl AgentChatState {
                 timestamp: msg.timestamp,
                 content: msg.content.clone(),
                 start: first,
+                waiting,
             });
         }
         cache.message_lines = cache.lines.len();
     }
 
-    fn render_conversation(&mut self, area: Rect, buf: &mut RataBuf, theme: &Theme) {
+    #[cfg(test)]
+    fn sync_chat_lines(&mut self, width: usize) {
+        self.sync_chat_lines_with(width, None);
+    }
+
+    fn render_conversation(
+        &mut self,
+        area: Rect,
+        buf: &mut RataBuf,
+        theme: &Theme,
+        pictures: &Pictures,
+    ) {
         // Cache the conversation area for mouse hit-testing
         self.conv_area_cache = Some(area);
 
@@ -5073,7 +5133,14 @@ impl AgentChatState {
 
         // Lay out only the messages that changed since the last frame; the
         // busy indicator below is appended fresh every frame.
-        self.sync_chat_lines(width);
+        let seen = (self.line_cache.picture_epoch, self.line_cache.picture_generation);
+        let reading_the_end = self.line_cache.conv_id == self.conversations[self.active_conv].id
+            && self.scroll_offset + area.height as usize >= self.line_cache.lines.len();
+        self.sync_chat_lines_with(width, pictures.on().then_some(pictures));
+        // A picture that arrives makes its message taller: whoever was reading
+        // the end goes on reading the end.
+        let now = (self.line_cache.picture_epoch, self.line_cache.picture_generation);
+        let keep_the_end = reading_the_end && now != seen;
         let mut tail: Vec<TranscriptLine> = Vec::new();
 
         // Streaming / background-agent indicator with animated spinner
@@ -5160,7 +5227,10 @@ impl AgentChatState {
                 self.user_scrolled_during_stream = false;
                 self.scroll_offset = total.saturating_sub(viewport);
             }
-        } else if self.scroll_pinned_to_bottom || self.scroll_offset + viewport >= total {
+        } else if self.scroll_pinned_to_bottom
+            || keep_the_end
+            || self.scroll_offset + viewport >= total
+        {
             // Auto-scroll to bottom when pinned or already near the end
             self.scroll_offset = total.saturating_sub(viewport);
             self.scroll_pinned_to_bottom = false;
@@ -5201,7 +5271,10 @@ impl AgentChatState {
                 let mut cx = area.x;
                 let mut char_idx = 0usize;
                 for seg in segments {
-                    let seg_style = if is_browsed {
+                    let hovered = seg.href.is_some() && seg.href == self.hovered_href;
+                    let seg_style = if hovered {
+                        crate::panels::chat_markdown::link_hover_style()
+                    } else if is_browsed {
                         seg.style.bg(row_bg)
                     } else {
                         seg.style
@@ -5229,6 +5302,21 @@ impl AgentChatState {
                     }
                 }
             }
+        }
+
+        // Pictures, over every highlight: a picture cell's foreground says
+        // which picture it shows.
+        let picture_area = Rect { width: width as u16, ..area };
+        let visible = lines.iter().skip(self.scroll_offset);
+        for (y, (segments, _, _)) in (area.y..area.bottom()).zip(visible) {
+            crate::panels::chat_markdown::paint_row_pictures(
+                segments,
+                area.x,
+                y,
+                picture_area,
+                buf,
+                pictures,
+            );
         }
 
         // Browse mode hint
@@ -5791,8 +5879,25 @@ pub fn parse_file_references(text: &str) -> Vec<String> {
 
 /// Filter `<file>` blocks for display: collapse complete blocks and hide in-progress ones.
 /// Append one message's transcript rows (header, body, blank separator) to
-/// `out`. Reads only the fields [`CachedMessage`] keys on, plus `width`.
-fn layout_message(msg_idx: usize, msg: &ChatMessage, width: usize, out: &mut Vec<TranscriptLine>) {
+/// `out`. Reads only the fields [`CachedMessage`] keys on, plus `width`, and
+/// `pictures` for a reply's images and equations: `true` when one of those is
+/// still being made.
+fn layout_message_with(
+    msg_idx: usize,
+    msg: &ChatMessage,
+    width: usize,
+    out: &mut Vec<TranscriptLine>,
+    pictures: Option<&Pictures>,
+) -> bool {
+    let rich = pictures.map(|pictures| crate::panels::chat_markdown::Rich {
+        pictures,
+        base: None,
+        latex: false,
+        macros: "",
+        graphics: &[],
+        image_rows: REPLY_IMAGE_ROWS,
+        waiting: std::cell::Cell::new(false),
+    });
     let (role_label, base_style) = match msg.role {
         ChatRole::User => ("You", Style::default().fg(theme::ACCENT)),
         ChatRole::Assistant => ("Assistant", Style::default().fg(theme::TEXT_FG)),
@@ -5830,10 +5935,11 @@ fn layout_message(msg_idx: usize, msg: &ChatMessage, width: usize, out: &mut Vec
             Some(msg_idx),
             Default::default(),
         ));
-        let md_lines = crate::panels::chat_markdown::format_chat_markdown_with_copy_buttons(
+        let md_lines = crate::panels::chat_markdown::format_chat_markdown_with_copy_buttons_with(
             &display_content,
             width,
             base_style,
+            rich.as_ref(),
         );
         for cl in md_lines {
             out.push((cl.segments, Some(msg_idx), cl.copy));
@@ -5857,7 +5963,16 @@ fn layout_message(msg_idx: usize, msg: &ChatMessage, width: usize, out: &mut Vec
 
     // Blank line between messages
     out.push((Vec::new(), None, Default::default()));
+    rich.is_some_and(|rich| rich.waiting.get())
 }
+
+#[cfg(test)]
+fn layout_message(msg_idx: usize, msg: &ChatMessage, width: usize, out: &mut Vec<TranscriptLine>) {
+    layout_message_with(msg_idx, msg, width, out, None);
+}
+
+/// The most rows an image takes in a reply.
+const REPLY_IMAGE_ROWS: u16 = 8;
 
 fn filter_file_blocks_for_display(text: &str) -> String {
     use crate::app::collapse_file_blocks;
@@ -9125,6 +9240,53 @@ mod tests {
     }
 
     #[test]
+    fn only_the_waiting_message_is_laid_out_again() {
+        let pictures = Pictures::for_test(1, (10, 20));
+        let mut state = AgentChatState::new();
+        let conv_id = state.active_conversation_id().to_string();
+        for (question, reply) in [
+            ("in words?", "Energy is mass."),
+            ("in symbols?", "![a plot](missing.png)\n\n$$E = mc^2$$"),
+        ] {
+            state.add_user_message(question);
+            state.append_stream_chunk_to(&conv_id, reply);
+        }
+        let waiting = |state: &AgentChatState| -> Vec<bool> {
+            state.line_cache.entries.iter().map(|entry| entry.waiting).collect()
+        };
+        state.sync_chat_lines_with(40, Some(&pictures));
+        assert_eq!(waiting(&state), [false, false, false, true]);
+        let last = state.line_cache.entries[3].start;
+        assert_eq!(state.rendered_lines_cache, fresh_transcript(&state, 40));
+
+        // Nothing arrived: nothing is laid out again.
+        for row in [0, last] {
+            state.line_cache.lines[row].0 = planted();
+        }
+        let is_planted = |state: &AgentChatState, row: usize| {
+            line_text(&state.line_cache.lines[row].0) == "PLANTED"
+        };
+        state.sync_chat_lines_with(40, Some(&pictures));
+        assert!(is_planted(&state, 0) && is_planted(&state, last));
+
+        // The pictures arrived.
+        assert_eq!(pictures.run_jobs(), 2);
+        state.sync_chat_lines_with(40, Some(&pictures));
+        assert!(is_planted(&state, 0) && !is_planted(&state, last));
+        assert_eq!(waiting(&state), [false; 4]);
+        let has_picture = |(segments, _, _): &TranscriptLine| {
+            segments.iter().any(|segment| segment.picture.is_some())
+        };
+        assert!(state.line_cache.lines[last..].iter().any(has_picture));
+        assert!(!state.line_cache.lines[..last].iter().any(has_picture));
+
+        // The ids given out so far are no longer good.
+        pictures.forget_failed();
+        state.sync_chat_lines_with(40, Some(&pictures));
+        assert!(!is_planted(&state, 0));
+    }
+
+    #[test]
     fn transcript_layout_follows_the_active_tab() {
         let mut state = AgentChatState::new();
         state.add_user_message("in the first tab");
@@ -9152,7 +9314,7 @@ mod tests {
         let mut rows = Vec::new();
         for _ in 0..3 {
             let mut buf = RataBuf::empty(area);
-            state.render_conversation(area, &mut buf, &theme);
+            state.render_conversation(area, &mut buf, &theme, &Pictures::off());
             rows.push(state.rendered_lines_cache.len());
         }
         let messages = fresh_transcript(&state, 39).len();
@@ -9162,7 +9324,7 @@ mod tests {
 
         state.conversations[state.active_conv].is_streaming = false;
         let mut buf = RataBuf::empty(area);
-        state.render_conversation(area, &mut buf, &theme);
+        state.render_conversation(area, &mut buf, &theme, &Pictures::off());
         assert_eq!(state.rendered_lines_cache, fresh_transcript(&state, 39));
     }
 
@@ -9232,6 +9394,38 @@ mod tests {
             "{copied}"
         );
         assert!(copied.contains(&format!("Run:\n\n{command}")), "{copied}");
+    }
+
+    #[test]
+    fn chat_link_at_finds_file_refs_in_replies_only() {
+        let mut state = AgentChatState::new();
+        let conv_id = state.active_conversation_id().to_string();
+        state.add_user_message("look at src/main.rs:3");
+        state.append_stream_chunk_to(&conv_id, "See `src/lib.rs:12` now.");
+        state.conv_area_cache = Some(Rect::new(0, 0, 40, 20));
+        state.scroll_offset = 0;
+        state.sync_chat_lines(39);
+        let row_of = |needle: &str| {
+            state
+                .rendered_lines_cache
+                .iter()
+                .position(|(text, _)| text.contains(needle))
+                .unwrap_or_else(|| panic!("{needle:?} not in the transcript"))
+        };
+        let reply = row_of("See ");
+        // "See " is 4 columns.
+        assert_eq!(state.link_at(4, reply as u16), Some("src/lib.rs#L12"));
+        assert_eq!(state.link_at(16, reply as u16), Some("src/lib.rs#L12"));
+        assert_eq!(state.link_at(3, reply as u16), None);
+        assert_eq!(state.link_at(20, reply as u16), None);
+        assert_eq!(state.link_at_text_pos(reply, 4), Some("src/lib.rs#L12"));
+        let prompt = row_of("look at");
+        assert_eq!(
+            (0..40).find_map(|col| state.link_at(col, prompt as u16)),
+            None,
+            "the user's own prompt is not linked"
+        );
+        assert_eq!(state.link_at(4, 30), None, "outside the conversation area");
     }
 
     /// Wrapped prose and wrapped user prompts rejoin too.
