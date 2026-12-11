@@ -30,6 +30,7 @@ Workspace dispatch: directory → `Workspace::single_folder`; `*.gaviero-workspa
 - [`setup.rs`](src/setup.rs) — pre-TUI first-run screen; editor-only, or writes `.gaviero/settings.json` (`{}`, or a copy of the global file / built-in full settings) and, with `--workspace`, the `.gaviero-workspace` file. Runs before `App` exists, so it holds no `App` state.
 - [`editor/`](src/editor) — buffer, view, highlight, markdown, diff overlay, LCS diff, wrap, [`fold`](src/editor/fold.rs). **Preview (Alt+P)** has one pipeline: `Buffer::preview_source` gives markdown plus, for `.tex`, a buffer-line → markdown-line map ([`latex_preview`](src/editor/latex_preview.rs) walks the buffer's own tree-sitter tree; math via [`latex_math`](src/editor/latex_math.rs)), and `render::layout_preview` composes it with the fold and render maps. A new previewable format adds a `PreviewFormat` and a converter there; scroll sync, folds, find, selection and diff tints come for free.
 - [`panels/`](src/panels) — file tree, agent chat, history ([`history_panel.rs`](src/panels/history_panel.rs), `Alt+h`), git, terminal, search, memory, status bar.
+- [`pictures/`](src/pictures) — pictures in the kitty terminal (its graphics protocol, with Unicode placeholder cells): image files ([`image_file.rs`](src/pictures/image_file.rs)), display equations typeset by RaTeX ([`math.rs`](src/pictures/math.rs)), PDF pages through poppler's `pdfinfo` / `pdftocairo` ([`pdf.rs`](src/pictures/pdf.rs), the only place there that starts a process), the protocol itself ([`kitty.rs`](src/pictures/kitty.rs)). `App::pictures` is the store (`Pictures`, [`mod.rs`](src/pictures/mod.rs)). Render code asks it for a `Key` and never blocks: `get` answers `Ready` (id + size in cells), `Waiting` or `Failed`; `reserve` gives room at once where the size is known (PDF pages). It paints placeholder cells (`chat_markdown::paint_pictures` / `paint_row_pictures`), which `touch` the id. After every event `main` starts the `Job`s that are due (`take_jobs`, `spawn_blocking`); a result comes back as `Event::PictureDone` (page sizes as `Event::PdfPages`), and `main.rs::draw_frame` writes the picture commands (`take_outbox`) right before the frame that shows them. `generation` goes up when a picture that was waited for arrives (the chat lays out its waiting messages again), `epoch` when ids given out are no longer valid (it lays out everything again). Over its budget the store deletes the pictures seen least recently from the terminal, keeps their ids, and sends them again when they are painted. A changed file: `forget`; after a turn: `forget_outside` + `forget_failed`. An image or PDF tab is a `Buffer` whose `document` is set: no text, preview only (`render::buffer_preview` → `layout_image` / `layout_pdf`). What a layout shows of pictures comes in through `chat_markdown::Rich`; `None` lays out as without them. Tests on the whole screen: [`app_tests.rs`](src/pictures/app_tests.rs) (module `app::picture_tests`) reads the drawn bytes back as kitty would (`testkit::read_screen`).
 - [`widgets/`](src/widgets), [`theme.rs`](src/theme.rs).
 
 **Key handling — one normalization step, one decision per program.** Never add a key check outside these:
@@ -76,6 +77,10 @@ Workspace dispatch: directory → `Workspace::single_folder`; `*.gaviero-workspa
 - **Never hold a lock across `.await` on the UI side.** Prefer a channel.
 - **Topology prefetch is best-effort.** UI must render before the cache resolves ([`app/session.rs`](src/app/session.rs)).
 - **Slash-command parsing is line-prefix only.** Use `strip_prefix("/cmd")` ([`app/commands.rs`](src/app/commands.rs)); no regex.
+- **Pictures are painted last**, after selection, find, diff tints and hover: a picture cell's foreground colour is the picture's id, and any highlight over it would change which picture shows.
+- **Picture ids are `slot << 16 | n`.** Every program in a kitty window shares one id space. Slot 0 is a gaviero outside any session host; the host gives each tab one of 1–255 (`Session::slot`, passed down as `GAVIERO_PICTURES`). Shell tabs and the embedded terminal get `GAVIERO_PICTURES=0`.
+- **`App::new` has pictures off** (`Pictures::off`). Only `main` turns them on (`Pictures::detect`: `GAVIERO_PICTURES`, else `TERM=xterm-kitty`), so no test depends on the terminal it runs in. Off, every screen must be what it was without pictures (`pictures/off_baseline.rs` and its fixture, which is never regenerated to make a change pass).
+- **The session host forwards only the commands `pictures/kitty.rs` writes.** `kitty::Splitter` (in `Session::feed`) takes them out of a tab's output, checks that the ids are the tab's own, and drops every other kitty command. A new command has to be taught to `Splitter` too.
 
 ## Dependencies
 
@@ -84,6 +89,9 @@ Workspace dispatch: directory → `Workspace::single_folder`; `*.gaviero-workspa
 - `notify 7` — filesystem watcher.
 - `portable-pty 0.9` + `vt100 0.16` — embedded terminal.
 - `arboard 3` + `base64` + `png` — clipboard / image paste.
+- `image 0.25` (PNG, JPEG, GIF, WebP, BMP only) — image files as pictures.
+- `ratex-parser` / `ratex-layout` / `ratex-types` / `ratex-render` `=0.1.16` — typeset equations (pure Rust, fonts embedded). Pinned together.
+- `pdfinfo` / `pdftocairo` (poppler-utils) — optional programs, for PDF tabs and figures.
 - `unicode-width 0.2` — visual width for wrap.
 - `windows-sys 0.59` (Windows only) — Ctrl+C forwarder ([`platform.rs`](src/platform.rs)).
 - `embed-manifest 1.4` (build) — Windows application manifest.

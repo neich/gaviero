@@ -17,7 +17,11 @@
 //! the host seeded as one `LAUNCH <lines joined by |>` line at startup, and
 //! Ctrl+L writes `GAVIERO_PROBE_LAUNCH` there and reports OSC 7 (the host
 //! harvests the answer when a child reports ready).
+//!
+//! With `GAVIERO_PROBE_PICTURE` set it prints `PICTURES <GAVIERO_PICTURES>`
+//! at startup and, unless that is 0, shows a picture the way gaviero does.
 
+use crate::pictures::kitty;
 use crossterm::event::{
     EnableFocusChange, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
 };
@@ -40,6 +44,9 @@ pub(crate) fn run_probe() -> anyhow::Result<()> {
     crate::platform::enable_vt_mouse_passthrough(&mut stdout)?;
     stdout.write_all(b"\x1b]2;probe-ready\x07")?;
     show_launch_state(&mut stdout)?;
+    if std::env::var_os("GAVIERO_PROBE_PICTURE").is_some() {
+        show_picture(&mut stdout)?;
+    }
     stdout.flush()?;
 
     let result = probe_loop(&mut stdout);
@@ -47,6 +54,40 @@ pub(crate) fn run_probe() -> anyhow::Result<()> {
     result?;
     restored?;
     Ok(())
+}
+
+/// A picture in two pieces, as a program drawing one can be cut off by its
+/// pseudo-terminal, then a command the host must not pass on, then a row of
+/// the picture's cells.
+fn show_picture(stdout: &mut impl Write) -> std::io::Result<()> {
+    let value = std::env::var(crate::pictures::PICTURES_ENV).unwrap_or_default();
+    write!(stdout, "PICTURES {value}\r\n")?;
+    let Some(slot) = value.parse().ok().filter(|&slot: &u8| slot > 0) else {
+        return Ok(());
+    };
+    const CELLS: u16 = 8;
+    let id = kitty::slot_range(slot).0;
+    // Two chunks of something that starts like a PNG.
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.resize(5000, 0);
+    let sent = kitty::transmit(id, CELLS, 1, &png);
+    let (first, second) = sent.split_at(sent.len() / 2);
+    for piece in [first, second] {
+        stdout.write_all(piece)?;
+        stdout.flush()?;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // "/etc/passwd"
+    write!(
+        stdout,
+        "\x1b_Ga=T,U=1,q=2,f=100,t=f,i={id},c={CELLS},r=1,m=0;L2V0Yy9wYXNzd2Q=\x1b\\"
+    )?;
+    let [_, r, g, b] = id.to_be_bytes();
+    write!(stdout, "\x1b[38;2;{r};{g};{b}m")?;
+    for col in &kitty::DIACRITICS[..usize::from(CELLS)] {
+        write!(stdout, "{}{}{col}", kitty::PLACEHOLDER, kitty::DIACRITICS[0])?;
+    }
+    stdout.write_all(b"\x1b[0m\r\n")
 }
 
 /// The launch state the host seeded, on one line (`|` for a line break).

@@ -28,6 +28,85 @@ use super::markdown::PreviewSource;
 /// Convert a `.tex` buffer. `tree` is the buffer's own parse of `source`;
 /// without one the source is parsed here.
 pub fn to_markdown(source: &str, tree: Option<&Tree>) -> PreviewSource {
+    convert(source, tree, false)
+}
+
+/// [`to_markdown`] for a terminal that shows pictures: a figure is an image
+/// line (`![image: plot](<plot>)`) and an equation a [`MATH_FENCE`] of its
+/// source, which `chat_markdown::Rich` turns into pictures, or back into what
+/// [`to_markdown`] writes.
+pub fn to_rich_markdown(source: &str, tree: Option<&Tree>) -> PreviewSource {
+    let mut out = convert(source, tree, true);
+    if let Some((preamble, _)) = source.split_once("\\begin{document}") {
+        out.graphics = graphics_folders(preamble);
+    }
+    out.macros = crate::pictures::math::collect_macros(source);
+    out
+}
+
+/// The language of the code fence that holds an equation's LaTeX. Its number
+/// follows, if it has one.
+pub(crate) const MATH_FENCE: &str = "gaviero-math";
+
+/// The rows of Unicode text [`to_markdown`] shows for the equation `body`,
+/// which is its whole source, `\[ … \]` or `\begin{…} … \end{…}` included.
+pub(crate) fn unicode_rows(body: &str, number: Option<usize>) -> Vec<String> {
+    let body = body.trim();
+    let inner = [("\\[", "\\]"), ("$$", "$$")]
+        .into_iter()
+        .find_map(|(open, close)| body.strip_prefix(open)?.strip_suffix(close))
+        .or_else(|| {
+            let (_, rest) = body.strip_prefix("\\begin")?.split_once('}')?;
+            Some(&rest[..rest.rfind("\\end")?])
+        });
+    let rows = equation_rows(inner.unwrap_or(body), number);
+    rows.into_iter().map(|(_, text)| text).collect()
+}
+
+/// The rows of the display math `math`, each with the offset it starts at.
+fn equation_rows(math: &str, number: Option<usize>) -> Vec<(usize, String)> {
+    let mut rows: Vec<(usize, String)> = math_rows(math)
+        .into_iter()
+        .map(|(offset, row)| (offset, latex_math::to_unicode(row)))
+        .filter(|(_, text)| !text.is_empty())
+        .collect();
+    if let (Some(n), Some(last)) = (number, rows.last_mut()) {
+        last.1.push_str(&format!("   ({n})"));
+    }
+    rows
+}
+
+/// The folders of `\graphicspath{{a/}{b/}}`.
+fn graphics_folders(preamble: &str) -> Vec<String> {
+    let preamble = without_comments(preamble);
+    let Some((_, rest)) = preamble.split_once("\\graphicspath") else {
+        return Vec::new();
+    };
+    let mut folders = Vec::new();
+    let mut rest = rest.trim_start().strip_prefix('{').unwrap_or("").trim_start();
+    while let Some((folder, after)) = rest.strip_prefix('{').and_then(|r| r.split_once('}')) {
+        folders.push(folder.trim().to_string());
+        rest = after.trim_start();
+    }
+    folders
+}
+
+/// `source` with its `%` comments left out.
+pub(crate) fn without_comments(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    for line in source.split_inclusive('\n') {
+        let mut escaped = false;
+        let comment = line.find(|c| {
+            let starts = c == '%' && !escaped;
+            escaped = c == '\\' && !escaped;
+            starts
+        });
+        out.push_str(&line[..comment.unwrap_or(line.len())]);
+    }
+    out
+}
+
+fn convert(source: &str, tree: Option<&Tree>, rich: bool) -> PreviewSource {
     let parsed;
     let tree = match tree {
         Some(tree) => tree,
@@ -40,6 +119,7 @@ pub fn to_markdown(source: &str, tree: Option<&Tree>) -> PreviewSource {
         },
     };
     let mut converter = Converter::new(source);
+    converter.rich = rich;
     converter.document(tree.root_node());
     converter.finish()
 }
@@ -346,6 +426,8 @@ struct Table {
 
 struct Converter<'s> {
     src: &'s str,
+    /// Pictures can be shown ([`to_rich_markdown`]).
+    rich: bool,
     /// Byte offset of each buffer line's start.
     line_starts: Vec<usize>,
     /// Markdown lines with the buffer row each one came from.
@@ -383,6 +465,7 @@ impl<'s> Converter<'s> {
             .collect();
         Self {
             src,
+            rich: false,
             line_starts,
             out: Vec::new(),
             cur: String::new(),
@@ -626,8 +709,8 @@ impl<'s> Converter<'s> {
             .collect::<Vec<_>>()
             .join("\n");
         PreviewSource {
-            text,
             line_map: Some(line_map),
+            ..PreviewSource::markdown(text)
         }
     }
 
@@ -794,7 +877,7 @@ impl<'s> Converter<'s> {
                 // `\[ … \]` or `$$ … $$`: two bytes each side.
                 let from = node.start_byte() + 2;
                 let to = node.end_byte().saturating_sub(2).max(from);
-                self.display_math(node.start_byte(), from, to, node.end_byte(), None);
+                self.display_math(node, from, to, node.end_byte(), None);
             }
             "enum_item" => self.item(node),
             "caption" => self.caption(node),
@@ -852,6 +935,15 @@ impl<'s> Converter<'s> {
             .child_by_field_name("path")
             .or_else(|| node.child_by_field_name("paths"))
             .map_or("", |p| self.group_text(p));
+        let own_line =
+            self.inline == 0 && self.quote == 0 && self.lists.is_empty() && self.table.is_none();
+        if self.rich && own_line && what == "image" && !path.contains(['<', '>', '\n']) {
+            self.break_line();
+            self.at = node.start_byte();
+            self.push_raw(&format!("![image: {path}](<{path}>)"));
+            self.break_line();
+            return;
+        }
         self.push_raw(&format!("[{what}: {path}]"));
     }
 
@@ -1262,29 +1354,32 @@ impl<'s> Converter<'s> {
             self.counters.equations
         });
         let end = node.child_by_field_name("end").map_or(node.end_byte(), |e| e.start_byte());
-        self.display_math(node.start_byte(), from, to, end, number);
+        self.display_math(node, from, to, end, number);
     }
 
-    /// Display math as a fence, one line per `\\` row.
-    fn display_math(&mut self, start: usize, from: usize, to: usize, end: usize, number: Option<usize>) {
+    /// Display math as a fence: its source where pictures can be shown, else
+    /// one line of Unicode per `\\` row. `from..to` is the inside of `node`,
+    /// `end` where its closing command starts.
+    fn display_math(&mut self, node: Node, from: usize, to: usize, end: usize, number: Option<usize>) {
         let math = self.slice(from, to);
         if self.inline > 0 {
             self.space();
             self.push_raw(&latex_math::to_unicode(math));
             return;
         }
-        let mut rows: Vec<(String, usize)> = math_rows(math)
-            .into_iter()
-            .map(|(offset, row)| (latex_math::to_unicode(row), self.row_of(from + offset)))
-            .filter(|(text, _)| !text.is_empty())
-            .collect();
-        if let (Some(n), Some(last)) = (number, rows.last_mut()) {
-            last.0.push_str(&format!("   ({n})"));
-        }
+        let start = node.start_byte();
         self.break_line();
-        self.block_line("```", self.row_of(start));
-        for (text, row) in rows {
-            self.block_line(&text, row);
+        if self.rich && self.quote == 0 {
+            let number = number.map_or(String::new(), |n| format!(" {n}"));
+            self.block_line(&format!("```{MATH_FENCE}{number}"), self.row_of(start));
+            for (i, line) in self.text_of(node).split('\n').enumerate() {
+                self.block_line(line.trim_end_matches('\r'), self.row_of(start) + i);
+            }
+        } else {
+            self.block_line("```", self.row_of(start));
+            for (offset, text) in equation_rows(math, number) {
+                self.block_line(&text, self.row_of(from + offset));
+            }
         }
         self.block_line("```", self.row_of(end));
         self.at = end;
@@ -1678,7 +1773,7 @@ impl Numbering<'_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::to_markdown;
+    use super::{to_markdown, to_rich_markdown};
 
     fn convert(src: &str) -> (String, Vec<usize>) {
         let out = to_markdown(src, None);
@@ -1779,6 +1874,31 @@ mod tests {
         // Preamble lines map to the top, lines after the document past the end.
         assert_eq!(map[0], 0);
         assert_eq!(map[13], lines.len());
+    }
+
+    #[test]
+    fn rich_sources_keep_the_line_map() {
+        let src = "\\documentclass{article}\n\\graphicspath{{figs/}{img/}}\n\\newcommand{\\R}{\\mathbb{R}}\n\\begin{document}\n\\section{A}\nText \\includegraphics{inline} more.\n\n\\begin{figure}\n  \\centering\n  \\includegraphics[width=\\textwidth]{plot}\n  \\caption{Plot}\n\\end{figure}\n\\begin{align}\n  a &= b \\\\\n  % a comment\n  c &= d\n\\end{align}\nText: \\[ x^2 \\] and $y$.\n\\begin{itemize}\n\\item \\includegraphics{small}\n\\item $$ z $$\n\\end{itemize}\n\\begin{equation}\nE = mc^2\n\\end{equation}\n\\begin{quote}\n\\[ q \\]\n\\end{quote}\nEnd.\n\\end{document}\n";
+        let out = to_rich_markdown(src, None);
+        let lines: Vec<&str> = out.text.lines().collect();
+        let map = out.line_map.expect("LaTeX always maps its lines");
+        assert_eq!(map.len(), src.split('\n').count());
+        assert!(map.windows(2).all(|w| w[0] <= w[1]), "{map:?}");
+        for (row, want) in [
+            (4, "# 1 A"),
+            (9, "![image: plot](<plot>)"),
+            (10, "*Figure 1: Plot*"),
+            (19, "- [image: small]"),
+            (28, "End."),
+        ] {
+            assert_eq!(lines[map[row]], want, "line {row}\n{}", out.text);
+        }
+        assert_eq!(out.graphics, ["figs/", "img/"]);
+
+        // Without pictures nothing of it shows.
+        let plain = to_markdown(src, None);
+        assert!(!plain.text.contains("!["), "{}", plain.text);
+        assert!(plain.graphics.is_empty());
     }
 
     #[test]

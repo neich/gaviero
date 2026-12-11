@@ -147,6 +147,10 @@ pub(super) fn handle_event(app: &mut App, event: Event) {
         Event::Resize(_w, _h) => {
             app.needs_full_redraw = true;
             app.extend_zoom_passthrough();
+            // A font zoom changes the size of a cell, and with it every picture.
+            if app.pictures.on() {
+                app.pictures.refresh_cell_px();
+            }
             // Mux / WT resize is a known trigger for dropping pane mouse
             // modes (and, one layer up, the psmux client's registration).
             // Re-assert immediately so drag selection recovers with the
@@ -191,6 +195,8 @@ pub(super) fn handle_event(app: &mut App, event: Event) {
             for path in &paths {
                 app.handle_file_changed(path);
             }
+            // A picture that was missing may be there now.
+            app.pictures.forget_failed();
             app.refresh_file_tree();
             app.refresh_git_panel();
         }
@@ -911,6 +917,13 @@ pub(super) fn handle_event(app: &mut App, event: Event) {
             proposal_count,
         } => {
             app.acp_tasks.remove(&conv_id);
+
+            // Nothing watches the scratch folders: a plot the turn rewrote
+            // there has to be read again.
+            let roots = app.workspace.roots();
+            app.pictures.forget_outside(&roots);
+            super::editing::reread_pdfs(app, |path| !roots.iter().any(|root| path.starts_with(root)));
+            app.pictures.forget_failed();
 
             // The turn's `turn_end` was written just before this event: a
             // visible HISTORY panel picks it up without a manual reload.
@@ -1654,6 +1667,8 @@ pub(super) fn handle_event(app: &mut App, event: Event) {
             app.status_message = Some(("Memory ready".to_string(), std::time::Instant::now()));
             app.refresh_file_tree();
         }
+        Event::PictureDone(done) => app.pictures.done(*done),
+        Event::PdfPages { path, result } => super::editing::take_pdf_pages(app, &path, result),
         Event::Terminal(term_event) => {
             if matches!(
                 &term_event,
@@ -2260,7 +2275,12 @@ pub(super) fn handle_action(app: &mut App, action: Action) {
         }
         Action::Save => app.save_current_buffer(),
         Action::TogglePreview => {
-            if let Some(format) = super::editing::current_preview_format(app) {
+            if super::editing::active_document(app).is_some() {
+                app.status_message = Some((
+                    "This tab has no source to show".to_string(),
+                    std::time::Instant::now(),
+                ));
+            } else if let Some(format) = super::editing::current_preview_format(app) {
                 super::editing::cycle_preview_mode(app);
                 app.status_message = Some((
                     format!("{} preview: {}", format.name(), app.preview_mode().title_label(format)),

@@ -594,7 +594,39 @@ pub fn open_external(url: &str) -> std::io::Result<()> {
             "refused external URL",
         ));
     }
-    spawn_external(url)
+    spawn_external(url.as_ref())
+}
+
+/// Open the file at `path` in the program the desktop has for it.
+pub fn open_document(path: &std::path::Path) -> std::io::Result<()> {
+    let path = std::path::absolute(path)?;
+    #[cfg(windows)]
+    let path = std::path::PathBuf::from(strip_verbatim_prefix(&path.to_string_lossy()).as_ref());
+    hand_to_desktop(&path)
+}
+
+#[cfg(not(test))]
+fn hand_to_desktop(path: &std::path::Path) -> std::io::Result<()> {
+    spawn_external(path.as_os_str())
+}
+
+/// Tests open nothing: they only note what would be ([`handed_to_desktop`]).
+#[cfg(test)]
+fn hand_to_desktop(path: &std::path::Path) -> std::io::Result<()> {
+    HANDED_TO_DESKTOP.with_borrow_mut(|handed| handed.push(path.to_path_buf()));
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static HANDED_TO_DESKTOP: std::cell::RefCell<Vec<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The files this thread's test has opened with [`open_document`].
+#[cfg(test)]
+pub(crate) fn handed_to_desktop() -> Vec<std::path::PathBuf> {
+    HANDED_TO_DESKTOP.with_borrow(|handed| handed.clone())
 }
 
 fn is_safe_external_url(url: &str) -> bool {
@@ -608,13 +640,14 @@ fn is_safe_external_url(url: &str) -> bool {
     lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
 }
 
+/// `target`: a URL or a file's full path.
 #[cfg(windows)]
-fn spawn_external(url: &str) -> std::io::Result<()> {
+fn spawn_external(target: &std::ffi::OsStr) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    let file: Vec<u16> = std::ffi::OsStr::new(url)
+    let file: Vec<u16> = target
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
@@ -640,17 +673,17 @@ fn spawn_external(url: &str) -> std::io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn spawn_external(url: &str) -> std::io::Result<()> {
-    spawn_detached("open", &[url])
+fn spawn_external(target: &std::ffi::OsStr) -> std::io::Result<()> {
+    spawn_detached("open", &[target])
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn spawn_external(url: &str) -> std::io::Result<()> {
-    spawn_detached("xdg-open", &[url])
+fn spawn_external(target: &std::ffi::OsStr) -> std::io::Result<()> {
+    spawn_detached("xdg-open", &[target])
 }
 
 #[cfg(not(any(windows, unix)))]
-fn spawn_external(_url: &str) -> std::io::Result<()> {
+fn spawn_external(_target: &std::ffi::OsStr) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "no URL handler on this platform",
@@ -814,7 +847,7 @@ pub fn filesystem_roots() -> Vec<std::path::PathBuf> {
 }
 
 #[cfg(unix)]
-fn spawn_detached(bin: &str, args: &[&str]) -> std::io::Result<()> {
+fn spawn_detached(bin: &str, args: &[&std::ffi::OsStr]) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
     let mut child = Command::new(bin)
         .args(args)

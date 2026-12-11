@@ -5,13 +5,21 @@
 //! mixed inline styling (bold, italic, inline code, links) on top of its base
 //! style. Handles tables, headings, code blocks, lists, and horizontal rules.
 
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::path::Path;
+
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use unicode_width::UnicodeWidthChar;
 use unicode_width::UnicodeWidthStr;
 
+use crate::editor::latex_preview::{MATH_FENCE, unicode_rows};
 use crate::editor::markdown::{SegmentKind, parse_inline};
+use crate::pictures::math::normalise;
+use crate::pictures::{Key, Lookup, Pictures, Placed, kitty};
 use crate::theme;
 
 /// A run of contiguous characters sharing a single style.
@@ -22,6 +30,17 @@ pub struct StyledSegment {
     /// Markdown destination for `[text](url)` / autolink runs. Wrapped pieces
     /// of the same link keep this so preview clicks can follow it.
     pub href: Option<String>,
+    /// The picture drawn over this run, whose text only holds its place.
+    pub picture: Option<PictureRow>,
+}
+
+/// One row of a picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PictureRow {
+    pub id: u32,
+    pub row: u16,
+    /// The picture's width.
+    pub cols: u16,
 }
 
 impl StyledSegment {
@@ -30,6 +49,7 @@ impl StyledSegment {
             text: text.into(),
             style,
             href: None,
+            picture: None,
         }
     }
 }
@@ -51,6 +71,9 @@ pub struct RowCopy {
     pub omit: bool,
     /// A clickable `[copy]` button on this row.
     pub button: Option<CopyButton>,
+    /// What selection copy gives for this row instead of its text: what the
+    /// picture that starts here was made from.
+    pub source: Option<String>,
 }
 
 /// A code block's `[copy]` button: where its label sits in the row, and what
@@ -96,6 +119,26 @@ impl ChatLine {
         }
     }
 
+    /// Row `row` of a picture that stands for nothing that can be copied: a
+    /// page of a PDF file. Blank without `picture`.
+    pub fn page_row(picture: Option<Placed>, row: u16) -> Self {
+        let segment = |placed: Placed| StyledSegment {
+            picture: Some(PictureRow {
+                id: placed.id,
+                row,
+                cols: placed.cols,
+            }),
+            ..StyledSegment::new(String::new(), Style::default())
+        };
+        Self {
+            segments: picture.map(segment).into_iter().collect(),
+            copy: RowCopy {
+                omit: true,
+                ..RowCopy::default()
+            },
+        }
+    }
+
     fn with_copy(mut self, copy: RowCopy) -> Self {
         self.copy = copy;
         self
@@ -137,25 +180,50 @@ pub fn format_chat_markdown_mapped(
     width: usize,
     base_style: Style,
 ) -> (Vec<ChatLine>, Vec<usize>) {
-    format_markdown(text, width, base_style, false)
+    format_markdown(text, width, base_style, false, None)
 }
 
-/// [`format_chat_markdown`] for the agent chat transcript: every closed fenced
-/// code block also gets a header row with a [`CopyButton`] that copies the
-/// block's source exactly — the reliable way to copy a shell command.
+/// [`format_chat_markdown_mapped`], with pictures where `rich` has them.
+pub fn format_chat_markdown_mapped_with(
+    text: &str,
+    width: usize,
+    base_style: Style,
+    rich: Option<&Rich>,
+) -> (Vec<ChatLine>, Vec<usize>) {
+    format_markdown(text, width, base_style, false, rich)
+}
+
+#[cfg(test)]
 pub fn format_chat_markdown_with_copy_buttons(
     text: &str,
     width: usize,
     base_style: Style,
 ) -> Vec<ChatLine> {
-    format_markdown(text, width, base_style, true).0
+    format_chat_markdown_with_copy_buttons_with(text, width, base_style, None)
 }
 
+/// [`format_chat_markdown`] for the agent chat transcript: every closed fenced
+/// code block also gets a header row with a [`CopyButton`] that copies the
+/// block's source exactly — the reliable way to copy a shell command — and
+/// file references outside code blocks (`src/app.rs:42`) become links
+/// ([`link_file_refs`]). With pictures where `rich` has them.
+pub fn format_chat_markdown_with_copy_buttons_with(
+    text: &str,
+    width: usize,
+    base_style: Style,
+    rich: Option<&Rich>,
+) -> Vec<ChatLine> {
+    format_markdown(text, width, base_style, true, rich).0
+}
+
+/// `chat` turns on what only the agent chat transcript gets: code block
+/// `[copy]` buttons and file-reference links. `rich` turns on pictures.
 fn format_markdown(
     text: &str,
     width: usize,
     base_style: Style,
-    copy_buttons: bool,
+    chat: bool,
+    rich: Option<&Rich>,
 ) -> (Vec<ChatLine>, Vec<usize>) {
     let mut output = Vec::new();
     // Expand tabs to 4 spaces to prevent terminal rendering artifacts.
@@ -165,10 +233,17 @@ fn format_markdown(
     // Same line split as `src_lines` (only tabs differ): what a copy button
     // copies comes from here, so tabs survive.
     let raw_lines: Vec<&str> = text.lines().collect();
+    let formulas = rich.map(|rich| rich.formulas(&raw_lines)).unwrap_or_default();
+    let unicode_lines;
+    let src_lines = if rich.is_some_and(|rich| !rich.latex) {
+        unicode_lines = inline_math_as_unicode(&src_lines, &formulas);
+        unicode_lines.iter().map(|line| line.as_ref()).collect()
+    } else {
+        src_lines
+    };
     let mut i = 0;
     let mut in_code_block = false;
 
-    let code_style = Style::default().fg(theme::CODE_GREEN);
     let heading_style = Style::default()
         .fg(theme::TEXT_BRIGHT)
         .add_modifier(Modifier::BOLD);
@@ -205,6 +280,7 @@ fn format_markdown(
                     "  ",
                     width,
                     reasoning_style,
+                    chat,
                 );
             }
             if trimmed.ends_with("</think>") {
@@ -224,6 +300,7 @@ fn format_markdown(
                     "  ",
                     width,
                     reasoning_style,
+                    chat,
                 );
             }
             in_thinking_block = false;
@@ -234,15 +311,43 @@ fn format_markdown(
             if trimmed.is_empty() {
                 output.push(ChatLine::single(String::new(), reasoning_style));
             } else {
-                push_inline_wrapped(&mut output, trimmed, "  ", "  ", width, reasoning_style);
+                push_inline_wrapped(
+                    &mut output,
+                    trimmed,
+                    "  ",
+                    "  ",
+                    width,
+                    reasoning_style,
+                    chat,
+                );
             }
             i += 1;
             continue;
         }
 
+        // Display formulas
+        if let Some(rich) = rich
+            && !in_code_block
+            && let Some(formula) = formulas.get(&i)
+        {
+            let drawn = rich.formula(formula, width);
+            if drawn.is_some() || rich.latex {
+                match drawn {
+                    Some(rows) => output.extend(rows),
+                    None => {
+                        for row in unicode_rows(&formula.source, formula.number) {
+                            push_code_row(&mut output, &row, width);
+                        }
+                    }
+                }
+                i = formula.end + 1;
+                continue;
+            }
+        }
+
         // Code block fences
         if is_fence(trimmed) {
-            if copy_buttons
+            if chat
                 && !in_code_block
                 && let Some(header) = code_block_header(&raw_lines, i, width)
             {
@@ -254,18 +359,26 @@ fn format_markdown(
         }
 
         if in_code_block {
-            let budget = width.saturating_sub(2).max(1);
-            for row in crate::widgets::render_utils::wrap_rows(line, budget) {
-                output.push(
-                    ChatLine::single(format!("  {}", row.text), code_style).with_copy(RowCopy {
-                        skip: 2,
-                        join: row.join,
-                        ..RowCopy::default()
-                    }),
-                );
-            }
+            push_code_row(&mut output, line, width);
             i += 1;
             continue;
+        }
+
+        // An image on a line of its own
+        if let Some(rich) = rich
+            && let Some(target) = lone_image_target(trimmed)
+        {
+            if let Some(rows) = rich.image(trimmed, target, width) {
+                output.extend(rows);
+                i += 1;
+                continue;
+            }
+            if rich.latex {
+                let shown = target.trim_start_matches('<').trim_end_matches('>');
+                push_marker(&mut output, &format!("[image: {shown}]"), width, chat);
+                i += 1;
+                continue;
+            }
         }
 
         // Table detection: current line has |, next line is separator
@@ -281,6 +394,7 @@ fn format_markdown(
                 rows.push(parse_table_cells(src_lines[i].trim()));
                 i += 1;
             }
+            let first_row = output.len();
             let starts = render_table(
                 &rows,
                 width,
@@ -289,6 +403,11 @@ fn format_markdown(
                 table_header_style,
                 &mut output,
             );
+            if chat {
+                // Cells are drawn as plain rows; a reference longer than its
+                // column wraps inside the cell and is linked piece by piece.
+                link_rows(&mut output[first_row..]);
+            }
             // Body row r is source line header + 1 + r (the separator sits
             // between); it keeps its own place. The separator inherits the
             // header's.
@@ -339,6 +458,7 @@ fn format_markdown(
                     "  ",
                     width,
                     heading_style,
+                    chat,
                 );
                 i += 1;
                 continue;
@@ -354,6 +474,7 @@ fn format_markdown(
                 "│ ",
                 width,
                 quote_style,
+                chat,
             );
             i += 1;
             continue;
@@ -370,6 +491,7 @@ fn format_markdown(
                 &format!("{}  ", pad),
                 width,
                 base_style,
+                chat,
             );
             i += 1;
             continue;
@@ -388,6 +510,7 @@ fn format_markdown(
                     &cont_indent,
                     width,
                     base_style,
+                    chat,
                 );
                 i += 1;
                 continue;
@@ -397,19 +520,13 @@ fn format_markdown(
         // Tool call and file proposal markers: [Read ...], [Write ...], [wrote ...], etc.
         // Style with dim color to visually distinguish from regular text
         if trimmed.starts_with('[') && trimmed.ends_with(']') && !trimmed.contains("](") {
-            let marker_style = Style::default().fg(theme::TOOL_DIM);
-            for row in crate::widgets::render_utils::wrap_rows(&format!("  {}", trimmed), width) {
-                output.push(ChatLine::single(row.text, marker_style).with_copy(RowCopy {
-                    join: row.join,
-                    ..RowCopy::default()
-                }));
-            }
+            push_marker(&mut output, trimmed, width, chat);
             i += 1;
             continue;
         }
 
         // Regular text: preserve inline styling (bold/italic/code/links).
-        push_inline_wrapped(&mut output, trimmed, "", "", width, base_style);
+        push_inline_wrapped(&mut output, trimmed, "", "", width, base_style, chat);
         i += 1;
     }
 
@@ -426,6 +543,305 @@ fn format_markdown(
         *entry = reflowed.get(*entry).copied().unwrap_or(lines.len());
     }
     (lines, src_map)
+}
+
+/// A line of a code block.
+fn push_code_row(output: &mut Vec<ChatLine>, line: &str, width: usize) {
+    let code_style = Style::default().fg(theme::CODE_GREEN);
+    let budget = width.saturating_sub(2).max(1);
+    for row in crate::widgets::render_utils::wrap_rows(line, budget) {
+        output.push(
+            ChatLine::single(format!("  {}", row.text), code_style).with_copy(RowCopy {
+                skip: 2,
+                join: row.join,
+                ..RowCopy::default()
+            }),
+        );
+    }
+}
+
+/// A dim `[Read src/app.rs]` row.
+fn push_marker(output: &mut Vec<ChatLine>, marker: &str, width: usize, chat: bool) {
+    let marker_style = Style::default().fg(theme::TOOL_DIM);
+    let first_row = output.len();
+    for row in crate::widgets::render_utils::wrap_rows(&format!("  {marker}"), width) {
+        output.push(ChatLine::single(row.text, marker_style).with_copy(RowCopy {
+            join: row.join,
+            ..RowCopy::default()
+        }));
+    }
+    if chat {
+        // The path is a link.
+        link_rows(&mut output[first_row..]);
+    }
+}
+
+/// The destination of a line that is nothing but one `![alt](target)`.
+fn lone_image_target(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.strip_prefix("![")?;
+    let target = rest[crate::editor::markdown::find_closing(rest, 0, b']')? + 1..]
+        .strip_prefix('(')?
+        .strip_suffix(')')?;
+    // Inside `<…>` anything may stand; else a `)` would end it early.
+    let closed = match target.strip_prefix('<') {
+        Some(inner) => inner.strip_suffix('>').is_some_and(|path| !path.contains(['<', '>'])),
+        None => !target.contains(')'),
+    };
+    (closed && !target.is_empty()).then_some(target)
+}
+
+/// What draws pictures in markdown text, and where it finds them.
+pub struct Rich<'a> {
+    pub pictures: &'a Pictures,
+    /// The folder image paths are relative to.
+    pub base: Option<&'a Path>,
+    /// The text was made from LaTeX.
+    pub latex: bool,
+    /// Its own commands, for its equations.
+    pub macros: &'a str,
+    /// Its `\graphicspath` folders.
+    pub graphics: &'a [String],
+    /// The most rows an image may take.
+    pub image_rows: u16,
+    /// Set when a picture of the text is still being made.
+    pub waiting: Cell<bool>,
+}
+
+impl Rich<'_> {
+    /// The picture for `key`, if it is there.
+    fn picture(&self, key: &Key) -> Option<Placed> {
+        match self.pictures.get(key) {
+            Lookup::Ready(placed) => Some(placed),
+            Lookup::Waiting => {
+                self.waiting.set(true);
+                None
+            }
+            Lookup::Failed(_) => None,
+        }
+    }
+
+    /// The rows of the image `target` names. `source` is its line.
+    fn image(&self, source: &str, target: &str, width: usize) -> Option<Vec<ChatLine>> {
+        use crate::editor::markdown::{MarkdownLinkTarget, classify_markdown_link};
+        let Some(MarkdownLinkTarget::Local { path, fragment: None }) = classify_markdown_link(target)
+        else {
+            return None;
+        };
+        let path = path.to_str()?;
+        let in_folders = self.graphics.iter().map(|folder| format!("{folder}{path}"));
+        let placed = std::iter::once(path.to_string()).chain(in_folders).find_map(|target| {
+            self.picture(&Key::File {
+                target,
+                base: self.base.map(Path::to_path_buf),
+                latex: self.latex,
+                max: (picture_cols(width), self.image_rows),
+            })
+        })?;
+        let href = self.pictures.path_of(placed.id).map(|file| {
+            let file = file.to_string_lossy().replace('%', "%25").replace('#', "%23");
+            format!("<{file}>")
+        });
+        Some(picture_lines(placed, 0, source.to_string(), href))
+    }
+
+    /// The display formulas in `lines`, by their first line.
+    fn formulas(&self, lines: &[&str]) -> HashMap<usize, Formula> {
+        let mut found = HashMap::new();
+        let mut i = 0;
+        while i < lines.len() {
+            let formula = if is_fence(lines[i].trim()) {
+                let Some(end) = (i + 1..lines.len()).find(|&j| is_fence(lines[j].trim())) else {
+                    break;
+                };
+                let formula = self.fenced_formula(lines, i, end);
+                if formula.is_none() {
+                    i = end + 1;
+                    continue;
+                }
+                formula
+            } else if self.latex {
+                None
+            } else {
+                delimited_formula(lines, i)
+            };
+            let start = i;
+            i = formula.as_ref().map_or(i, |formula| formula.end) + 1;
+            if let Some(formula) = formula {
+                found.insert(start, formula);
+            }
+        }
+        found
+    }
+
+    /// The formula in the code block of `lines[start..=end]`, if it is one.
+    fn fenced_formula(&self, lines: &[&str], start: usize, end: usize) -> Option<Formula> {
+        let mut words = lines[start].trim().trim_start_matches(['`', '~']).split_whitespace();
+        let language = if self.latex { MATH_FENCE } else { "math" };
+        if words.next() != Some(language) {
+            return None;
+        }
+        let number = words.next().filter(|_| self.latex).and_then(|n| n.parse().ok());
+        let source = lines[start + 1..end].join("\n");
+        let latex = normalise(&source, number);
+        Some(Formula {
+            end,
+            source,
+            latex,
+            number,
+        })
+    }
+
+    /// The rows of the formula's picture.
+    fn formula(&self, formula: &Formula, width: usize) -> Option<Vec<ChatLine>> {
+        let latex = match self.macros {
+            "" => formula.latex.clone(),
+            macros => format!("{macros}\n{}", formula.latex),
+        };
+        let max_cols = picture_cols(width);
+        let placed = self.picture(&Key::Math { latex, max_cols })?;
+        Some(picture_lines(placed, 2, formula.source.clone(), None))
+    }
+}
+
+/// A display formula in a document.
+struct Formula {
+    /// Its last line.
+    end: usize,
+    /// What the document says, which is what copying it gives.
+    source: String,
+    /// What is typeset.
+    latex: String,
+    number: Option<usize>,
+}
+
+/// The `$$ … $$` or `\[ … \]` that starts at `lines[start]`, if nothing but
+/// punctuation follows it on its last line.
+fn delimited_formula(lines: &[&str], start: usize) -> Option<Formula> {
+    let first = lines[start].trim();
+    let (opening, closing) = [("$$", "$$"), ("\\[", "\\]")]
+        .into_iter()
+        .find(|(opening, _)| first.starts_with(opening))?;
+    let mut inner = String::new();
+    for (end, line) in lines.iter().enumerate().skip(start) {
+        if is_fence(line.trim()) {
+            return None;
+        }
+        let line = if end == start { &first[opening.len()..] } else { line };
+        let Some((last, after)) = line.split_once(closing) else {
+            inner.push_str(line);
+            inner.push('\n');
+            continue;
+        };
+        inner.push_str(last);
+        let after = after.trim();
+        if !after.chars().all(|c| ".,;:".contains(c)) {
+            return None;
+        }
+        return Some(Formula {
+            end,
+            source: lines[start..=end].join("\n"),
+            latex: normalise(&inner, None) + after,
+            number: None,
+        });
+    }
+    None
+}
+
+/// `lines` with the formulas inside their sentences written in Unicode. Code
+/// and the display `formulas` stay as they are.
+fn inline_math_as_unicode<'l>(
+    lines: &[&'l str],
+    formulas: &HashMap<usize, Formula>,
+) -> Vec<Cow<'l, str>> {
+    let mut in_code_block = false;
+    // The line after the last one known to stay.
+    let mut skip_to = 0;
+    lines
+        .iter()
+        .enumerate()
+        .map(|(i, &line)| {
+            if let Some(formula) = formulas.get(&i) {
+                skip_to = formula.end + 1;
+            }
+            if i < skip_to {
+                return Cow::Borrowed(line);
+            }
+            if is_fence(line.trim()) {
+                in_code_block = !in_code_block;
+            }
+            if in_code_block {
+                Cow::Borrowed(line)
+            } else {
+                inline_math(line)
+            }
+        })
+        .collect()
+}
+
+/// `line` with its `\(…\)` and `$…$` formulas in Unicode.
+fn inline_math(line: &str) -> Cow<'_, str> {
+    if !line.contains('$') && !line.contains("\\(") {
+        return Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(c) = rest.chars().next() {
+        let ticks = rest.len() - rest.trim_start_matches('`').len();
+        // Bytes to copy as they are.
+        let plain = if ticks > 0 {
+            let (open, code) = rest.split_at(ticks);
+            code.find(open).map_or(ticks, |len| ticks + len + ticks)
+        } else if let Some((math, _)) =
+            rest.strip_prefix("\\(").and_then(|rest| rest.split_once("\\)"))
+        {
+            out.push_str(&unicode_math(math));
+            rest = &rest[math.len() + 4..];
+            continue;
+        } else if c == '\\' {
+            // `\$` is a dollar sign.
+            1 + rest[1..].chars().next().map_or(0, char::len_utf8)
+        } else if rest.starts_with("$$") {
+            2
+        } else if let Some(math) = rest.strip_prefix('$').and_then(dollar_math) {
+            out.push_str(&unicode_math(math));
+            rest = &rest[math.len() + 2..];
+            continue;
+        } else {
+            c.len_utf8()
+        };
+        let (copied, after) = rest.split_at(plain);
+        out.push_str(copied);
+        rest = after;
+    }
+    Cow::Owned(out)
+}
+
+/// The formula that `rest`, the text after a `$`, starts with. `$5 and $10`
+/// and `$HOME` are none.
+fn dollar_math(rest: &str) -> Option<&str> {
+    let close = rest
+        .match_indices('$')
+        .map(|(i, _)| i)
+        .find(|&i| !rest[..i].ends_with('\\'))?;
+    let (math, after) = (&rest[..close], &rest[close + 1..]);
+    let spaced = |c: Option<char>| c.is_none_or(char::is_whitespace);
+    let refused = spaced(math.chars().next())
+        || spaced(math.chars().next_back())
+        || after.starts_with(|c: char| c.is_ascii_digit())
+        || math.contains('`')
+        || !math.contains(['\\', '^', '_']);
+    (!refused).then_some(math)
+}
+
+/// A formula as one line of text, which markdown then leaves alone.
+fn unicode_math(math: &str) -> String {
+    let text = crate::editor::latex_math::to_unicode(math);
+    text.replace('*', "∗").replace('`', "'")
+}
+
+/// `width` columns as the size of a picture.
+fn picture_cols(width: usize) -> u16 {
+    width.min(usize::from(kitty::MAX_CELLS)) as u16
 }
 
 /// Re-wrap any rendered line that still exceeds `width` display columns.
@@ -447,7 +863,8 @@ fn reflow_overwide_lines(lines: Vec<ChatLine>, width: usize) -> (Vec<ChatLine>, 
     for line in lines {
         index_map.push(out.len());
         let text = line.text();
-        if UnicodeWidthStr::width(text.as_str()) <= width || is_table_rendered_line(&text) {
+        let keep = is_table_rendered_line(&text) || line.segments.iter().any(|s| s.picture.is_some());
+        if keep || UnicodeWidthStr::width(text.as_str()) <= width {
             out.push(line);
             continue;
         }
@@ -585,7 +1002,8 @@ fn is_table_rendered_line(text: &str) -> bool {
 
 /// Word-wrap a markdown text fragment with inline styling preserved, prepending
 /// `first_prefix` to the first wrapped line and `cont_prefix` to subsequent
-/// lines. Prefixes inherit `base_style`.
+/// lines. Prefixes inherit `base_style`. `file_links` links file references
+/// before wrapping, so a reference split over two rows keeps one destination.
 fn push_inline_wrapped(
     output: &mut Vec<ChatLine>,
     text: &str,
@@ -593,8 +1011,12 @@ fn push_inline_wrapped(
     cont_prefix: &str,
     width: usize,
     base_style: Style,
+    file_links: bool,
 ) {
-    let inline = parse_inline_styled(text, base_style);
+    let mut inline = parse_inline_styled(text, base_style);
+    if file_links {
+        inline = link_file_refs(inline);
+    }
 
     // Width budget shrinks by the prefix display width on each wrapped line.
     let first_prefix_w = UnicodeWidthStr::width(first_prefix);
@@ -675,9 +1097,54 @@ fn parse_inline_styled(text: &str, base_style: Style) -> Vec<StyledSegment> {
                 text: seg.text,
                 style,
                 href,
+                picture: None,
             })
         })
         .collect()
+}
+
+/// Split every segment that is not already a link around the file references
+/// in its text ([`find_file_refs`](super::file_refs::find_file_refs)); each
+/// reference keeps its segment's style, underlined, and gets an `href`
+/// (`path` or `path#L<n>`) that the chat follows on click.
+fn link_file_refs(segments: Vec<StyledSegment>) -> Vec<StyledSegment> {
+    let mut out = Vec::with_capacity(segments.len());
+    for seg in segments {
+        let refs = if seg.href.is_none() {
+            super::file_refs::find_file_refs(&seg.text)
+        } else {
+            Vec::new()
+        };
+        if refs.is_empty() {
+            out.push(seg);
+            continue;
+        }
+        let mut at = 0;
+        for found in refs {
+            if found.start > at {
+                out.push(StyledSegment::new(&seg.text[at..found.start], seg.style));
+            }
+            out.push(StyledSegment {
+                text: seg.text[found.start..found.end].to_string(),
+                style: seg.style.add_modifier(Modifier::UNDERLINED),
+                href: Some(found.href),
+                picture: None,
+            });
+            at = found.end;
+        }
+        if at < seg.text.len() {
+            out.push(StyledSegment::new(&seg.text[at..], seg.style));
+        }
+    }
+    out
+}
+
+/// [`link_file_refs`] on rows that are already laid out (tool markers, table
+/// rows).
+fn link_rows(rows: &mut [ChatLine]) {
+    for row in rows {
+        row.segments = link_file_refs(std::mem::take(&mut row.segments));
+    }
 }
 
 /// Word-wrap styled segments into multiple lines, preserving styles.
@@ -785,6 +1252,7 @@ fn coalesce_segments(chars: &[(char, Style, Option<String>)]) -> Vec<StyledSegme
                     text: std::mem::take(&mut current_text),
                     style: current_style,
                     href: current_href,
+                    picture: None,
                 });
                 current_text.push(*ch);
                 current_style = *style;
@@ -796,6 +1264,7 @@ fn coalesce_segments(chars: &[(char, Style, Option<String>)]) -> Vec<StyledSegme
                 text: current_text,
                 style: current_style,
                 href: current_href,
+                picture: None,
             });
         }
     }
@@ -849,6 +1318,79 @@ pub fn render_lines_to_buffer(
                 break;
             }
         }
+    }
+}
+
+/// The rows of a picture, `indent` columns in. Selecting its first row copies
+/// `source`; clicking the picture follows `href`.
+pub fn picture_lines(
+    placed: Placed,
+    indent: usize,
+    source: String,
+    href: Option<String>,
+) -> Vec<ChatLine> {
+    let mut source = Some(source);
+    (0..placed.rows)
+        .map(|row| {
+            let mut segments = Vec::with_capacity(2);
+            if indent > 0 {
+                segments.push(StyledSegment::new(" ".repeat(indent), Style::default()));
+            }
+            segments.push(StyledSegment {
+                text: " ".repeat(usize::from(placed.cols)),
+                style: Style::default(),
+                href: href.clone(),
+                picture: Some(PictureRow {
+                    id: placed.id,
+                    row,
+                    cols: placed.cols,
+                }),
+            });
+            ChatLine {
+                segments,
+                copy: RowCopy {
+                    omit: row > 0,
+                    source: source.take(),
+                    ..RowCopy::default()
+                },
+            }
+        })
+        .collect()
+}
+
+/// Draw the pictures of the rows visible in `area` (same origin as
+/// [`render_lines_to_buffer`]). Always the last thing painted there: a
+/// picture cell's foreground is the picture's id, which any highlight would
+/// change. The terminal keeps the cell's background behind the picture.
+pub fn paint_pictures(
+    lines: &[ChatLine],
+    area: Rect,
+    buf: &mut Buffer,
+    scroll_top: usize,
+    pictures: &Pictures,
+) {
+    let visible = lines.iter().skip(scroll_top);
+    for (y, line) in (area.y..area.bottom()).zip(visible) {
+        paint_row_pictures(&line.segments, area.x.saturating_add(1), y, area, buf, pictures);
+    }
+}
+
+/// [`paint_pictures`] for one row of text starting at `(x, y)`.
+pub fn paint_row_pictures(
+    segments: &[StyledSegment],
+    x: u16,
+    y: u16,
+    area: Rect,
+    buf: &mut Buffer,
+    pictures: &Pictures,
+) {
+    let mut x = x;
+    for seg in segments {
+        if let Some(picture) = seg.picture {
+            pictures.touch(picture.id);
+            kitty::paint_row(buf, area, x, y, picture.id, picture.row, picture.cols);
+        }
+        x = x.saturating_add(UnicodeWidthStr::width(seg.text.as_str()) as u16);
     }
 }
 
@@ -1050,8 +1592,8 @@ pub fn preview_text_pos(lines: &[ChatLine], line: usize, visual_col: usize) -> (
 ///
 /// Gives back the source text, not the layout: a soft-wrapped row is rejoined
 /// to the row above with the whitespace the wrap dropped, screen-only indents
-/// (code block, hanging list indent) are left out, and so are screen-only
-/// rows. Only real line breaks become newlines. Stops at the first row `row`
+/// (code block, hanging list indent) are left out, so are screen-only rows,
+/// and a picture gives what it was made from ([`RowCopy::source`]). Only real line breaks become newlines. Stops at the first row `row`
 /// does not have.
 pub fn selection_copy_text<'a>(
     row: impl Fn(usize) -> Option<(String, Option<&'a RowCopy>)>,
@@ -1094,7 +1636,10 @@ pub fn selection_copy_text<'a>(
         started = true;
 
         if start_c < end_c {
-            result.extend(&chars[start_c..end_c]);
+            match copy.and_then(|c| c.source.as_deref()) {
+                Some(source) => result.push_str(source),
+                None => result.extend(&chars[start_c..end_c]),
+            }
         }
     }
     if result.is_empty() {
@@ -1936,6 +2481,86 @@ mod tests {
             }),
             "wrapped link must keep its href"
         );
+    }
+
+    /// `(text, href)` of every linked run in `lines`, top to bottom.
+    fn linked_runs(lines: &[ChatLine]) -> Vec<(String, String)> {
+        lines
+            .iter()
+            .flat_map(|l| l.segments.iter())
+            .filter_map(|s| Some((s.text.clone(), s.href.clone()?)))
+            .collect()
+    }
+
+    #[test]
+    fn chat_file_refs_become_underlined_links_in_text_and_inline_code() {
+        let lines = format_chat_markdown_with_copy_buttons(
+            "Fixed in `src/app.rs:42` and docs/notes.md.",
+            80,
+            Style::default(),
+        );
+        assert_eq!(
+            linked_runs(&lines),
+            vec![
+                ("src/app.rs:42".to_string(), "src/app.rs#L42".to_string()),
+                ("docs/notes.md".to_string(), "docs/notes.md".to_string()),
+            ]
+        );
+        let code = lines[0]
+            .segments
+            .iter()
+            .find(|s| s.text == "src/app.rs:42")
+            .unwrap();
+        assert_eq!(code.style.fg, Some(theme::CODE_GREEN), "inline code keeps its colour");
+        assert!(code.style.add_modifier.contains(Modifier::UNDERLINED));
+        // "Fixed in " is 9 columns.
+        assert_eq!(href_at(&lines[0], 8), None);
+        assert_eq!(href_at(&lines[0], 9), Some("src/app.rs#L42"));
+    }
+
+    #[test]
+    fn chat_file_ref_split_by_wrapping_keeps_one_destination() {
+        let path = "crates/gaviero-tui/src/panels/chat_markdown.rs:1234";
+        let lines = format_chat_markdown_with_copy_buttons(&format!("- {path}"), 30, Style::default());
+        let pieces = linked_runs(&lines);
+        assert!(pieces.len() >= 2, "the path wraps: {pieces:?}");
+        assert!(
+            pieces
+                .iter()
+                .all(|(_, href)| href == "crates/gaviero-tui/src/panels/chat_markdown.rs#L1234"),
+            "{pieces:?}"
+        );
+        let joined: String = pieces.iter().map(|(text, _)| text.as_str()).collect();
+        assert_eq!(joined, path);
+    }
+
+    #[test]
+    fn chat_file_refs_in_tool_markers_and_tables() {
+        let text = "[Read crates/a/b.rs]\n\n| File | Change |\n|---|---|\n| `src/x.rs` | new |\n";
+        let lines = format_chat_markdown_with_copy_buttons(text, 60, Style::default());
+        assert_eq!(
+            linked_runs(&lines),
+            vec![
+                ("crates/a/b.rs".to_string(), "crates/a/b.rs".to_string()),
+                ("src/x.rs".to_string(), "src/x.rs".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn file_refs_stay_text_in_code_blocks_markdown_links_and_the_preview() {
+        let chat = format_chat_markdown_with_copy_buttons(
+            "```sh\ncat src/app.rs\n```\nsee [the app](src/main.rs#L3)",
+            60,
+            Style::default(),
+        );
+        assert_eq!(
+            linked_runs(&chat),
+            vec![("the app".to_string(), "src/main.rs#L3".to_string())],
+            "code blocks are not linked; a markdown link keeps its own destination"
+        );
+        let preview = format_chat_markdown("Fixed in `src/app.rs:42`.", 60, Style::default());
+        assert!(linked_runs(&preview).is_empty(), "only the chat links bare references");
     }
 
     #[test]

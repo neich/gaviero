@@ -4,6 +4,7 @@ mod event;
 mod keymap;
 mod notify;
 mod panels;
+mod pictures;
 mod platform;
 mod session_host;
 mod setup;
@@ -511,6 +512,11 @@ async fn run(cli: Cli) -> Result<bool> {
     // the terminal before printing the panic message.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // A picture job's panic is caught: that picture fails, nothing else.
+        if pictures::running_job() {
+            tracing::error!("picture job: {info}");
+            return;
+        }
         let _ = restore_terminal();
         default_hook(info);
     }));
@@ -613,6 +619,19 @@ async fn run(cli: Cli) -> Result<bool> {
     let terminal_rx = app.terminal_manager.take_event_rx();
     event_loop.spawn_terminal_bridge(terminal_rx);
 
+    // Before the session is restored: its tabs may be pictures.
+    app.pictures = pictures::Pictures::detect();
+    if app.pictures.on() {
+        let roots: Vec<PathBuf> = app.workspace.roots().iter().map(|p| p.to_path_buf()).collect();
+        let scratch = roots
+            .split_first()
+            .map(|(first, others)| gaviero_core::agent_guard::scratch_folders_for(first, others))
+            .unwrap_or_default();
+        app.pictures.set_allowed(roots.into_iter().chain(scratch).collect());
+        // Pictures a gaviero that crashed left behind.
+        app.pictures.clear_terminal();
+    }
+
     app.restore_session();
     // A restored session may have the side panel open or focused.
     app.enforce_editor_only();
@@ -668,7 +687,7 @@ async fn run(cli: Cli) -> Result<bool> {
             needs_render = true;
         }
         if needs_render {
-            if let Err(e) = terminal.draw(|frame| app.render(frame)) {
+            if let Err(e) = draw_frame(&mut terminal, &mut app) {
                 if platform::hung_up() {
                     break;
                 }
@@ -724,6 +743,14 @@ async fn run(cli: Cli) -> Result<bool> {
             }
         }
 
+        // Pictures the last frame wanted, made off this thread.
+        for job in app.pictures.take_jobs(Instant::now()) {
+            let tx = app.event_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = tx.send(job.run());
+            });
+        }
+
         if app.should_quit {
             break;
         }
@@ -750,12 +777,42 @@ async fn run(cli: Cli) -> Result<bool> {
         return Ok(false);
     }
 
+    // The pictures would stay in the terminal's memory otherwise.
+    app.pictures.clear_terminal();
+    let _ = write_pictures(&mut terminal, &app);
+
     // Explicit call so errors are reported on the happy path (the guard will
     // run it again, but that's harmless — the calls are idempotent).
     restore_terminal().context("restoring terminal")?;
     terminal.show_cursor().context("showing cursor")?;
 
     Ok(app.restart_requested())
+}
+
+/// Draw one frame, sending the pictures that became ready before it.
+pub(crate) fn draw_frame<W: std::io::Write>(
+    terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<W>>,
+    app: &mut App,
+) -> std::io::Result<()> {
+    app.pictures.begin_frame();
+    write_pictures(terminal, app)?;
+    terminal.draw(|frame| app.render(frame))?;
+    Ok(())
+}
+
+/// Write the picture commands that are due to the terminal.
+fn write_pictures<W: std::io::Write>(
+    terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<W>>,
+    app: &App,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let bytes = app.pictures.take_outbox();
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let backend = terminal.backend_mut();
+    backend.write_all(&bytes)?;
+    backend.flush()
 }
 
 /// Session host status title: `gaviero-session:<idle|busy|attention>`

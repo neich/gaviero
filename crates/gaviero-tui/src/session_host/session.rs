@@ -5,6 +5,8 @@ use super::shell::{self, ShellWatch};
 use super::target::Target;
 use super::{CONTROL_ENV, HOST_ENV, HOST_RESTARTS_ENV, HostEvent, encode};
 use crate::panels::terminal::TerminalSelectionState;
+use crate::pictures::PICTURES_ENV;
+use crate::pictures::kitty::Splitter;
 use anyhow::{Context, Result};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::io::{Read, Write};
@@ -213,6 +215,12 @@ pub(crate) struct Session {
     /// the screen, copied when the button comes up, cleared by input, a new
     /// click or a resize. A gaviero session selects for itself.
     pub selection: TerminalSelectionState,
+    /// The picture ids this tab may use (`pictures::kitty::slot_range`):
+    /// `None` for a shell tab, with the host's pictures off, or when no slot
+    /// was free.
+    pub slot: Option<u8>,
+    /// Takes the tab's pictures out of its output; there with a `slot`.
+    splitter: Option<Splitter>,
 }
 
 /// The largest copy taken from a session (OSC 52), decoded.
@@ -230,12 +238,14 @@ fn copied_text(data: &[u8]) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// `gaviero <path>` as a supervised session-host child.
+/// `gaviero <path>` as a supervised session-host child, showing pictures with
+/// the ids of `slot`.
 fn local_command(
     path: &Path,
     launch_state: &Path,
     control: &Path,
     host_restarts: bool,
+    slot: Option<u8>,
 ) -> Result<CommandBuilder> {
     let exe = std::env::current_exe().context("locating the gaviero executable")?;
     let mut cmd = CommandBuilder::new(exe);
@@ -251,6 +261,7 @@ fn local_command(
     }
     cmd.env(HOST_ENV, "1");
     cmd.env(CONTROL_ENV, control);
+    cmd.env(PICTURES_ENV, slot.unwrap_or(0).to_string());
     // The tab logs where its host does (`host_log_dir`).
     cmd.env(crate::LOG_DIR_ENV, super::host_log_dir());
     // The host's own restart file is no business of its tabs.
@@ -263,12 +274,17 @@ fn local_command(
 
 /// The system `ssh` running gaviero on `host` ([`Target::remote_command`]).
 /// None of the session-host variables are set: they would only reach the
-/// local `ssh`, and the remote gaviero gets `GAVIERO_SESSION_HOST` from the
-/// remote command. It supervises itself there, so a remote build update
-/// restarts it on the remote side.
-fn ssh_command(target: &Target, host: &str, gaviero_override: Option<&str>) -> Result<CommandBuilder> {
+/// local `ssh`, and the remote gaviero gets `GAVIERO_SESSION_HOST` and
+/// `GAVIERO_PICTURES` from the remote command. It supervises itself there, so
+/// a remote build update restarts it on the remote side.
+fn ssh_command(
+    target: &Target,
+    host: &str,
+    gaviero_override: Option<&str>,
+    slot: Option<u8>,
+) -> Result<CommandBuilder> {
     let remote = target
-        .remote_command(gaviero_override)
+        .remote_command(gaviero_override, slot.unwrap_or(0))
         .map_err(anyhow::Error::msg)?;
     let mut cmd = CommandBuilder::new(super::target::ssh_program());
     for arg in super::target::ssh_args(host, &remote) {
@@ -279,6 +295,17 @@ fn ssh_command(target: &Target, host: &str, gaviero_override: Option<&str>) -> R
     }
     cmd.env_remove(crate::supervisor::HOST_RESTART_ENV);
     Ok(cmd)
+}
+
+/// A pseudo-terminal of `rows` × `cols` cells of `cell_px` pixels. A gaviero
+/// in it reads its cell size from this, to make pictures that fit.
+fn pty_size(rows: u16, cols: u16, cell_px: (u16, u16)) -> PtySize {
+    PtySize {
+        rows,
+        cols,
+        pixel_width: cols.saturating_mul(cell_px.0),
+        pixel_height: rows.saturating_mul(cell_px.1),
+    }
 }
 
 /// Session `id`'s launch-state file (`supervisor::LAUNCH_STATE_ENV`).
@@ -295,6 +322,8 @@ pub(crate) fn launch_state_path(state_dir: &Path, id: u64) -> PathBuf {
 /// child must not do it itself ([`HOST_RESTARTS_ENV`]).
 /// `gaviero_override`: where gaviero is on an SSH target's machine
 /// (`sshHosts.<host>.gaviero`); ignored for local targets.
+/// `slot`: the session's [`Session::slot`]. `cell_px`: the size of a cell of
+/// the host's terminal in pixels, `(0, 0)` when not known.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn(
     id: u64,
@@ -306,6 +335,8 @@ pub(crate) fn spawn(
     tx: UnboundedSender<HostEvent>,
     host_restarts: bool,
     gaviero_override: Option<&str>,
+    slot: Option<u8>,
+    cell_px: (u16, u16),
 ) -> Result<Session> {
     let rows = rows.max(2);
     let cols = cols.max(10);
@@ -313,8 +344,8 @@ pub(crate) fn spawn(
     let control = state_dir.join(format!("{id}.ctl"));
 
     let cmd = match target {
-        Target::Local(path) => local_command(path, &launch_state, &control, host_restarts)?,
-        Target::Ssh { host, .. } => ssh_command(target, host, gaviero_override)?,
+        Target::Local(path) => local_command(path, &launch_state, &control, host_restarts, slot)?,
+        Target::Ssh { host, .. } => ssh_command(target, host, gaviero_override, slot)?,
         Target::Shell(dir) => shell::command(dir)?,
     };
     // A gaviero session draws its own history; a shell's scrolls off the
@@ -322,12 +353,7 @@ pub(crate) fn spawn(
     let scrollback = if target.is_shell() { shell::scrollback_lines() } else { 0 };
 
     let pair = native_pty_system()
-        .openpty(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
+        .openpty(pty_size(rows, cols, cell_px))
         .map_err(|e| anyhow::anyhow!("{e}"))
         .context("opening a pseudo-terminal")?;
 
@@ -407,6 +433,8 @@ pub(crate) fn spawn(
         focus_sent: None,
         shell: target.is_shell().then(|| ShellWatch::new(Instant::now())),
         selection: TerminalSelectionState::default(),
+        slot,
+        splitter: slot.map(Splitter::new),
     })
 }
 
@@ -497,7 +525,13 @@ impl Session {
     /// Feed child output into the screen, answer its terminal queries, and
     /// update its activity: a gaviero session's from its title, a shell
     /// tab's from its shell integration (taken out of the output first).
-    pub fn feed(&mut self, bytes: &[u8]) {
+    /// Returns the picture commands in the output, for the host's terminal.
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let split = self.splitter.as_mut().map(|splitter| splitter.push(bytes));
+        let (bytes, pictures) = match &split {
+            Some(split) => (split.text.as_slice(), split.pictures.clone()),
+            None => (bytes, Vec::new()),
+        };
         match &mut self.shell {
             Some(watch) => {
                 let clean = watch.filter(bytes, Instant::now());
@@ -522,6 +556,7 @@ impl Session {
         {
             super::clipboard::set_text(&text);
         }
+        pictures
     }
 
     /// A shell tab's activity and work, now: its "waits for the user" guess
@@ -550,15 +585,11 @@ impl Session {
         self.parser.callbacks_mut().reported_path.take()
     }
 
-    pub fn resize(&mut self, rows: u16, cols: u16) {
+    /// `cell_px` as for [`spawn`].
+    pub fn resize(&mut self, rows: u16, cols: u16, cell_px: (u16, u16)) {
         let rows = rows.max(2);
         let cols = cols.max(10);
-        let _ = self.master.resize(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        });
+        let _ = self.master.resize(pty_size(rows, cols, cell_px));
         self.parser.screen_mut().set_size(rows, cols);
         // The text moves under it: a selection would no longer mark it.
         self.selection.clear();

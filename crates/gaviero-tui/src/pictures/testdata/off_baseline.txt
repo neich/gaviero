@@ -1,0 +1,420 @@
+== markdown preview, width 40, map [0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 18, 19, 19, 20, 21, 22, 24, 25, 25, 28, 29, 31, 32, 33, 34, 35, 36, 37, 38, 38, 39, 39, 40]
+  "█ " Style::new().fg(Color::Rgb(215, 218, 224)).bold() None
+  "Reading list" Style::new().fg(Color::Rgb(215, 218, 224)).bold() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "Inline $x_i$ and \\(a\\), but it costs $5" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "and $10, and " Style::new() None
+  "$HOME" Style::new().fg(Color::Rgb(152, 195, 121)) None
+  " is a path." Style::new() None
+  copy skip=0 join=Some(" ") omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "$$x^2$$" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "$$" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "\\sum_{i=0}^{n} x_i" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "= \\frac{a}{b}" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "$$" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "\\[ E = mc^2 \\]" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "\\[" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "\\alpha + \\beta" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "\\]" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "  \\int_0^1 f(x)\\,dx" Style::new().fg(Color::Rgb(152, 195, 121)) None
+  copy skip=2 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "!" Style::new() None
+  "plot" Style::new().fg(Color::Rgb(97, 175, 239)).underlined() Some("img.png")
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "A plot !" Style::new() None
+  "plot" Style::new().fg(Color::Rgb(97, 175, 239)).underlined() Some("img.png")
+  " inside a sentence, see" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "src/app.rs:42" Style::new().fg(Color::Rgb(152, 195, 121)) None
+  "." Style::new() None
+  copy skip=0 join=Some(" ") omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "┌──────┬───────┐" Style::new().fg(Color::Rgb(75, 82, 99)) None
+  copy skip=0 join=None omit=false button=None
+  "│ name │ value │" Style::new().fg(Color::Rgb(215, 218, 224)).bold() None
+  copy skip=0 join=None omit=false button=None
+  "├──────┼───────┤" Style::new().fg(Color::Rgb(75, 82, 99)) None
+  copy skip=0 join=None omit=false button=None
+  "│ $a$  │ 1     │" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "│ b    │ 2     │" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "└──────┴───────┘" Style::new().fg(Color::Rgb(75, 82, 99)) None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "• " Style::new() None
+  "first item" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "• " Style::new() None
+  "second item with $y^2$" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "  • " Style::new() None
+  "nested item" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "1. " Style::new() None
+  "one" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "2. " Style::new() None
+  "two" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "  echo \"$HOME\" $x_i$" Style::new().fg(Color::Rgb(152, 195, 121)) None
+  copy skip=2 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "The end." Style::new() None
+  copy skip=0 join=None omit=false button=None
+== chat reply, width 40
+  "█ " Style::new().fg(Color::Rgb(215, 218, 224)).bold() None
+  "Reading list" Style::new().fg(Color::Rgb(215, 218, 224)).bold() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "Inline $x_i$ and \\(a\\), but it costs $5" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "and $10, and " Style::new() None
+  "$HOME" Style::new().fg(Color::Rgb(152, 195, 121)) None
+  " is a path." Style::new() None
+  copy skip=0 join=Some(" ") omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "$$x^2$$" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "$$" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "\\sum_{i=0}^{n} x_i" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "= \\frac{a}{b}" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "$$" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "\\[ E = mc^2 \\]" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "\\[" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "\\alpha + \\beta" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "\\]" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "  math " Style::new().fg(Color::Rgb(127, 132, 142)) None
+  "────────────────────────── " Style::new().fg(Color::Rgb(75, 82, 99)) None
+  "[copy]" Style::new().fg(Color::Rgb(97, 175, 239)).bold() None
+  copy skip=0 join=None omit=true button=Some(CopyButton { start: 34, len: 6, text: "\\int_0^1 f(x)\\,dx" })
+  "  \\int_0^1 f(x)\\,dx" Style::new().fg(Color::Rgb(152, 195, 121)) None
+  copy skip=2 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "!" Style::new() None
+  "plot" Style::new().fg(Color::Rgb(97, 175, 239)).underlined() Some("img.png")
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "A plot !" Style::new() None
+  "plot" Style::new().fg(Color::Rgb(97, 175, 239)).underlined() Some("img.png")
+  " inside a sentence, see" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "src/app.rs:42" Style::new().fg(Color::Rgb(152, 195, 121)).underlined() Some("src/app.rs#L42")
+  "." Style::new() None
+  copy skip=0 join=Some(" ") omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "┌──────┬───────┐" Style::new().fg(Color::Rgb(75, 82, 99)) None
+  copy skip=0 join=None omit=false button=None
+  "│ name │ value │" Style::new().fg(Color::Rgb(215, 218, 224)).bold() None
+  copy skip=0 join=None omit=false button=None
+  "├──────┼───────┤" Style::new().fg(Color::Rgb(75, 82, 99)) None
+  copy skip=0 join=None omit=false button=None
+  "│ $a$  │ 1     │" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "│ b    │ 2     │" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "└──────┴───────┘" Style::new().fg(Color::Rgb(75, 82, 99)) None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "• " Style::new() None
+  "first item" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "• " Style::new() None
+  "second item with $y^2$" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "  • " Style::new() None
+  "nested item" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "1. " Style::new() None
+  "one" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "2. " Style::new() None
+  "two" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "  sh " Style::new().fg(Color::Rgb(127, 132, 142)) None
+  "──────────────────────────── " Style::new().fg(Color::Rgb(75, 82, 99)) None
+  "[copy]" Style::new().fg(Color::Rgb(97, 175, 239)).bold() None
+  copy skip=0 join=None omit=true button=Some(CopyButton { start: 34, len: 6, text: "echo \"$HOME\" $x_i$" })
+  "  echo \"$HOME\" $x_i$" Style::new().fg(Color::Rgb(152, 195, 121)) None
+  copy skip=2 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "The end." Style::new() None
+  copy skip=0 join=None omit=false button=None
+== latex preview, width 40, map [0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 5, 5, 6, 6, 7, 8, 8, 9, 10, 11, 12, 13, 13, 13, 14, 15, 15, 16, 16, 17, 18, 19, 19, 20, 21, 21]
+  "A paper" Style::new().fg(Color::Rgb(229, 192, 123)).bold() None
+  copy skip=0 join=None omit=false button=None
+  "█ " Style::new().fg(Color::Rgb(215, 218, 224)).bold() None
+  "1 Introduction" Style::new().fg(Color::Rgb(215, 218, 224)).bold() None
+  copy skip=0 join=None omit=false button=None
+  "Inline x ∈ \\R as in Section 1 and (1)." Style::new() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "  f(x) = ∑ᵢ₌₀ⁿ xᵢ   (1)" Style::new().fg(Color::Rgb(152, 195, 121)) None
+  copy skip=2 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "  a = b + c" Style::new().fg(Color::Rgb(152, 195, 121)) None
+  copy skip=2 join=None omit=false button=None
+  "  d = e" Style::new().fg(Color::Rgb(152, 195, 121)) None
+  copy skip=2 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "  E = mc²" Style::new().fg(Color::Rgb(152, 195, 121)) None
+  copy skip=2 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "  [image: loose]" Style::new().fg(Color::Rgb(127, 132, 142)) None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "  [image: plot]" Style::new().fg(Color::Rgb(127, 132, 142)) None
+  copy skip=0 join=None omit=false button=None
+  "Figure 1: A plot" Style::new().fg(Color::Rgb(198, 120, 221)).italic() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "• " Style::new() None
+  "one" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "• " Style::new() None
+  "two, with" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "  y = z" Style::new().fg(Color::Rgb(152, 195, 121)) None
+  copy skip=2 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "Some text with [image: icon] inside." Style::new() None
+  copy skip=0 join=None omit=false button=None
+== markdown preview, width 100, map [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 17, 18, 18, 19, 20, 21, 22, 23, 23, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 36, 37, 37, 38]
+  "█ " Style::new().fg(Color::Rgb(215, 218, 224)).bold() None
+  "Reading list" Style::new().fg(Color::Rgb(215, 218, 224)).bold() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "Inline $x_i$ and \\(a\\), but it costs $5 and $10, and " Style::new() None
+  "$HOME" Style::new().fg(Color::Rgb(152, 195, 121)) None
+  " is a path." Style::new() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "$$x^2$$" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "$$" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "\\sum_{i=0}^{n} x_i" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "= \\frac{a}{b}" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "$$" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "\\[ E = mc^2 \\]" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "\\[" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "\\alpha + \\beta" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "\\]" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "  \\int_0^1 f(x)\\,dx" Style::new().fg(Color::Rgb(152, 195, 121)) None
+  copy skip=2 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "!" Style::new() None
+  "plot" Style::new().fg(Color::Rgb(97, 175, 239)).underlined() Some("img.png")
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "A plot !" Style::new() None
+  "plot" Style::new().fg(Color::Rgb(97, 175, 239)).underlined() Some("img.png")
+  " inside a sentence, see " Style::new() None
+  "src/app.rs:42" Style::new().fg(Color::Rgb(152, 195, 121)) None
+  "." Style::new() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "┌──────┬───────┐" Style::new().fg(Color::Rgb(75, 82, 99)) None
+  copy skip=0 join=None omit=false button=None
+  "│ name │ value │" Style::new().fg(Color::Rgb(215, 218, 224)).bold() None
+  copy skip=0 join=None omit=false button=None
+  "├──────┼───────┤" Style::new().fg(Color::Rgb(75, 82, 99)) None
+  copy skip=0 join=None omit=false button=None
+  "│ $a$  │ 1     │" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "│ b    │ 2     │" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "└──────┴───────┘" Style::new().fg(Color::Rgb(75, 82, 99)) None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "• " Style::new() None
+  "first item" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "• " Style::new() None
+  "second item with $y^2$" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "  • " Style::new() None
+  "nested item" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "1. " Style::new() None
+  "one" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "2. " Style::new() None
+  "two" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "  echo \"$HOME\" $x_i$" Style::new().fg(Color::Rgb(152, 195, 121)) None
+  copy skip=2 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "The end." Style::new() None
+  copy skip=0 join=None omit=false button=None
+== chat reply, width 100
+  "█ " Style::new().fg(Color::Rgb(215, 218, 224)).bold() None
+  "Reading list" Style::new().fg(Color::Rgb(215, 218, 224)).bold() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "Inline $x_i$ and \\(a\\), but it costs $5 and $10, and " Style::new() None
+  "$HOME" Style::new().fg(Color::Rgb(152, 195, 121)) None
+  " is a path." Style::new() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "$$x^2$$" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "$$" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "\\sum_{i=0}^{n} x_i" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "= \\frac{a}{b}" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "$$" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "\\[ E = mc^2 \\]" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "\\[" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "\\alpha + \\beta" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "\\]" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "  math " Style::new().fg(Color::Rgb(127, 132, 142)) None
+  "────────────────────────────────────────────────────────────────────────────────────── " Style::new().fg(Color::Rgb(75, 82, 99)) None
+  "[copy]" Style::new().fg(Color::Rgb(97, 175, 239)).bold() None
+  copy skip=0 join=None omit=true button=Some(CopyButton { start: 94, len: 6, text: "\\int_0^1 f(x)\\,dx" })
+  "  \\int_0^1 f(x)\\,dx" Style::new().fg(Color::Rgb(152, 195, 121)) None
+  copy skip=2 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "!" Style::new() None
+  "plot" Style::new().fg(Color::Rgb(97, 175, 239)).underlined() Some("img.png")
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "A plot !" Style::new() None
+  "plot" Style::new().fg(Color::Rgb(97, 175, 239)).underlined() Some("img.png")
+  " inside a sentence, see " Style::new() None
+  "src/app.rs:42" Style::new().fg(Color::Rgb(152, 195, 121)).underlined() Some("src/app.rs#L42")
+  "." Style::new() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "┌──────┬───────┐" Style::new().fg(Color::Rgb(75, 82, 99)) None
+  copy skip=0 join=None omit=false button=None
+  "│ name │ value │" Style::new().fg(Color::Rgb(215, 218, 224)).bold() None
+  copy skip=0 join=None omit=false button=None
+  "├──────┼───────┤" Style::new().fg(Color::Rgb(75, 82, 99)) None
+  copy skip=0 join=None omit=false button=None
+  "│ $a$  │ 1     │" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "│ b    │ 2     │" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "└──────┴───────┘" Style::new().fg(Color::Rgb(75, 82, 99)) None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "• " Style::new() None
+  "first item" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "• " Style::new() None
+  "second item with $y^2$" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "  • " Style::new() None
+  "nested item" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "1. " Style::new() None
+  "one" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "2. " Style::new() None
+  "two" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "  sh " Style::new().fg(Color::Rgb(127, 132, 142)) None
+  "──────────────────────────────────────────────────────────────────────────────────────── " Style::new().fg(Color::Rgb(75, 82, 99)) None
+  "[copy]" Style::new().fg(Color::Rgb(97, 175, 239)).bold() None
+  copy skip=0 join=None omit=true button=Some(CopyButton { start: 94, len: 6, text: "echo \"$HOME\" $x_i$" })
+  "  echo \"$HOME\" $x_i$" Style::new().fg(Color::Rgb(152, 195, 121)) None
+  copy skip=2 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "The end." Style::new() None
+  copy skip=0 join=None omit=false button=None
+== latex preview, width 100, map [0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 5, 5, 6, 6, 7, 8, 8, 9, 10, 11, 12, 13, 13, 13, 14, 15, 15, 16, 16, 17, 18, 19, 19, 20, 21, 21]
+  "A paper" Style::new().fg(Color::Rgb(229, 192, 123)).bold() None
+  copy skip=0 join=None omit=false button=None
+  "█ " Style::new().fg(Color::Rgb(215, 218, 224)).bold() None
+  "1 Introduction" Style::new().fg(Color::Rgb(215, 218, 224)).bold() None
+  copy skip=0 join=None omit=false button=None
+  "Inline x ∈ \\R as in Section 1 and (1)." Style::new() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "  f(x) = ∑ᵢ₌₀ⁿ xᵢ   (1)" Style::new().fg(Color::Rgb(152, 195, 121)) None
+  copy skip=2 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "  a = b + c" Style::new().fg(Color::Rgb(152, 195, 121)) None
+  copy skip=2 join=None omit=false button=None
+  "  d = e" Style::new().fg(Color::Rgb(152, 195, 121)) None
+  copy skip=2 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "  E = mc²" Style::new().fg(Color::Rgb(152, 195, 121)) None
+  copy skip=2 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "  [image: loose]" Style::new().fg(Color::Rgb(127, 132, 142)) None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "  [image: plot]" Style::new().fg(Color::Rgb(127, 132, 142)) None
+  copy skip=0 join=None omit=false button=None
+  "Figure 1: A plot" Style::new().fg(Color::Rgb(198, 120, 221)).italic() None
+  copy skip=0 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "• " Style::new() None
+  "one" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "• " Style::new() None
+  "two, with" Style::new() None
+  copy skip=0 join=None omit=false button=None
+  "  y = z" Style::new().fg(Color::Rgb(152, 195, 121)) None
+  copy skip=2 join=None omit=false button=None
+  copy skip=0 join=None omit=false button=None
+  "Some text with [image: icon] inside." Style::new() None
+  copy skip=0 join=None omit=false button=None
