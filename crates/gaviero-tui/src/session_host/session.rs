@@ -200,8 +200,15 @@ pub(crate) struct Session {
     /// [`HostEvent::Relaunch`] is on its way.
     pub restart_pending: bool,
     /// An SSH tab whose connection was lost (`ssh` exited with 255): kept
-    /// with its last screen until the user reconnects (Enter) or closes it.
+    /// with its last screen until it reconnects — by itself at
+    /// [`Self::reconnect_at`], or at once on Enter — or the user closes it.
     pub disconnected: bool,
+    /// While [`Self::disconnected`]: when the host tries to connect again by
+    /// itself (`Host::auto_reconnect`).
+    pub reconnect_at: Option<Instant>,
+    /// This child was started by an automatic reconnect, so losing it again
+    /// means the host is still unreachable.
+    pub auto_reconnected: bool,
     /// The child has reported its folder (OSC 7), which gaviero does right
     /// before its event loop: from then on it reads focus reports as such.
     pub focus_ready: bool,
@@ -429,6 +436,8 @@ pub(crate) fn spawn(
         shell_done_unseen: false,
         restart_pending: false,
         disconnected: false,
+        reconnect_at: None,
+        auto_reconnected: false,
         focus_ready: false,
         focus_sent: None,
         shell: target.is_shell().then(|| ShellWatch::new(Instant::now())),

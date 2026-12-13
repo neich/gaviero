@@ -184,16 +184,13 @@ pub(crate) fn draw(host: &Host, frame: &mut Frame) {
             draw_history_mark(scrolled, body, frame.buffer_mut());
         } else if session.disconnected {
             let host_name = session.target.host().unwrap_or_default();
-            draw_confirm(
-                " Disconnected ",
-                &[
-                    format!("Connection to {host_name} lost."),
-                    String::new(),
-                    "Enter reconnect · Alt+Q close".to_string(),
-                ],
-                area,
-                frame.buffer_mut(),
-            );
+            let mut lines = vec![format!("Connection to {host_name} lost."), String::new()];
+            if let Some(at) = session.reconnect_at {
+                let left = at.saturating_duration_since(std::time::Instant::now());
+                lines.push(format!("Next try in {}.", countdown(left)));
+            }
+            lines.push("Enter reconnect now · Alt+Q close".to_string());
+            draw_confirm(" Disconnected ", &lines, area, frame.buffer_mut());
         } else if !host.modal_open() && !screen.hide_cursor() {
             let (row, col) = screen.cursor_position();
             if row < body.height && col < body.width {
@@ -296,6 +293,13 @@ fn draw_history_mark(lines: usize, body: Rect, buf: &mut Buffer) {
     buf.set_stringn(body.x + body.width - width, body.y, &text, width as usize, style);
 }
 
+/// A wait as `M:SS`, seconds rounded up (a wait of 1 ms reads `0:01`, so
+/// `0:00` only once it is over).
+pub(crate) fn countdown(left: std::time::Duration) -> String {
+    let secs = left.as_millis().div_ceil(1000);
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
 /// A message or question right-aligned on the tab bar row.
 fn draw_notice(text: &str, bar: Rect, buf: &mut Buffer) {
     use unicode_width::UnicodeWidthStr;
@@ -312,6 +316,16 @@ fn draw_notice(text: &str, bar: Rect, buf: &mut Buffer) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn countdown_reads_minutes_and_seconds_rounded_up() {
+        use std::time::Duration;
+        assert_eq!(countdown(Duration::ZERO), "0:00");
+        assert_eq!(countdown(Duration::from_millis(1)), "0:01");
+        assert_eq!(countdown(Duration::from_secs(65)), "1:05");
+        assert_eq!(countdown(Duration::from_millis(299_200)), "5:00");
+        assert_eq!(countdown(Duration::from_secs(300)), "5:00");
+    }
 
     #[test]
     fn wide_characters_take_two_columns() {
