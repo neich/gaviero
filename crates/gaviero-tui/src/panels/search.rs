@@ -1,4 +1,7 @@
+use std::collections::{HashSet, VecDeque};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use crate::theme;
 use crate::widgets::scroll_state::ScrollState;
@@ -324,29 +327,24 @@ impl SearchPanelState {
         }
     }
 
-    /// The workspace files whose path ends with `suffix`, whole components
-    /// only (`mod.rs` is not the end of `x_mod.rs`), sorted by path. Leaves
-    /// the panel's own query and results alone.
-    pub fn files_ending_with(
+    /// The workspace files called `name`, sorted by path. Leaves the panel's
+    /// own query and results alone.
+    pub fn files_named(
         &mut self,
-        suffix: &Path,
+        name: &OsStr,
         roots: &[&Path],
         excludes: &[String],
     ) -> Vec<SearchResult> {
-        // The empty path ends every path.
-        if suffix.file_name().is_none() {
-            return Vec::new();
-        }
         self.ensure_file_index(roots, excludes);
         let Some(index) = &self.file_index else {
             return Vec::new();
         };
         // Workspace folders may be nested, which lists a file twice.
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         let mut hits: Vec<SearchResult> = index
             .files
             .iter()
-            .filter(|f| f.abs.ends_with(suffix) && seen.insert(f.abs.as_path()))
+            .filter(|f| f.abs.file_name() == Some(name) && seen.insert(f.abs.as_path()))
             .map(file_name_hit)
             .collect();
         hits.sort_by(|a, b| a.path.cmp(&b.path));
@@ -675,6 +673,78 @@ impl SearchPanelState {
     }
 }
 
+/// Every file called `name` under `folders`, those in the hidden and gitignored
+/// folders the panel's file list leaves out included; the files nearest to
+/// `folders` come first. Symlinked folders are not followed, so none is walked
+/// in a circle. The second value is false when `deadline` cut the walk short.
+pub fn find_files_named(
+    name: &OsStr,
+    folders: Vec<PathBuf>,
+    roots: &[&Path],
+    deadline: Instant,
+) -> (Vec<SearchResult>, bool) {
+    let mut hits = Vec::new();
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::from(folders);
+    while let Some(dir) = queue.pop_front() {
+        // The folders may hold each other.
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        if Instant::now() >= deadline {
+            return (hits, false);
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let found = entry.file_name();
+            if file_type.is_dir() {
+                let skip = found
+                    .to_str()
+                    .is_some_and(|found| crate::event::ALWAYS_SKIP_COMPONENTS.contains(&found));
+                if !skip {
+                    queue.push_back(entry.path());
+                }
+            } else if found == name && entry.path().is_file() {
+                let abs_path = entry.path();
+                hits.push(SearchResult {
+                    path: display_path(&abs_path, roots),
+                    abs_path,
+                    line_number: 0,
+                    line_text: String::new(),
+                });
+            }
+        }
+    }
+    (hits, true)
+}
+
+/// The working directory of the git repository `root` is a folder of, when it
+/// is not the whole of it.
+pub fn enclosing_repo(root: &Path) -> Option<PathBuf> {
+    let git = RootGit::open(root)?;
+    (!git.prefix.is_empty()).then(|| git.repo.workdir().map(Path::to_path_buf))?
+}
+
+/// `abs` as the panel shows a file: relative to the workspace folder holding
+/// it, after that folder's name when there are several. A file in none of them
+/// keeps its whole path.
+fn display_path(abs: &Path, roots: &[&Path]) -> PathBuf {
+    for root in roots {
+        if let Ok(rel) = abs.strip_prefix(root) {
+            return match root.file_name() {
+                Some(label) if roots.len() > 1 => Path::new(label).join(rel),
+                _ => rel.to_path_buf(),
+            };
+        }
+    }
+    abs.to_path_buf()
+}
+
 fn file_name_hit(file: &IndexedFile) -> SearchResult {
     SearchResult {
         path: file.display.clone(),
@@ -941,23 +1011,27 @@ mod tests {
         assert!(panel.scope.is_none());
     }
 
-    #[test]
-    fn files_ending_with_matches_whole_components_and_leaves_the_search_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        for rel in ["b/mod.rs", "a/mod.rs", "a/x_mod.rs", "mod.rs"] {
+    fn file_tree(root: &Path, files: &[&str]) {
+        for rel in files {
             let path = root.join(rel);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, "").unwrap();
         }
+    }
+
+    #[test]
+    fn files_named_matches_the_whole_name_and_leaves_the_search_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        file_tree(root, &["b/mod.rs", "a/mod.rs", "a/x_mod.rs", "mod.rs"]);
         let mut panel = SearchPanelState::new();
         panel.mode = SearchMode::FileName;
         panel.search("x_mod", &[root], &[]);
 
-        let mut found = |suffix: &str| -> Vec<PathBuf> {
+        let mut found = |name: &str| -> Vec<PathBuf> {
             // The second root is inside the first: no file is listed twice.
             panel
-                .files_ending_with(Path::new(suffix), &[root, &root.join("a")], &[])
+                .files_named(OsStr::new(name), &[root, &root.join("a")], &[])
                 .into_iter()
                 .map(|hit| hit.abs_path)
                 .collect()
@@ -965,12 +1039,43 @@ mod tests {
         let mut all = found("mod.rs");
         all.sort();
         assert_eq!(all, [root.join("a/mod.rs"), root.join("b/mod.rs"), root.join("mod.rs")]);
-        assert_eq!(found("a/mod.rs"), [root.join("a/mod.rs")]);
         assert!(found("od.rs").is_empty());
-        assert!(found("").is_empty());
 
         assert_eq!(panel.query, "x_mod");
         assert_eq!(panel.results.len(), 1);
+    }
+
+    #[test]
+    fn find_files_named_looks_everywhere_but_in_build_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        file_tree(root, &["a/b/x.md", ".hidden/x.md", "target/x.md", ".git/x.md", "a/y.md"]);
+        let far = std::time::Duration::from_secs(60);
+        let folders = || vec![root.join("a"), root.to_path_buf()];
+        let name = OsStr::new("x.md");
+
+        let (hits, all) =
+            find_files_named(name, folders(), &[&root.join("a")], Instant::now() + far);
+        assert!(all);
+        let mut shown: Vec<_> = hits.into_iter().map(|hit| hit.path).collect();
+        shown.sort();
+        // Under the workspace folder a path is relative to it.
+        let mut want = vec![PathBuf::from("b/x.md"), root.join(".hidden/x.md")];
+        want.sort();
+        assert_eq!(shown, want);
+
+        let (hits, all) = find_files_named(name, folders(), &[root], Instant::now());
+        assert!(hits.is_empty());
+        assert!(!all, "out of time");
+    }
+
+    #[test]
+    fn display_path_names_the_folder_only_when_there_are_several() {
+        let (a, b) = (Path::new("/w/a"), Path::new("/w/b"));
+        let file = Path::new("/w/b/src/x.rs");
+        assert_eq!(display_path(file, &[b]), Path::new("src/x.rs"));
+        assert_eq!(display_path(file, &[a, b]), Path::new("b/src/x.rs"));
+        assert_eq!(display_path(file, &[a]), file);
     }
 
     #[test]

@@ -609,43 +609,80 @@ pub(super) fn follow_chat_link(app: &mut App, href: &str) {
     }
 }
 
-/// Open the file an agent named, however little of its path it wrote. When
-/// several files fit, the one the conversation also names by a longer path is
-/// meant; when that is none or more than one, the user picks.
+/// How long a click may look for a file the workspace's file list lacks.
+const CHAT_FILE_SEARCH: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Open the file an agent named. A path that exists as written — from the
+/// first workspace folder, the agents' working directory, or else another one
+/// — is that file. Any other is searched for: one file found opens, several
+/// are listed for the user to pick from.
 fn follow_chat_file(app: &mut App, path: &Path, fragment: Option<String>) {
     use super::nav::{Location, LocationPicker, LocationTarget};
 
-    let hits = chat_file_hits(app, path);
-    match hits.as_slice() {
-        [] => {
-            app.status_message = Some((
-                format!("Link target not found: {}", path.display()),
-                std::time::Instant::now(),
-            ));
-            return;
+    // The line in `[app.rs](src/app.rs:42)`.
+    let written = path.to_str().and_then(crate::panels::file_refs::split_line_suffix);
+    let (path, fragment) = match written {
+        Some((file, Some(line))) if fragment.is_none() => {
+            (Path::new(file), Some(format!("L{line}")))
         }
-        [only] => {
-            open_chat_file(app, &only.abs_path, fragment.as_deref());
-            return;
-        }
-        _ => {}
+        _ => (path, fragment),
+    };
+
+    let as_written = {
+        let roots = app.workspace.roots();
+        let first = roots.first().copied();
+        crate::editor::markdown::resolve_local_markdown_path(path, first, &roots)
+    };
+    let as_written = as_written.exists().then_some(as_written);
+    let lone_name = path.parent() == Some(Path::new(""));
+    if let Some(file) = &as_written
+        && !lone_name
+    {
+        open_chat_file(app, file, fragment.as_deref());
+        return;
     }
 
-    let named = hits_named_in_chat(app, path, &hits);
-    let (mut hits, rest): (Vec<_>, Vec<_>) =
-        hits.into_iter().partition(|hit| named.contains(&hit.abs_path));
-    if let [only] = hits.as_slice() {
-        if open_chat_file(app, &only.abs_path, fragment.as_deref()) {
-            // Not the only file it could have been: say which one it is.
-            app.status_message = Some((
-                format!("Opened {}", only.path.display()),
-                std::time::Instant::now(),
-            ));
+    let ChatFiles { mut files, shared, all } = find_chat_files(app, path, as_written.as_deref());
+    let whole_path = shared == shared_tail(path, path);
+    let named = files_named_in_chat(app, &files, shared);
+    let opens = match &as_written {
+        // A lone name is also the whole path of the file at the top, which it
+        // means unless the conversation talks about another one.
+        Some(top) if named.iter().all(|file| file == top) => {
+            files.iter().find(|hit| hit.abs_path == *top)
+        }
+        _ if all && files.len() == 1 => files.first(),
+        _ => None,
+    };
+    if let Some(hit) = opens {
+        // Say which file it is when another could have been meant.
+        let message = match (whole_path, files.len()) {
+            (true, 1) => None,
+            (true, _) => Some(format!("Opened {}", hit.path.display())),
+            (false, _) => Some(format!("No {}: opened {}", path.display(), hit.path.display())),
+        };
+        if open_chat_file(app, &hit.abs_path, fragment.as_deref())
+            && let Some(message) = message
+        {
+            app.status_message = Some((message, std::time::Instant::now()));
         }
         return;
     }
-    hits.extend(rest);
-    let items = hits
+
+    let found = !files.is_empty();
+    if !found || !all {
+        let what = if found { "There may be more files" } else { "Link target not found" };
+        let why = if all { "" } else { " (the search took too long)" };
+        app.status_message = Some((
+            format!("{what}: {}{why}", path.display()),
+            std::time::Instant::now(),
+        ));
+    }
+    if !found {
+        return;
+    }
+    files.sort_by_key(|hit| !named.contains(&hit.abs_path));
+    let items = files
         .into_iter()
         .map(|hit| Location {
             label: hit.path.display().to_string(),
@@ -653,72 +690,109 @@ fn follow_chat_file(app: &mut App, path: &Path, fragment: Option<String>) {
             target: LocationTarget::FileLink { fragment: fragment.clone() },
         })
         .collect();
-    app.location_picker = Some(LocationPicker {
-        title: format!("FILES — {}", path.display()),
-        items,
-        selected: 0,
-    });
-}
-
-/// The files `path`, as an agent wrote it, can mean. With a folder in it, a
-/// path that exists as written — from the first workspace folder, the agents'
-/// working directory, or else another one — means that file alone. Otherwise,
-/// and for a lone file name, it is every workspace file whose path ends so.
-fn chat_file_hits(app: &mut App, path: &Path) -> Vec<crate::panels::search::SearchResult> {
-    let roots = app.workspace.roots();
-    let abs_path = crate::editor::markdown::resolve_local_markdown_path(
-        path,
-        roots.first().copied(),
-        &roots,
-    );
-    let as_written = abs_path.exists().then(|| crate::panels::search::SearchResult {
-        path: path.to_path_buf(),
-        abs_path,
-        line_number: 0,
-        line_text: String::new(),
-    });
-    let lone_name = path.parent() == Some(Path::new(""));
-    let mut hits = if path.is_absolute() || (as_written.is_some() && !lone_name) {
-        Vec::new()
+    let title = if whole_path {
+        format!("FILES — {}", path.display())
     } else {
-        let excludes = &app.file_tree.exclude_patterns;
-        app.search_panel.files_ending_with(&without_leading_dots(path), &roots, excludes)
+        format!("NO {} — CLOSEST FILES", path.display())
     };
-    if let Some(as_written) = as_written
-        && !hits.iter().any(|hit| hit.abs_path == as_written.abs_path)
-    {
-        hits.insert(0, as_written);
-    }
-    hits
+    app.location_picker = Some(LocationPicker { title, items, selected: 0 });
 }
 
-/// Which of `hits` — the files `path` can mean — the active conversation
-/// names: by a path longer than `path` that fits that one only. `path` itself
-/// is the full name of a file at the top of the first workspace folder.
-fn hits_named_in_chat(
+/// What the path in a chat link can mean.
+struct ChatFiles {
+    files: Vec<crate::panels::search::SearchResult>,
+    /// How much of their path's end they share with the link ([`shared_tail`]).
+    shared: usize,
+    /// Whether the search ran to its end.
+    all: bool,
+}
+
+/// The files called as `path` is, whose own paths agree with the longest end
+/// of it: all of it, or less when the agent wrote it from a folder that only
+/// it knows. Looks beyond the workspace's file list only for what is not
+/// there. `as_written` is the file at `path` itself.
+fn find_chat_files(app: &mut App, path: &Path, as_written: Option<&Path>) -> ChatFiles {
+    use crate::panels::search::{SearchResult, find_files_named};
+
+    let Some(name) = path.file_name() else {
+        return ChatFiles { files: Vec::new(), shared: 0, all: true };
+    };
+    let roots = app.workspace.roots();
+    let mut files = app.search_panel.files_named(name, &roots, &app.file_tree.exclude_patterns);
+    if let Some(file) = as_written
+        && !files.iter().any(|hit| hit.abs_path == file)
+    {
+        files.push(SearchResult {
+            path: path.to_path_buf(),
+            abs_path: file.to_path_buf(),
+            line_number: 0,
+            line_text: String::new(),
+        });
+    }
+
+    let longest = |files: &[SearchResult]| {
+        files.iter().map(|hit| shared_tail(path, &hit.abs_path)).max().unwrap_or(0)
+    };
+    let mut all = true;
+    if longest(&files) < shared_tail(path, path) {
+        let more;
+        let deadline = std::time::Instant::now() + CHAT_FILE_SEARCH;
+        (more, all) = find_files_named(name, agent_folders(app), &roots, deadline);
+        // The same file can be reached by two paths.
+        let real = |hit: &SearchResult| {
+            std::fs::canonicalize(&hit.abs_path).unwrap_or_else(|_| hit.abs_path.clone())
+        };
+        let mut known: std::collections::HashSet<_> = files.iter().map(real).collect();
+        files.extend(more.into_iter().filter(|hit| known.insert(real(hit))));
+    }
+    let shared = longest(&files);
+    files.retain(|hit| shared_tail(path, &hit.abs_path) == shared);
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    ChatFiles { files, shared, all }
+}
+
+/// Where the files an agent names can be: the workspace folders, the
+/// repositories they are only a part of, and the folders outside the
+/// workspace the active conversation's agent may use.
+fn agent_folders(app: &App) -> Vec<std::path::PathBuf> {
+    use gaviero_core::agent_guard::{read_only_folders_for, scratch_folders_for};
+
+    let roots = app.workspace.roots();
+    let mut folders: Vec<_> = roots.iter().map(|root| root.to_path_buf()).collect();
+    folders.extend(roots.iter().filter_map(|root| crate::panels::search::enclosing_repo(root)));
+    folders.extend_from_slice(&app.chat_state.active_conversation().session_read_folders);
+    if let Some((first, rest)) = roots.split_first() {
+        folders.extend(read_only_folders_for(first, rest));
+        folders.extend(scratch_folders_for(first, rest));
+    }
+    folders
+}
+
+/// Which of `files`, whose paths agree with a chat link's in `shared`
+/// components, the active conversation names: by a longer path that fits that
+/// one only.
+fn files_named_in_chat(
     app: &App,
-    path: &Path,
-    hits: &[crate::panels::search::SearchResult],
+    files: &[crate::panels::search::SearchResult],
+    shared: usize,
 ) -> std::collections::HashSet<std::path::PathBuf> {
     let mut named = std::collections::HashSet::new();
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+    let name = files.first().and_then(|hit| hit.abs_path.file_name()).and_then(|n| n.to_str());
+    let Some(name) = name else {
         return named;
     };
-    if let Some(root) = app.workspace.roots().first() {
-        named.insert(root.join(path));
-    }
-    let depth = without_leading_dots(path).components().count();
     for message in &app.chat_state.active_conversation().messages {
         if !message.content.contains(name) {
             continue;
         }
         for found in crate::panels::file_refs::find_file_refs(&message.content) {
-            let written = found.href.split('#').next().unwrap_or_default();
-            let written = without_leading_dots(Path::new(written));
-            if written.components().count() <= depth {
+            let written = Path::new(found.href.split('#').next().unwrap_or_default());
+            let depth = shared_tail(written, written);
+            if depth <= shared {
                 continue;
             }
-            let mut fitting = hits.iter().filter(|hit| hit.abs_path.ends_with(&written));
+            let mut fitting =
+                files.iter().filter(|hit| shared_tail(written, &hit.abs_path) == depth);
             if let (Some(hit), None) = (fitting.next(), fitting.next()) {
                 named.insert(hit.abs_path.clone());
             }
@@ -727,12 +801,15 @@ fn hits_named_in_chat(
     named
 }
 
-/// `path` without the `./` and `../` it starts with.
-fn without_leading_dots(path: &Path) -> std::path::PathBuf {
-    use std::path::Component;
-    path.components()
-        .skip_while(|c| matches!(c, Component::CurDir | Component::ParentDir))
-        .collect()
+/// How many components, from the file name up, two paths have in common. A
+/// path and itself: all those it ends with that are names, so neither the
+/// `../` nor the `/` at its start.
+fn shared_tail(a: &Path, b: &Path) -> usize {
+    a.components()
+        .rev()
+        .zip(b.components().rev())
+        .take_while(|(a, b)| a == b && matches!(a, std::path::Component::Normal(_)))
+        .count()
 }
 
 /// Open a file an agent named, and give it the focus.
@@ -4027,48 +4104,134 @@ mod tests {
         cleanup_session(dir.path());
     }
 
-    #[test]
-    fn chat_link_to_a_shared_name_opens_the_file_the_conversation_names() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = chat_link_app_with(
-            dir.path(),
-            &["crates/a/src/mod.rs", "crates/b/src/mod.rs", "crates/b/src/x_mod.rs"],
-            "Done, see `mod.rs:2`.\n[Read crates/b/src/mod.rs]\n[Read crates/a/src/x_mod.rs]",
-        );
-        click_in_chat(&mut app, "mod.rs:2");
-        assert!(opened(&app, dir.path(), "crates/b/src/mod.rs"), "{:?}", active_path(&app));
-        assert_eq!(app.buffers[app.active_buffer].cursor.line, 1);
-        assert_eq!(status_text(&app), "Opened crates/b/src/mod.rs");
-        cleanup_session(dir.path());
+    /// The rows of the open location picker.
+    fn picker_labels(app: &App) -> Vec<&str> {
+        let picker = app.location_picker.as_ref().expect("a list to pick from");
+        picker.items.iter().map(|item| item.label.as_str()).collect()
     }
 
     #[test]
-    fn chat_link_to_a_shared_name_asks_when_the_conversation_does_not_say() {
+    fn chat_link_to_a_shared_name_lists_every_file() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let dir = tempfile::tempdir().unwrap();
         let mut app = chat_link_app_with(
             dir.path(),
-            &["crates/a/src/mod.rs", "crates/b/src/mod.rs", "crates/c/src/mod.rs"],
-            "Done, see `mod.rs:2`.\n[Read crates/b/src/mod.rs]\n[Read crates/c/src/mod.rs]",
+            &[
+                "crates/a/src/mod.rs",
+                "crates/b/src/mod.rs",
+                "crates/c/src/mod.rs",
+                "crates/b/src/x_mod.rs",
+            ],
+            "Done, see `mod.rs:2`.\n[Read crates/b/src/mod.rs]\n[Read crates/a/src/x_mod.rs]",
         );
         let before = active_path(&app);
 
         click_in_chat(&mut app, "mod.rs:2");
         assert_eq!(active_path(&app), before, "nothing opens before the choice");
-        let picker = app.location_picker.as_ref().expect("a list to pick from");
-        let labels: Vec<&str> = picker.items.iter().map(|item| item.label.as_str()).collect();
         assert_eq!(
-            labels,
-            ["crates/b/src/mod.rs", "crates/c/src/mod.rs", "crates/a/src/mod.rs"],
-            "the files the conversation names come first"
+            picker_labels(&app),
+            ["crates/b/src/mod.rs", "crates/a/src/mod.rs", "crates/c/src/mod.rs"],
+            "the file the conversation names comes first"
         );
 
-        for code in [KeyCode::Down, KeyCode::Enter] {
+        for code in [KeyCode::Down, KeyCode::Down, KeyCode::Enter] {
             app.handle_event(crate::event::Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
         }
         assert!(opened(&app, dir.path(), "crates/c/src/mod.rs"), "{:?}", active_path(&app));
         assert_eq!(app.buffers[app.active_buffer].cursor.line, 1);
         assert_eq!(app.focus, Focus::Editor);
+        cleanup_session(dir.path());
+    }
+
+    /// The agent wrote the path from a folder of its own: what is left of it
+    /// after that folder finds the file.
+    #[test]
+    fn chat_link_from_another_folder_opens_the_closest_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = chat_link_app_with(
+            dir.path(),
+            &["crates/a/src/only.rs", "crates/a/src/mod.rs", "crates/b/src/mod.rs"],
+            "See work/src/only.rs:3, ../work/b/src/mod.rs and /repo/src/mod.rs.",
+        );
+
+        click_in_chat(&mut app, "work/src/only.rs");
+        assert!(opened(&app, dir.path(), "crates/a/src/only.rs"), "{:?}", active_path(&app));
+        assert_eq!(app.buffers[app.active_buffer].cursor.line, 2);
+        assert_eq!(status_text(&app), "No work/src/only.rs: opened crates/a/src/only.rs");
+
+        // `b/src/mod.rs` fits better than `src/mod.rs`.
+        click_in_chat(&mut app, "../work/b/src/mod.rs");
+        assert!(opened(&app, dir.path(), "crates/b/src/mod.rs"), "{:?}", active_path(&app));
+
+        click_in_chat(&mut app, "/repo/src/mod.rs");
+        assert_eq!(picker_labels(&app), ["crates/a/src/mod.rs", "crates/b/src/mod.rs"]);
+        let title = &app.location_picker.as_ref().unwrap().title;
+        assert_eq!(title, "NO /repo/src/mod.rs — CLOSEST FILES");
+        cleanup_session(dir.path());
+    }
+
+    /// What FIND does not list — hidden and gitignored folders — is still
+    /// found, but never mixed with what it does list.
+    #[test]
+    fn chat_link_finds_files_in_hidden_and_ignored_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        git2::Repository::init(dir.path()).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "/out/\n").unwrap();
+        let mut app = chat_link_app_with(
+            dir.path(),
+            &[
+                ".notes/plans/a.md",
+                "out/run/log.txt",
+                "docs/both.md",
+                "out/docs/both.md",
+                "out/other/both.md",
+            ],
+            "Wrote plans/a.md, run/log.txt, other/both.md and docs/both.md; also both.md.",
+        );
+
+        click_in_chat(&mut app, "plans/a.md");
+        assert!(opened(&app, dir.path(), ".notes/plans/a.md"), "{:?}", active_path(&app));
+        click_in_chat(&mut app, "run/log.txt");
+        assert!(opened(&app, dir.path(), "out/run/log.txt"), "{:?}", active_path(&app));
+        click_in_chat(&mut app, "other/both.md");
+        assert!(opened(&app, dir.path(), "out/other/both.md"), "{:?}", active_path(&app));
+        click_in_chat(&mut app, "docs/both.md");
+        assert!(opened(&app, dir.path(), "docs/both.md"), "{:?}", active_path(&app));
+        click_in_chat(&mut app, "both.md.");
+        assert!(app.location_picker.is_none(), "only one is listed");
+        cleanup_session(dir.path());
+    }
+
+    /// The workspace is one folder of a repository, and the conversation was
+    /// given one elsewhere.
+    #[test]
+    fn chat_link_finds_files_outside_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("repo/ws");
+        git2::Repository::init(dir.path().join("repo")).unwrap();
+        for file in ["repo/sibling/in_repo.rs", "added/deep/in_added.rs"] {
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "one\n").unwrap();
+        }
+        let mut app = chat_link_app(&ws, "In sibling/in_repo.rs and in_added.rs.");
+        let idx = app.chat_state.active_conv;
+        app.chat_state.conversations[idx].session_read_folders.push(dir.path().join("added"));
+
+        click_in_chat(&mut app, "sibling/in_repo.rs");
+        assert!(opened(&app, dir.path(), "repo/sibling/in_repo.rs"), "{:?}", active_path(&app));
+        click_in_chat(&mut app, "in_added.rs");
+        assert!(opened(&app, dir.path(), "added/deep/in_added.rs"), "{:?}", active_path(&app));
+        cleanup_session(&ws);
+    }
+
+    #[test]
+    fn chat_link_with_the_line_in_a_markdown_link_opens_at_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = chat_link_app(dir.path(), "See [the bug](src/lib.rs:12) there.");
+        click_in_chat(&mut app, "the bug");
+        assert!(opened(&app, dir.path(), "src/lib.rs"), "{:?}", active_path(&app));
+        assert_eq!(app.buffers[app.active_buffer].cursor.line, 11);
         cleanup_session(dir.path());
     }
 

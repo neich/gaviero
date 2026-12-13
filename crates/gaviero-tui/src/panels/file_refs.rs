@@ -86,7 +86,7 @@ fn parse_token(text: &str, mut start: usize, mut end: usize) -> Option<FileRef> 
 /// Split `path:12`, `path:12:5`, `path:12-20`, `path#L12`, `path#L12-L20`
 /// into the path and its 1-based line. `None` when a `:` or `#` is followed
 /// by anything else (`std::fs`, `https://…`, a heading anchor).
-fn split_line_suffix(token: &str) -> Option<(&str, Option<usize>)> {
+pub(crate) fn split_line_suffix(token: &str) -> Option<(&str, Option<usize>)> {
     if let Some(hash) = token.find('#') {
         let fragment = token[hash + 1..].strip_prefix('L')?;
         let (first, rest) = match fragment.split_once('-') {
