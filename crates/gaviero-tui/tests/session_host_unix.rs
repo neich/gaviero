@@ -619,3 +619,63 @@ fn a_renamed_ssh_tab_keeps_its_name_across_osc7_and_reconnect() {
     pty.send("\x11");
     assert_eq!(pty.wait_exit(Duration::from_secs(10)), Some(0));
 }
+
+/// A dropped SSH connection comes back by itself once the reconnect interval
+/// is over (5 minutes; 1.5 s here, through `GAVIERO_SSH_RECONNECT_MS`), the
+/// box counting down meanwhile, and a drop right after such a reconnect
+/// schedules the next try.
+#[test]
+fn a_lost_ssh_connection_reconnects_by_itself() {
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("alpha-a");
+    std::fs::create_dir(&a).unwrap();
+    let state = root.path().join("state.json");
+    let args_file = root.path().join("ssh-args.txt");
+    let envs = [
+        ("GAVIERO_INPUT_PROBE", OsStr::new("1")),
+        ("GAVIERO_SESSION_HOST_STATE", state.as_os_str()),
+        ("GAVIERO_SSH", OsStr::new(env!("CARGO_BIN_EXE_gaviero"))),
+        ("GAVIERO_PROBE_ARGS", args_file.as_os_str()),
+        ("GAVIERO_SSH_RECONNECT_MS", OsStr::new("1500")),
+    ];
+
+    let mut pty = Pty::spawn_answering(
+        &[OsStr::new("--sessions"), a.as_os_str()],
+        &envs,
+        root.path(),
+        Answers::Legacy,
+    );
+    pty.wait_for("alpha tab", |_, _| pty.row(0).contains("alpha-a"));
+
+    // Alt+N -> Ctrl+T (SSH) -> "testhost:/srv/proj" -> Enter.
+    pty.send("\x1bn");
+    pty.wait_text("Ctrl+T: switch");
+    pty.send("\x14");
+    pty.wait_text("host or host:/path");
+    pty.send("testhost:/srv/proj\r");
+    pty.wait_for("SSH tab", |_, _| pty.row(0).contains("testhost:proj"));
+    pty.wait_for("the fake ssh", |_, _| args_file.exists());
+
+    // ssh exits with 255: the box says when the next try is.
+    std::fs::remove_file(&args_file).unwrap();
+    pty.send("\x0b");
+    pty.wait_text("Next try in 0:0");
+    let screen = pty.contents();
+    assert!(screen.contains("Disconnected"), "screen:\n{screen}");
+    assert!(screen.contains("Enter reconnect now"), "screen:\n{screen}");
+
+    // No key: ssh starts again by itself and the box goes away.
+    pty.wait_for("the automatic reconnect", |_, _| args_file.exists());
+    pty.wait_for("the reconnected tab", |s, _| !s.contains("Disconnected"));
+    assert!(pty.row(0).contains("testhost:proj"), "row 0: {}", pty.row(0));
+
+    // Lost again right away: still unreachable, and it tries again.
+    std::fs::remove_file(&args_file).unwrap();
+    pty.send("\x0b");
+    pty.wait_text("still unreachable, next try in");
+    pty.wait_for("the second automatic reconnect", |_, _| args_file.exists());
+    pty.wait_for("the reconnected tab", |s, _| !s.contains("Disconnected"));
+
+    pty.send("\x11");
+    assert_eq!(pty.wait_exit(Duration::from_secs(10)), Some(0));
+}

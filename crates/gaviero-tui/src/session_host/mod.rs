@@ -181,6 +181,11 @@ const EXIT_GRACE: Duration = Duration::from_secs(3);
 /// `ssh`'s exit code for its own failures — a lost or refused connection —
 /// as opposed to the remote command's exit code, which it passes through.
 const SSH_CONNECTION_LOST: u32 = 255;
+/// How long a disconnected SSH tab waits before it tries to connect again by
+/// itself, after the drop and after every failed try.
+const RECONNECT_EVERY: Duration = Duration::from_secs(5 * 60);
+/// Test hook: [`RECONNECT_EVERY`] in milliseconds.
+const RECONNECT_ENV: &str = "GAVIERO_SSH_RECONNECT_MS";
 /// How long a bar message stays up.
 const MESSAGE_FOR: Duration = Duration::from_secs(5);
 
@@ -243,6 +248,16 @@ pub(crate) struct Host {
     cell_px: (u16, u16),
     /// The tabs' picture commands, not written to the terminal yet.
     picture_out: Vec<u8>,
+    /// How long a disconnected SSH tab waits between tries to reconnect.
+    reconnect_every: Duration,
+}
+
+/// [`RECONNECT_EVERY`], unless the test hook [`RECONNECT_ENV`] says otherwise.
+fn reconnect_every() -> Duration {
+    std::env::var(RECONNECT_ENV)
+        .ok()
+        .and_then(|ms| ms.parse::<u64>().ok())
+        .map_or(RECONNECT_EVERY, Duration::from_millis)
 }
 
 /// The command that deletes the pictures of every tab a host can have.
@@ -337,6 +352,7 @@ impl Host {
             pictures: false,
             cell_px: (0, 0),
             picture_out: Vec::new(),
+            reconnect_every: reconnect_every(),
         }
     }
 
@@ -1220,14 +1236,22 @@ impl Host {
 
     fn on_exit(&mut self, i: usize, code: u32) {
         if code == SSH_CONNECTION_LOST && self.sessions[i].target.is_ssh() && !self.quitting() {
+            let every = self.reconnect_every;
             let s = &mut self.sessions[i];
             s.disconnected = true;
+            s.reconnect_at = Some(Instant::now() + every);
             s.work.clear();
             s.unsaved = false;
             s.activity = session::Activity::default();
             let label = s.label.clone();
-            tracing::info!(id = s.id, "SSH connection lost");
-            self.notify(format!("{label}: connection lost"));
+            let wait = render::countdown(every);
+            if s.auto_reconnected {
+                tracing::info!(id = s.id, "SSH host still unreachable");
+                self.notify(format!("{label}: still unreachable, next try in {wait}"));
+            } else {
+                tracing::info!(id = s.id, "SSH connection lost");
+                self.notify(format!("{label}: connection lost, reconnecting in {wait}"));
+            }
             return;
         }
         // A shell's exit code is the user's (`exit 75`), never a restart.
@@ -1289,9 +1313,29 @@ impl Host {
         }
     }
 
-    /// Enter on a disconnected SSH tab: connect again, in the same tab. The
-    /// remote gaviero restores the session it saved when the link dropped.
-    fn reconnect(&mut self, i: usize) {
+    /// Reconnect every disconnected SSH tab whose next try is due. While the
+    /// shown tab waits for one, redraw it so its countdown moves.
+    fn auto_reconnect(&mut self) {
+        if self.quitting() {
+            return;
+        }
+        let now = Instant::now();
+        // `reconnect` replaces the session in place: the indices hold.
+        for i in 0..self.sessions.len() {
+            let s = &self.sessions[i];
+            if s.disconnected && s.reconnect_at.is_some_and(|at| now >= at) {
+                self.reconnect(i, true);
+            }
+        }
+        if !self.on_overview && self.active_disconnected() {
+            self.dirty = true;
+        }
+    }
+
+    /// Connect a disconnected SSH tab again, in the same tab: on Enter, or
+    /// by itself (`automatic`, [`Self::auto_reconnect`]). The remote gaviero
+    /// restores the session it saved when the link dropped.
+    fn reconnect(&mut self, i: usize, automatic: bool) {
         let (id, target, label, custom_label, slot) = {
             let s = &self.sessions[i];
             (s.id, s.target.clone(), s.label.clone(), s.custom_label, s.slot)
@@ -1312,7 +1356,8 @@ impl Host {
         ) {
             Ok(mut fresh) => {
                 fresh.custom_label = custom_label;
-                tracing::info!(id, "reconnecting the SSH session");
+                fresh.auto_reconnected = automatic;
+                tracing::info!(id, automatic, "reconnecting the SSH session");
                 self.delete_pictures_of(slot);
                 let old = std::mem::replace(&mut self.sessions[i], fresh);
                 retire(old);
@@ -1321,6 +1366,9 @@ impl Host {
             }
             Err(e) => {
                 tracing::error!(id, "reconnecting failed: {e:#}");
+                // Still disconnected: try again after another interval.
+                self.sessions[i].reconnect_at = Some(Instant::now() + self.reconnect_every);
+                self.dirty = true;
                 self.notify(format!("{label} could not reconnect: {e}"));
             }
         }
@@ -1662,7 +1710,7 @@ impl Host {
             HostRoute::Overview(k) => self.overview_key(k),
             HostRoute::Picker(k) => self.picker_key(k),
             HostRoute::Chord(chord) => self.run_chord(chord),
-            HostRoute::Reconnect => self.reconnect(self.active),
+            HostRoute::Reconnect => self.reconnect(self.active, false),
             HostRoute::PasteLocalClipboard => self.paste_local_clipboard(),
         }
         false
@@ -2295,6 +2343,7 @@ async fn host_loop(
         host.maybe_end_zoom();
         if last_poll.elapsed() >= EXIT_POLL_EVERY {
             host.poll_exits();
+            host.auto_reconnect();
             host.refresh_shells();
             host.expire_message();
             host.check_new_build();
