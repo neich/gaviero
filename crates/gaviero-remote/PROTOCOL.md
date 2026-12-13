@@ -439,7 +439,11 @@ the desktop. The screen is read-only output; every command is composed in the
 input box. ↑/↓ recall the tab's shell history into the box (from `history`, or
 from commands sent in this session on servers without `shell_history`), where it
 is edited before Enter sends it with `
-`. Ctrl+C and Esc are the only keys sent
+`. Text already in the box when ↑ starts a
+recall filters it on the client: only commands containing that text (ignoring
+case) are walked, and ↓ past the newest match restores the typed text; a
+filtered recall asks for `history: 500` instead of 200. Ctrl+C and Esc are the
+only keys sent
 straight to the PTY.
 The screen polls at 750 ms while visible in the foreground, with at most one
 request outstanding. It shows the current terminal viewport as plain text
