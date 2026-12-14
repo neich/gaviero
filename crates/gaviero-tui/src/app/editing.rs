@@ -1527,6 +1527,14 @@ pub(super) fn handle_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
                     return;
                 }
                 let content_y_start = area.y + 1;
+                if row >= content_y_start
+                    && row < area.y + area.height
+                    && col == area.right().saturating_sub(1)
+                {
+                    app.scrollbar_dragging = Some(ScrollbarTarget::Terminal);
+                    app.scroll_panel_to_row(ScrollbarTarget::Terminal, row);
+                    return;
+                }
                 if row >= content_y_start && row < area.y + area.height {
                     let vt_row = row - content_y_start;
                     let vt_col = col.saturating_sub(area.x);
@@ -2329,6 +2337,20 @@ pub(super) fn scroll_panel_to_row(app: &mut App, target: ScrollbarTarget, row: u
             panel.scroll.offset = (fraction * max_scroll as f64)
                 .round()
                 .min(max_scroll as f64) as usize;
+        }
+        ScrollbarTarget::Terminal => {
+            let Some(area) = app.layout.terminal_area else {
+                return;
+            };
+            // The track is the content rows, below the title / tab row.
+            let track = area.height.saturating_sub(1);
+            let row_in_track = row.saturating_sub(area.y + 1);
+            if let Some(inst) = app.terminal_manager.active_instance_mut() {
+                use crate::panels::terminal::{history_rows, scrollback_at_track_row};
+                let screen = inst.screen_mut();
+                let history = history_rows(screen);
+                screen.set_scrollback(scrollback_at_track_row(row_in_track, track, history));
+            }
         }
         ScrollbarTarget::LeftPanel => {
             let Some(area) = app.layout.file_tree_area else {
@@ -3219,10 +3241,11 @@ pub(super) fn spawn_active_terminal(app: &mut App) {
         .map(|a| a.height.saturating_sub(2))
         .unwrap_or(24)
         .max(2);
+    // Less the history scrollbar's column, as `render_terminal` sizes it.
     let cols = app
         .layout
         .terminal_area
-        .map(|a| a.width)
+        .map(|a| a.width.saturating_sub(crate::panels::terminal::SCROLLBAR_COLS))
         .unwrap_or(80)
         .max(10);
     app.terminal_manager.handle_resize(rows, cols);
@@ -4045,6 +4068,63 @@ mod tests {
             "{}",
             status_text(&app)
         );
+        cleanup_session(dir.path());
+    }
+
+    #[test]
+    fn terminal_scrollbar_click_and_drag_move_the_history() {
+        use crate::panels::terminal::history_rows;
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = agent_edit_app(dir.path());
+        let id = app.terminal_manager.create_tab_lazy(dir.path());
+        app.panel_visible.terminal = true;
+        // No shell: the test writes the screen itself.
+        app.terminal_manager.active_instance_mut().unwrap().spawned = true;
+        render_app(&mut app);
+        let area = app.layout.terminal_area.expect("the terminal is shown");
+        let history = {
+            let inst = app.terminal_manager.active_instance_mut().unwrap();
+            for i in 0..100 {
+                inst.process_output(format!("line {i}\r\n").as_bytes());
+            }
+            history_rows(inst.screen_mut())
+        };
+        let screen = render_app(&mut app);
+        let (rows, cols) = app.terminal_manager.active_instance().unwrap().screen().size();
+        // A title row, then the screen, one column narrower than the pane:
+        // the last column is the scrollbar's.
+        assert_eq!((rows, cols), (area.height - 1, area.width - 1));
+        assert_eq!(history, 101 - rows as usize, "100 lines and the prompt line");
+        let bar_x = area.right() - 1;
+        let bar: String = (area.y + 1..area.bottom()).map(|y| screen[(bar_x, y)].symbol()).collect();
+        assert!(bar.ends_with('█') && bar.starts_with('│'), "live screen: thumb at the bottom, {bar:?}");
+        let scrollback = |app: &App| app.terminal_manager.active_instance().unwrap().screen().scrollback();
+
+        // The top of the track: the oldest history, and no text selection.
+        handle_mouse(&mut app, left(MouseEventKind::Down(MouseButton::Left), bar_x, area.y + 1));
+        assert_eq!(scrollback(&app), history);
+        assert!(!app.terminal_selection.dragging);
+        assert_eq!(app.focus, Focus::Terminal);
+
+        // Dragging follows the pointer: the bottom row is the live screen,
+        // above the track (over the title row) the top again.
+        handle_mouse(&mut app, left(MouseEventKind::Drag(MouseButton::Left), bar_x, area.bottom() - 1));
+        assert_eq!(scrollback(&app), 0);
+        handle_mouse(&mut app, left(MouseEventKind::Drag(MouseButton::Left), bar_x, area.y + 5));
+        let mid = scrollback(&app);
+        assert!(mid > 0 && mid < history, "{mid} of {history}");
+        handle_mouse(&mut app, left(MouseEventKind::Drag(MouseButton::Left), bar_x, area.y));
+        assert_eq!(scrollback(&app), history);
+        handle_mouse(&mut app, left(MouseEventKind::Up(MouseButton::Left), bar_x, area.y));
+        assert!(app.scrollbar_dragging.is_none());
+
+        // Left of the bar a press still selects text.
+        handle_mouse(&mut app, left(MouseEventKind::Down(MouseButton::Left), bar_x - 1, area.y + 2));
+        assert!(app.scrollbar_dragging.is_none());
+        assert!(app.terminal_selection.dragging);
+        assert_eq!(scrollback(&app), history, "a text click leaves the view alone");
+
+        app.terminal_manager.close_tab(id);
         cleanup_session(dir.path());
     }
 

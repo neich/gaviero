@@ -176,6 +176,8 @@ pub(super) enum ScrollbarTarget {
     ReviewDiff,
     /// CODE GRAPH side panel body.
     CodeGraph,
+    /// The embedded terminal's history (the active tab's scrollback).
+    Terminal,
 }
 
 #[derive(Default, Clone)]

@@ -230,6 +230,52 @@ pub(crate) fn selection_style() -> ratatui::style::Style {
         .bg(theme::FOCUS_BORDER)
 }
 
+/// Columns a terminal pane keeps on its right for the history scrollbar
+/// (here and in a session-host shell tab): the shell gets the rest.
+pub(crate) const SCROLLBAR_COLS: u16 = 1;
+
+/// Rows of history above the live screen. vt100 has no getter for it, but
+/// `set_scrollback` clamps to it; the view is put back where it was. The
+/// alternate screen keeps none.
+pub(crate) fn history_rows(screen: &mut vt100::Screen) -> usize {
+    let shown = screen.scrollback();
+    screen.set_scrollback(usize::MAX);
+    let rows = screen.scrollback();
+    screen.set_scrollback(shown);
+    rows
+}
+
+/// The scrollback (rows back from the live screen) that row `row_in_track`
+/// of a `track`-row scrollbar stands for: the top row is the oldest
+/// history, the bottom row the live screen.
+pub(crate) fn scrollback_at_track_row(row_in_track: u16, track: u16, history: usize) -> usize {
+    if track == 0 || history == 0 {
+        return 0;
+    }
+    let row = row_in_track.min(track - 1) as f64;
+    let fraction = row / track.saturating_sub(1).max(1) as f64;
+    let top = (fraction * history as f64).round().min(history as f64) as usize;
+    history - top
+}
+
+/// The history scrollbar on the last column of `area`, which holds the
+/// screen's rows: `history` rows above them, `scrollback` of those in view.
+pub(crate) fn render_history_scrollbar(
+    area: Rect,
+    buf: &mut RataBuf,
+    history: usize,
+    scrollback: usize,
+) {
+    let rows = area.height as usize;
+    crate::widgets::scrollbar::render_scrollbar(
+        area,
+        buf,
+        history + rows,
+        rows,
+        history.saturating_sub(scrollback),
+    );
+}
+
 /// Render terminal content (no border) from a vt100 screen into a ratatui buffer.
 pub fn render_terminal_screen(
     screen: &vt100::Screen,
@@ -588,6 +634,64 @@ pub(crate) fn vt100_style_to_ratatui(cell: &vt100::Cell) -> ratatui::style::Styl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `rows` × 20 screen with 10 000 rows of scrollback after `lines`
+    /// numbered lines.
+    fn screen_with_lines(rows: u16, lines: usize) -> vt100::Parser {
+        let mut parser = vt100::Parser::new(rows, 20, 10_000);
+        for i in 0..lines {
+            parser.process(format!("line {i}\r\n").as_bytes());
+        }
+        parser
+    }
+
+    #[test]
+    fn history_rows_counts_the_lines_above_the_screen_and_keeps_the_view() {
+        // 30 lines and the empty line after them on a 10-row screen: 21 above.
+        let mut parser = screen_with_lines(10, 30);
+        assert_eq!(history_rows(parser.screen_mut()), 21);
+        parser.screen_mut().set_scrollback(5);
+        assert_eq!(history_rows(parser.screen_mut()), 21);
+        assert_eq!(parser.screen().scrollback(), 5, "the view stays where it was");
+
+        assert_eq!(history_rows(screen_with_lines(10, 3).screen_mut()), 0);
+        // A full-screen program's alternate screen has no history.
+        let mut alt = screen_with_lines(10, 30);
+        alt.process(b"\x1b[?1049h");
+        assert_eq!(history_rows(alt.screen_mut()), 0);
+    }
+
+    #[test]
+    fn the_track_maps_top_to_the_oldest_history_and_bottom_to_the_screen() {
+        assert_eq!(scrollback_at_track_row(0, 10, 90), 90);
+        assert_eq!(scrollback_at_track_row(9, 10, 90), 0);
+        assert_eq!(scrollback_at_track_row(99, 10, 90), 0, "past the end: the live screen");
+        assert_eq!(scrollback_at_track_row(5, 11, 100), 50);
+        assert_eq!(scrollback_at_track_row(3, 10, 0), 0, "no history");
+        assert_eq!(scrollback_at_track_row(0, 0, 90), 0, "no track");
+        assert_eq!(scrollback_at_track_row(0, 1, 90), 90);
+    }
+
+    #[test]
+    fn the_scrollbar_thumb_follows_the_view() {
+        let area = Rect::new(0, 0, 3, 10);
+        let column = |buf: &RataBuf| -> String {
+            (0..10).map(|y| buf[(2, y)].symbol().to_string()).collect()
+        };
+        // 90 rows of history: the live screen puts the thumb at the bottom.
+        let mut buf = RataBuf::empty(area);
+        render_history_scrollbar(area, &mut buf, 90, 0);
+        assert_eq!(column(&buf), "│││││││││█");
+        // Scrolled back to the oldest rows: at the top.
+        let mut buf = RataBuf::empty(area);
+        render_history_scrollbar(area, &mut buf, 90, 90);
+        assert_eq!(column(&buf), "█│││││││││");
+        // No history (the alternate screen): one full-height thumb.
+        let mut buf = RataBuf::empty(area);
+        render_history_scrollbar(area, &mut buf, 0, 0);
+        assert_eq!(column(&buf), "██████████");
+        assert_eq!(buf[(0, 0)].symbol(), " ", "only the last column is drawn");
+    }
 
     #[test]
     fn altgr_char_passes_through_verbatim() {

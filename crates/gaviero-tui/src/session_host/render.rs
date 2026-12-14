@@ -3,6 +3,7 @@
 
 use super::Host;
 use super::session::Activity;
+use super::shell;
 use crate::panels::terminal::{TerminalSelectionState, selection_style, vt100_style_to_ratatui};
 use crate::widgets::tabs::{HOST_PALETTE, TabBadge, TabBadges, TabBar, TabKind};
 use ratatui::Frame;
@@ -175,13 +176,19 @@ pub(crate) fn draw(host: &Host, frame: &mut Frame) {
     } else if let Some(session) = host.sessions.get(host.active) {
         let screen = session.parser.screen();
         render_screen(screen, body, frame.buffer_mut());
-        if session.shell.is_some() && session.selection.has_selection() {
-            draw_selection(screen, &session.selection, body, frame.buffer_mut());
+        // A shell tab's screen is a column narrower: its scrollbar is there.
+        let mut shown = body;
+        if session.shell.is_some() {
+            if session.selection.has_selection() {
+                draw_selection(screen, &session.selection, body, frame.buffer_mut());
+            }
+            draw_shell_scrollbar(screen, session.history, body, frame.buffer_mut());
+            shown.width = shell::screen_cols(body.width);
         }
         let scrolled = screen.scrollback();
         if scrolled > 0 {
             // A shell tab's history view: the live cursor is not on it.
-            draw_history_mark(scrolled, body, frame.buffer_mut());
+            draw_history_mark(scrolled, shown, frame.buffer_mut());
         } else if session.disconnected {
             let host_name = session.target.host().unwrap_or_default();
             let mut lines = vec![format!("Connection to {host_name} lost."), String::new()];
@@ -278,6 +285,15 @@ fn draw_selection(
     }
 }
 
+/// A shell tab's history scrollbar, on the body's last column (the screen
+/// stops one column short of it): as tall as the screen, its thumb where
+/// the view is in the `history` rows above it.
+fn draw_shell_scrollbar(screen: &vt100::Screen, history: usize, body: Rect, buf: &mut Buffer) {
+    let rows = screen.size().0.min(body.height);
+    let bar = Rect { height: rows, ..body };
+    crate::panels::terminal::render_history_scrollbar(bar, buf, history, screen.scrollback());
+}
+
 /// How far back a shell tab's history view is, at the top right of the
 /// screen, and how to leave it.
 fn draw_history_mark(lines: usize, body: Rect, buf: &mut Buffer) {
@@ -337,6 +353,48 @@ mod tests {
         assert_eq!(buf[(0, 0)].symbol(), "a");
         assert_eq!(buf[(1, 0)].symbol(), "\u{4e2d}");
         assert_eq!(buf[(3, 0)].symbol(), "b");
+    }
+
+    #[test]
+    fn a_shell_screen_leaves_its_last_column_to_the_scrollbar() {
+        use crate::panels::terminal::history_rows;
+        // An 80-column host: a 79-column shell screen of 10 rows, under the
+        // tab bar.
+        let body = Rect::new(0, 1, 80, 10);
+        let mut parser = vt100::Parser::new(10, shell::screen_cols(80), 10_000);
+        for i in 0..50 {
+            parser.process(format!("line {i}\r\n").as_bytes());
+        }
+        parser.process("x".repeat(79).as_bytes());
+        let history = history_rows(parser.screen_mut());
+        assert_eq!(history, 41, "51 rows on a 10-row screen");
+        let column = |buf: &Buffer, x: u16| -> String {
+            (body.y..body.bottom()).map(|y| buf[(x, y)].symbol().to_string()).collect()
+        };
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 11));
+        render_screen(parser.screen(), body, &mut buf);
+        draw_shell_scrollbar(parser.screen(), history, body, &mut buf);
+        // The full-width line ends on column 78; column 79 is the bar, its
+        // thumb at the bottom while the live screen shows.
+        assert_eq!(buf[(78, body.bottom() - 1)].symbol(), "x");
+        assert_eq!(column(&buf, 79), "││││││││██");
+
+        // Scrolled back to the oldest line: the thumb at the top.
+        parser.screen_mut().set_scrollback(history);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 11));
+        render_screen(parser.screen(), body, &mut buf);
+        draw_shell_scrollbar(parser.screen(), history, body, &mut buf);
+        assert_eq!(buf[(0, body.y)].symbol(), "l", "line 0 on top");
+        assert_eq!(column(&buf, 79), "██││││││││");
+
+        // A full-screen program: no history, one full-height thumb.
+        parser.screen_mut().set_scrollback(0);
+        parser.process(b"\x1b[?1049h");
+        let none = history_rows(parser.screen_mut());
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 11));
+        draw_shell_scrollbar(parser.screen(), none, body, &mut buf);
+        assert_eq!(column(&buf, 79), "██████████");
     }
 
     #[test]

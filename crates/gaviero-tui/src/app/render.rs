@@ -1345,15 +1345,18 @@ pub(super) fn render_terminal(app: &mut App, frame: &mut Frame, area: Rect) {
     let content_rows = area.height.saturating_sub(1);
     let selection = app.terminal_selection.clone();
     if let Some(inst) = app.terminal_manager.active_instance_mut() {
-        inst.resize(content_rows, area.width);
+        // The last column is the history scrollbar's, not the shell's.
+        let screen_cols = area.width.saturating_sub(crate::panels::terminal::SCROLLBAR_COLS);
+        inst.resize(content_rows, screen_cols);
+        let history = crate::panels::terminal::history_rows(inst.screen_mut());
         let screen = inst.screen();
+        let content_area = Rect {
+            x: area.x,
+            y: area.y + 1,
+            width: screen_cols,
+            height: content_rows,
+        };
         if tab_count > 1 {
-            let content_area = Rect {
-                x: area.x,
-                y: area.y + 1,
-                width: area.width,
-                height: content_rows,
-            };
             crate::panels::terminal::render_terminal_screen(
                 screen,
                 content_area,
@@ -1362,6 +1365,8 @@ pub(super) fn render_terminal(app: &mut App, frame: &mut Frame, area: Rect) {
                 &selection,
             );
         } else {
+            // The title line spans the whole width; the bar overwrites the
+            // blank column the narrower screen leaves below it.
             crate::panels::terminal::render_terminal_with_border(
                 screen,
                 area,
@@ -1370,6 +1375,13 @@ pub(super) fn render_terminal(app: &mut App, frame: &mut Frame, area: Rect) {
                 &selection,
             );
         }
+        let bar = Rect { width: area.width, ..content_area };
+        crate::panels::terminal::render_history_scrollbar(
+            bar,
+            frame.buffer_mut(),
+            history,
+            screen.scrollback(),
+        );
     }
 }
 

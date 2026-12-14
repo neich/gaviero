@@ -283,6 +283,86 @@ fn a_finished_shell_mark_clears_when_its_tab_is_made_current() {
 /// The selection background (`panels::terminal::selection_style`).
 const SELECTED: vt100::Color = vt100::Color::Rgb(97, 175, 239);
 
+/// Row `row` of a shell tab without its last column, the history
+/// scrollbar's: what the shell itself shows there, trailing blanks trimmed.
+fn shell_row(pty: &Pty, row: u16) -> String {
+    let mut text = pty.row(row);
+    if text.chars().count() == common::COLS as usize {
+        text.pop();
+    }
+    text.trim_end().to_string()
+}
+
+/// A shell tab keeps its last column for the history scrollbar: the shell
+/// gets one column less than the host. Its thumb sits at the bottom while
+/// the live screen shows; a press on the bar's top row shows the oldest
+/// history, and dragging to its bottom row comes back to the live screen.
+#[test]
+fn a_shell_tab_scrollbar_jumps_through_its_history() {
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("alpha-a");
+    std::fs::create_dir(&a).unwrap();
+    let state = root.path().join("state.json");
+    let mut pty = Pty::spawn_answering(
+        &[OsStr::new("--sessions"), a.as_os_str()],
+        &[
+            ("GAVIERO_INPUT_PROBE", OsStr::new("1")),
+            ("GAVIERO_SESSION_HOST_STATE", state.as_os_str()),
+            ("SHELL", OsStr::new("/bin/sh")),
+            ("PS1", OsStr::new("$ ")),
+        ],
+        root.path(),
+        Answers::Legacy,
+    );
+    pty.wait_for("the tab", |_, _| pty.row(0).contains("alpha-a"));
+    pty.send("\x1bt");
+    pty.wait_for("the shell tab", |_, _| pty.row(0).contains(">_"));
+
+    // The shell's size: every row under the tab bar, one column short.
+    let (rows, cols) = (common::ROWS - 1, common::COLS - 1);
+    pty.send("stty size\r");
+    pty.wait_for("the size", |_, _| (1..common::ROWS).any(|r| shell_row(&pty, r) == format!("{rows} {cols}")));
+
+    pty.send("seq 1 200\r");
+    let last = common::ROWS - 1;
+    pty.wait_for("the output and its prompt", |_, _| {
+        shell_row(&pty, last) == "$" && shell_row(&pty, last - 1) == "200"
+    });
+    let bar = common::COLS - 1;
+    assert_eq!(pty.cell(last, bar).0, "█", "live screen: thumb at the bottom\n{}", pty.contents());
+    assert_eq!(pty.cell(1, bar).0, "│", "\n{}", pty.contents());
+
+    // Press on the bar's top row (SGR, 1-based): the oldest line, the
+    // history mark beside it, the thumb at the top.
+    pty.send(&format!("\x1b[<0;{};2M", common::COLS));
+    pty.wait_for("the oldest history", |_, _| {
+        let top = shell_row(&pty, 1);
+        top.starts_with("$ stty size") && top.contains("↑")
+    });
+    assert_eq!(pty.cell(1, bar).0, "█", "\n{}", pty.contents());
+
+    // Drag to the bar's bottom row and let go: the live screen again.
+    pty.send(&format!("\x1b[<32;{};{}M", common::COLS, common::ROWS));
+    pty.wait_for("the live screen", |s, _| !s.contains("↑") && shell_row(&pty, last - 1) == "200");
+    pty.send(&format!("\x1b[<0;{};{}m", common::COLS, common::ROWS));
+    assert_eq!(pty.cell(last, bar).0, "█", "\n{}", pty.contents());
+
+    // A drag carried onto the tab bar shows the top and ends there when the
+    // button comes up: the tab bar takes the next click (the gaviero tab).
+    pty.send(&format!("\x1b[<0;{};{}M", common::COLS, common::ROWS));
+    pty.send(&format!("\x1b[<32;{};1M", common::COLS));
+    pty.wait_for("the oldest history again", |_, _| shell_row(&pty, 1).starts_with("$ stty size"));
+    pty.send(&format!("\x1b[<0;{};1m", common::COLS));
+    let tab_bar = pty.row(0);
+    let tab_x = tab_bar[..tab_bar.find("alpha-a").unwrap()].chars().count() + 1;
+    pty.send(&format!("\x1b[<0;{tab_x};1M\x1b[<0;{tab_x};1m"));
+    pty.wait_for("the gaviero tab", |s, _| !s.contains("seq 1 200"));
+
+    pty.send("\x11");
+    let code = pty.wait_exit(Duration::from_secs(10));
+    assert_eq!(code, Some(0), "screen:\n{}", pty.contents());
+}
+
 /// A shell at its prompt takes no mouse: dragging over its output selects
 /// that text (drawn in the selection colours) and the release copies it.
 /// `/bin/sh` is an unknown shell, so it runs without integration and
@@ -312,7 +392,7 @@ fn dragging_over_a_shell_tab_selects_and_copies_its_text() {
     pty.send("\x1bt");
     pty.wait_for("the shell tab", |_, _| pty.row(0).contains(">_"));
     pty.send("echo hello-select\r");
-    let output_row = || (1..common::ROWS).find(|&r| pty.row(r) == "hello-select");
+    let output_row = || (1..common::ROWS).find(|&r| shell_row(&pty, r) == "hello-select");
     pty.wait_for("the output", |_, _| output_row().is_some());
     let row = output_row().unwrap();
 
