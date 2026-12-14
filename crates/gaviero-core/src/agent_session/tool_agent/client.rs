@@ -84,6 +84,11 @@ impl ApiClient for DeepseekClient {
                 body["thinking"] = json!({ "type": "enabled" });
             }
         }
+        // Per request, so it applies whatever budget the server runs with;
+        // the budget itself stays the server's (`--reasoning-budget`).
+        if let Some(message) = cfg.dialect.reasoning_budget_message() {
+            body["reasoning_budget_message"] = json!(message);
+        }
 
         let resp = post_with_retry(&self.http, &url, cfg, &body).await?;
 
@@ -100,6 +105,49 @@ impl ApiClient for DeepseekClient {
 
         Ok(Box::pin(ReceiverStream::new(rx)))
     }
+
+    /// `GET /props` on a llama-server (the base URL without its `/v1`).
+    /// A server that is still loading (socket activation, 503), has no
+    /// `/props`, or answers with something other than JSON yields `None`.
+    async fn probe_server(&self) -> Option<crate::swarm::backend::llamacpp::ServerFacts> {
+        let cfg = self.cfg.as_ref().ok()?;
+        if cfg.dialect != ApiDialect::LlamaCpp {
+            return None;
+        }
+        let url = props_url(&cfg.base_url);
+        let mut req = self.http.get(&url).timeout(PROBE_TIMEOUT);
+        if !cfg.api_key.expose().is_empty() {
+            req = req.bearer_auth(cfg.api_key.expose());
+        }
+        let resp = match req.send().await {
+            Ok(resp) if resp.status().is_success() => resp,
+            Ok(resp) => {
+                tracing::debug!(target: "tool_agent", %url, status = resp.status().as_u16(), "llama-server /props unavailable");
+                return None;
+            }
+            Err(e) => {
+                tracing::debug!(target: "tool_agent", %url, "llama-server /props probe failed: {e}");
+                return None;
+            }
+        };
+        match resp.json::<Value>().await {
+            Ok(props) => Some(crate::swarm::backend::llamacpp::parse_props(&props)),
+            Err(e) => {
+                tracing::debug!(target: "tool_agent", %url, "llama-server /props is not JSON: {e}");
+                None
+            }
+        }
+    }
+}
+
+/// How long [`DeepseekClient::probe_server`] waits for `/props`.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `/props` lives at the server root, beside the OpenAI-compatible `/v1`.
+fn props_url(base_url: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    let root = base.strip_suffix("/v1").unwrap_or(base);
+    format!("{root}/props")
 }
 
 const MAX_API_RETRIES: u32 = 4;
@@ -404,6 +452,9 @@ async fn drive_sse_stream(
                 finish = map_finish_reason(reason);
                 // Tool-call fragments are complete once finish_reason lands.
                 flush_tool_calls(&mut acc, tx).await;
+                if reason == "length" {
+                    let _ = tx.send(Ok(ApiEvent::Truncated)).await;
+                }
             }
         }
     }
@@ -485,10 +536,160 @@ mod tests {
         assert_eq!(received.len(), 1);
         let body: Value = serde_json::from_slice(&received[0].body).unwrap();
         assert!(body.get("thinking").is_none(), "no DeepSeek toggle: {body}");
+        assert_eq!(
+            body["reasoning_budget_message"],
+            crate::swarm::backend::llamacpp::LLAMACPP_REASONING_BUDGET_MESSAGE,
+            "the budget message rides every llama.cpp request: {body}"
+        );
+        assert!(
+            body.get("reasoning_budget_tokens").is_none(),
+            "the budget itself stays the server's: {body}"
+        );
         assert!(
             !received[0].headers.contains_key("authorization"),
             "no key configured, so no Authorization header"
         );
+    }
+
+    /// DeepSeek has no thinking-budget fields.
+    #[tokio::test]
+    async fn deepseek_sends_no_budget_message() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string("data: [DONE]\n\n"),
+            )
+            .mount(&server)
+            .await;
+        let client = DeepseekClient::new(Ok(cfg(&server.uri())));
+        let request = ApiRequest {
+            model: "deepseek-v4-pro".into(),
+            messages: vec![json!({ "role": "user", "content": "hi" })],
+            tools: vec![],
+            max_tokens: None,
+            reasoning_effort: Some("high".into()),
+        };
+        let mut stream = client.complete(request).await.unwrap();
+        while stream.next().await.is_some() {}
+        let received = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+        assert!(body.get("reasoning_budget_message").is_none(), "{body}");
+    }
+
+    /// `/props` sits at the server root beside `/v1`; the probe reads the
+    /// template's effort levels and the slot context size from it.
+    #[tokio::test]
+    async fn llamacpp_probe_reads_props_beside_v1() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/props"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "default_generation_settings": { "n_ctx": 131072 },
+                "chat_template_caps": {
+                    "supports_reasoning_effort": true,
+                    "reasoning_effort_levels": ["low", "high", "xhigh"],
+                    "reasoning_effort_rejected": ["minimal", "medium", "max"]
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = DeepseekClient::new(Ok(llamacpp_cfg(&format!("{}/v1/", server.uri()))));
+        let facts = client.probe_server().await.expect("props parsed");
+        assert_eq!(
+            facts.effort_levels,
+            Some(vec!["low".to_string(), "high".to_string(), "xhigh".to_string()])
+        );
+        assert_eq!(facts.context_window, Some(131_072));
+    }
+
+    /// A server still loading its model (socket activation answers 503), a
+    /// body that is not JSON, or no server at all: the caller keeps its
+    /// defaults. DeepSeek is never probed.
+    #[tokio::test]
+    async fn llamacpp_probe_failures_yield_none() {
+        let loading = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/props"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("Loading model"))
+            .mount(&loading)
+            .await;
+        let client = DeepseekClient::new(Ok(llamacpp_cfg(&format!("{}/v1", loading.uri()))));
+        assert_eq!(client.probe_server().await, None);
+
+        let garbled = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/props"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html>"))
+            .mount(&garbled)
+            .await;
+        let client = DeepseekClient::new(Ok(llamacpp_cfg(&format!("{}/v1", garbled.uri()))));
+        assert_eq!(client.probe_server().await, None);
+
+        let client = DeepseekClient::new(Ok(llamacpp_cfg("http://127.0.0.1:9/v1")));
+        assert_eq!(client.probe_server().await, None);
+
+        let deepseek = MockServer::start().await;
+        let client = DeepseekClient::new(Ok(cfg(&deepseek.uri())));
+        assert_eq!(client.probe_server().await, None);
+        assert!(deepseek.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn props_url_strips_v1() {
+        assert_eq!(props_url("http://127.0.0.1:8090/v1"), "http://127.0.0.1:8090/props");
+        assert_eq!(props_url("http://127.0.0.1:8090/v1/"), "http://127.0.0.1:8090/props");
+        assert_eq!(props_url("http://gpu-box:9000"), "http://gpu-box:9000/props");
+    }
+
+    /// A reply cut off at a token limit is reported, so the loop does not
+    /// take it for a finished answer.
+    #[tokio::test]
+    async fn length_finish_yields_truncated_before_done() {
+        let body = [
+            r#"data: {"choices":[{"finish_reason":null,"index":0,"delta":{"reasoning_content":"thinking..."}}]}"#,
+            r#"data: {"choices":[{"finish_reason":"length","index":0,"delta":{}}]}"#,
+            "data: [DONE]",
+            "",
+        ]
+        .join("\n\n");
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(body),
+            )
+            .mount(&server)
+            .await;
+        let client = DeepseekClient::new(Ok(llamacpp_cfg(&server.uri())));
+        let request = ApiRequest {
+            model: "qwen4-35b-a3b".into(),
+            messages: vec![json!({ "role": "user", "content": "hi" })],
+            tools: vec![],
+            max_tokens: None,
+            reasoning_effort: None,
+        };
+        let events: Vec<ApiEvent> = client
+            .complete(request)
+            .await
+            .unwrap()
+            .map(|e| e.unwrap())
+            .collect()
+            .await;
+        let truncated = events
+            .iter()
+            .position(|e| matches!(e, ApiEvent::Truncated))
+            .expect("Truncated emitted");
+        let done = events
+            .iter()
+            .position(|e| matches!(e, ApiEvent::Done(_)))
+            .expect("Done emitted");
+        assert!(truncated < done, "{events:?}");
     }
 
     /// llama-server's stream, as captured from v1.1.0 (Qwen3.8 template):

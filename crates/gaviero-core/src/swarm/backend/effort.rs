@@ -7,7 +7,7 @@
 //! | Codex | the installed CLI's catalog, else [`super::codex`]'s static table |
 //! | Claude | Claude Code's model-config docs — the CLI lists no per-model data |
 //! | DeepSeek / dsh | `GET /models` (`supported_levels`) |
-//! | llama.cpp | the levels llama-server's Qwen templates accept ([`super::llamacpp`]) |
+//! | llama.cpp | `GET /props` once a session has asked the server, else `low, high` ([`super::llamacpp`]) |
 //! | Cursor | none: effort is part of the model id |
 //! | Ollama / local | none: effort is not used |
 //!
@@ -57,7 +57,14 @@ pub fn effort_support(model_spec: &str) -> EffortSupport {
         "codex" | "codex-app-server" => EffortSupport::Levels(codex::codex_effort_levels(model)),
         "claude" => claude_support(model),
         "deepseek" | "dsh" => EffortSupport::Levels(owned(&["low", "high", "max"])),
-        "llamacpp" => EffortSupport::Levels(owned(llamacpp::LLAMACPP_EFFORT_LEVELS)),
+        "llamacpp" => {
+            let levels = llamacpp::effort_levels(model);
+            if levels.is_empty() {
+                EffortSupport::Ignored
+            } else {
+                EffortSupport::Levels(levels)
+            }
+        }
         "cursor" => EffortSupport::InModelId,
         // agy ids carry the level (`gemini-4-neon-xhigh`); its `thought_level`
         // option is never sent.
@@ -84,6 +91,12 @@ fn claude_support(model: &str) -> EffortSupport {
         return EffortSupport::Levels(owned(&["low", "medium", "high", "max"]));
     }
     EffortSupport::Levels(owned(&["low", "medium", "high", "xhigh", "max"]))
+}
+
+/// Position of `level` on the reasoning ladder, weakest first; `None` for
+/// anything that is not a level (`auto`, `off`, unknown names).
+pub(crate) fn level_rank(level: &str) -> Option<usize> {
+    LEVEL_LADDER.iter().position(|l| *l == level)
 }
 
 /// The strongest offered level at or below `requested`, else the weakest
@@ -348,17 +361,51 @@ mod tests {
         assert!(effort_summary("ollama:llama3").contains("does not use"));
     }
 
-    /// `max` / `minimal` would be an HTTP 400 from llama-server's Qwen
-    /// templates, so a script asking for them is refused and chat moves the
-    /// level onto one the server takes.
+    /// Before any session has asked the server, only the levels every known
+    /// llama-server template takes are offered: a script asking for another
+    /// is refused and chat moves the level onto one of them.
     #[test]
-    fn llamacpp_offers_only_the_levels_llama_server_accepts() {
-        let spec = "llamacpp:qwen3.8-27b";
-        assert_eq!(levels(spec), ["low", "medium", "high"]);
-        assert_eq!(effort_problem(spec, "medium"), None);
-        assert!(effort_problem(spec, "max").is_some());
+    fn llamacpp_offers_safe_levels_before_the_server_is_asked() {
+        let spec = "llamacpp:llamacpp-test-never-probed";
+        assert_eq!(levels(spec), ["low", "high"]);
+        assert!(effort_problem(spec, "medium").is_some());
+        assert!(effort_problem(spec, "xhigh").is_some());
         assert_eq!(fit_effort(spec, "max"), "high");
+        assert_eq!(fit_effort(spec, "medium"), "low");
         assert_eq!(fit_effort(spec, "minimal"), "low");
         assert_eq!(fit_effort(spec, "auto"), "auto");
+    }
+
+    /// After a probe the server's own list rules: Qwen4 takes `xhigh` and
+    /// answers `medium` with HTTP 400, so `medium` is refused and moved.
+    #[test]
+    fn llamacpp_offers_what_the_server_reported() {
+        let model = "llamacpp-test-qwen4-levels";
+        let spec = format!("llamacpp:{model}");
+        llamacpp::record_server_facts(
+            model,
+            llamacpp::ServerFacts {
+                effort_levels: Some(owned(&["low", "high", "xhigh"])),
+                context_window: Some(131_072),
+            },
+        );
+        assert_eq!(levels(&spec), ["low", "high", "xhigh"]);
+        assert_eq!(effort_problem(&spec, "xhigh"), None);
+        assert!(effort_problem(&spec, "medium").is_some());
+        assert_eq!(fit_effort(&spec, "max"), "xhigh");
+        assert_eq!(fit_effort(&spec, "medium"), "low");
+        assert_eq!(effort_summary(&spec), "low, high, xhigh");
+
+        let none = "llamacpp-test-template-without-effort";
+        llamacpp::record_server_facts(
+            none,
+            llamacpp::ServerFacts {
+                effort_levels: Some(vec![]),
+                context_window: None,
+            },
+        );
+        let spec = format!("llamacpp:{none}");
+        assert_eq!(effort_support(&spec), EffortSupport::Ignored);
+        assert_eq!(fit_effort(&spec, "high"), "auto");
     }
 }

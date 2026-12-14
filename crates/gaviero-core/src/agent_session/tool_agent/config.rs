@@ -189,17 +189,31 @@ impl ApiDialect {
         }
     }
 
-    /// The `reasoning_effort` to send for gaviero's `effort`, or `None` to send
-    /// none. DeepSeek always gets a level (thinking is always on there); a
-    /// llama-server gets one only when the user chose a level, otherwise its
-    /// chat template's default (or `--chat-template-kwargs`) applies.
-    pub fn reasoning_effort(self, effort: Option<&str>) -> Option<&'static str> {
+    /// The `reasoning_effort` to send to `model` (the API model id) for
+    /// gaviero's `effort`, or `None` to send none. DeepSeek always gets a level
+    /// (thinking is always on there); a llama-server gets one only when the
+    /// user chose a level — moved onto the nearest one its chat template
+    /// accepts, as last reported by the server — otherwise its template's
+    /// default (or `--reasoning-effort` / `--chat-template-kwargs`) applies.
+    pub fn reasoning_effort(self, model: &str, effort: Option<&str>) -> Option<&'static str> {
         match self {
             Self::Deepseek => Some(crate::swarm::backend::deepseek::deepseek_reasoning_effort(
                 effort,
             )),
+            Self::LlamaCpp => effort.and_then(|effort| {
+                crate::swarm::backend::llamacpp::reasoning_effort_for_llamacpp(model, effort)
+            }),
+        }
+    }
+
+    /// The `reasoning_budget_message` to send, if any: llama-server inserts it
+    /// when the reasoning reaches its thinking budget. DeepSeek has no such
+    /// field.
+    pub fn reasoning_budget_message(self) -> Option<&'static str> {
+        match self {
+            Self::Deepseek => None,
             Self::LlamaCpp => {
-                effort.and_then(crate::swarm::backend::llamacpp::reasoning_effort_for_llamacpp)
+                Some(crate::swarm::backend::llamacpp::LLAMACPP_REASONING_BUDGET_MESSAGE)
             }
         }
     }
@@ -569,19 +583,23 @@ mod tests {
         assert_eq!(cfg.base_url, "http://gpu-box:9000/v1");
     }
 
-    /// llama-server's Qwen templates refuse `max`/`minimal` with HTTP 400, so
-    /// the llama.cpp map sends only `low|medium|high`, and nothing when no
+    /// llama-server answers a level its template rejects with HTTP 400, so
+    /// before the server has been asked the llama.cpp map sends only
+    /// `low | high` (accepted by every known template), and nothing when no
     /// level was chosen (the template's default applies).
     #[test]
     fn dialect_effort_and_thinking_toggle() {
-        assert_eq!(ApiDialect::Deepseek.reasoning_effort(None), Some("high"));
-        assert_eq!(ApiDialect::Deepseek.reasoning_effort(Some("max")), Some("max"));
+        let model = "llamacpp-test-dialect-effort";
+        assert_eq!(ApiDialect::Deepseek.reasoning_effort(model, None), Some("high"));
+        assert_eq!(ApiDialect::Deepseek.reasoning_effort(model, Some("max")), Some("max"));
         assert!(ApiDialect::Deepseek.sends_thinking_toggle());
-        assert_eq!(ApiDialect::LlamaCpp.reasoning_effort(None), None);
-        assert_eq!(ApiDialect::LlamaCpp.reasoning_effort(Some("auto")), None);
-        assert_eq!(ApiDialect::LlamaCpp.reasoning_effort(Some("medium")), Some("medium"));
-        assert_eq!(ApiDialect::LlamaCpp.reasoning_effort(Some("max")), Some("high"));
+        assert_eq!(ApiDialect::Deepseek.reasoning_budget_message(), None);
+        assert_eq!(ApiDialect::LlamaCpp.reasoning_effort(model, None), None);
+        assert_eq!(ApiDialect::LlamaCpp.reasoning_effort(model, Some("auto")), None);
+        assert_eq!(ApiDialect::LlamaCpp.reasoning_effort(model, Some("medium")), Some("low"));
+        assert_eq!(ApiDialect::LlamaCpp.reasoning_effort(model, Some("max")), Some("high"));
         assert!(!ApiDialect::LlamaCpp.sends_thinking_toggle());
+        assert!(ApiDialect::LlamaCpp.reasoning_budget_message().is_some());
         assert_eq!(ApiDialect::from_provider("llamacpp"), Some(ApiDialect::LlamaCpp));
         assert_eq!(ApiDialect::from_provider("ollama"), None);
     }
