@@ -36,6 +36,12 @@ pub(crate) fn scrollback_lines() -> usize {
     gaviero_core::terminal::TerminalConfig::default().scrollback_lines as usize
 }
 
+/// Columns a shell tab's screen gets of the host's `cols`: the last one
+/// is its history scrollbar's.
+pub(crate) fn screen_cols(cols: u16) -> u16 {
+    cols.saturating_sub(crate::panels::terminal::SCROLLBAR_COLS)
+}
+
 /// Variables that make a gaviero a supervised child or a host's tab. A
 /// shell tab inherits none, even when the host itself was started from a
 /// shell that had them: a gaviero started in the shell supervises itself.
@@ -257,6 +263,29 @@ pub(crate) fn mouse(screen: &vt100::Screen, pointer: Pointer, selecting: bool) -
     ShellMouse::Keys(arrow.repeat(WHEEL_LINES))
 }
 
+/// What the left button does on a shell tab's history scrollbar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BarMouse {
+    /// Show the history at the pointer's row (press on the bar, or a drag
+    /// that started there).
+    Jump,
+    /// The drag that started on the bar is over.
+    End,
+}
+
+/// Decide a mouse event for the scrollbar, before [`mouse`]: `on_bar`, the
+/// pointer is on the scrollbar's column; `dragging`, a drag started there.
+/// The bar is outside the program's screen, so a press on it is the host's
+/// even when the program takes the mouse. `None`: not the bar's.
+pub(crate) fn scrollbar_mouse(pointer: Pointer, on_bar: bool, dragging: bool) -> Option<BarMouse> {
+    match pointer {
+        Pointer::Drag if dragging => Some(BarMouse::Jump),
+        Pointer::Release if dragging => Some(BarMouse::End),
+        Pointer::Press if on_bar => Some(BarMouse::Jump),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,5 +441,30 @@ mod tests {
         let tui = screen(b"\x1b[?1000h");
         assert_eq!(mouse(tui.screen(), Pointer::Drag, true), ShellMouse::SelectExtend);
         assert_eq!(mouse(tui.screen(), Pointer::Release, true), ShellMouse::SelectEnd);
+    }
+
+    #[test]
+    fn the_screen_leaves_one_column_to_the_scrollbar() {
+        assert_eq!(screen_cols(80), 79);
+        assert_eq!(screen_cols(0), 0);
+    }
+
+    #[test]
+    fn the_scrollbar_takes_presses_on_it_and_its_own_drags() {
+        use BarMouse::{End, Jump};
+        // A press on the bar jumps there, whatever the program asked for.
+        assert_eq!(scrollbar_mouse(Pointer::Press, true, false), Some(Jump));
+        // Its drag follows the pointer anywhere, and ends on release.
+        assert_eq!(scrollbar_mouse(Pointer::Drag, false, true), Some(Jump));
+        assert_eq!(scrollbar_mouse(Pointer::Drag, true, true), Some(Jump));
+        assert_eq!(scrollbar_mouse(Pointer::Release, false, true), Some(End));
+        // Everything else is the screen's: presses beside the bar, drags and
+        // releases of a text selection, the wheel (on the bar too).
+        assert_eq!(scrollbar_mouse(Pointer::Press, false, false), None);
+        assert_eq!(scrollbar_mouse(Pointer::Drag, true, false), None);
+        assert_eq!(scrollbar_mouse(Pointer::Release, true, false), None);
+        assert_eq!(scrollbar_mouse(Pointer::Wheel { up: true }, true, false), None);
+        assert_eq!(scrollbar_mouse(Pointer::Wheel { up: false }, false, true), None);
+        assert_eq!(scrollbar_mouse(Pointer::Other, true, true), None);
     }
 }

@@ -978,11 +978,11 @@ impl Host {
         self.active_session().is_some_and(|s| s.shell.is_some())
     }
 
-    /// The active tab is a shell tab with a mouse selection being dragged:
-    /// the pointer over the tab bar then still belongs to it.
+    /// The active tab is a shell tab with a mouse selection or a scrollbar
+    /// drag under way: the pointer over the tab bar then still belongs to it.
     fn shell_selecting(&self) -> bool {
         self.active_session()
-            .is_some_and(|s| s.shell.is_some() && s.selection.dragging)
+            .is_some_and(|s| s.shell.is_some() && (s.selection.dragging || s.scrollbar_drag))
     }
 
     /// A mouse event over the active shell tab's screen (`shell::mouse`):
@@ -990,10 +990,32 @@ impl Host {
     /// asked for mouse input; the wheel otherwise scrolls the tab's history
     /// and the left button selects text, copied when it comes up. `row` is
     /// the screen row, `None` over the tab bar (a selection dragged there).
+    /// The column right of the screen is the history scrollbar
+    /// (`shell::scrollbar_mouse`): press or drag there shows the history at
+    /// that row.
     fn shell_mouse(&mut self, pointer: shell::Pointer, row: Option<u16>, col: u16, reports: Vec<String>) {
         let Some(s) = self.sessions.get_mut(self.active) else {
             return;
         };
+        let on_bar = row.is_some() && col >= s.parser.screen().size().1;
+        match shell::scrollbar_mouse(pointer, on_bar, s.scrollbar_drag) {
+            Some(shell::BarMouse::Jump) => {
+                if !s.scrollbar_drag {
+                    s.selection.clear();
+                    s.scrollbar_drag = true;
+                }
+                s.scroll_to_track_row(row.unwrap_or(0));
+                self.dirty = true;
+                return;
+            }
+            Some(shell::BarMouse::End) => {
+                s.scrollbar_drag = false;
+                return;
+            }
+            // A press elsewhere: any drag whose release was lost is over.
+            None if pointer == shell::Pointer::Press => s.scrollbar_drag = false,
+            None => {}
+        }
         match shell::mouse(s.parser.screen(), pointer, s.selection.dragging) {
             shell::ShellMouse::Forward => {
                 for report in reports {

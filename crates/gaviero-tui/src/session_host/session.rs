@@ -222,6 +222,14 @@ pub(crate) struct Session {
     /// the screen, copied when the button comes up, cleared by input, a new
     /// click or a resize. A gaviero session selects for itself.
     pub selection: TerminalSelectionState,
+    /// A shell tab's rows of history above its screen, for its scrollbar:
+    /// measured whenever output or a resize may change it, because drawing
+    /// only reads the screen ([`crate::panels::terminal::history_rows`]
+    /// needs it mutable). Always 0 for a gaviero session.
+    pub history: usize,
+    /// The left button went down on a shell tab's scrollbar and is held:
+    /// moves show the history at the pointer's row.
+    pub scrollbar_drag: bool,
     /// The picture ids this tab may use (`pictures::kitty::slot_range`):
     /// `None` for a shell tab, with the host's pictures off, or when no slot
     /// was free.
@@ -346,7 +354,7 @@ pub(crate) fn spawn(
     cell_px: (u16, u16),
 ) -> Result<Session> {
     let rows = rows.max(2);
-    let cols = cols.max(10);
+    let cols = if target.is_shell() { shell::screen_cols(cols) } else { cols }.max(10);
     let launch_state = launch_state_path(state_dir, id);
     let control = state_dir.join(format!("{id}.ctl"));
 
@@ -442,6 +450,8 @@ pub(crate) fn spawn(
         focus_sent: None,
         shell: target.is_shell().then(|| ShellWatch::new(Instant::now())),
         selection: TerminalSelectionState::default(),
+        history: 0,
+        scrollbar_drag: false,
         slot,
         splitter: slot.map(Splitter::new),
     })
@@ -462,6 +472,22 @@ impl Session {
             self.selection.clear();
         }
         self.send(bytes);
+    }
+
+    /// Show the history that row `row` of a shell tab's scrollbar stands
+    /// for (the bar is as tall as the screen; rows past it are the bottom).
+    pub fn scroll_to_track_row(&mut self, row: u16) {
+        let screen = self.parser.screen_mut();
+        let track = screen.size().0;
+        let to = crate::panels::terminal::scrollback_at_track_row(row, track, self.history);
+        screen.set_scrollback(to);
+    }
+
+    /// Re-measure a shell tab's history ([`Self::history`]).
+    fn measure_history(&mut self) {
+        if self.shell.is_some() {
+            self.history = crate::panels::terminal::history_rows(self.parser.screen_mut());
+        }
     }
 
     /// Scroll a shell tab's history view by one wheel notch.
@@ -553,6 +579,7 @@ impl Session {
             self.send(replies);
         }
         if self.shell.is_some() {
+            self.measure_history();
             self.refresh_shell_activity();
         } else {
             let title = self.parser.callbacks().title.as_deref();
@@ -595,13 +622,16 @@ impl Session {
     }
 
     /// `cell_px` as for [`spawn`].
+    /// `cols` is the host's width: a shell tab's screen leaves the last
+    /// column to its scrollbar ([`shell::screen_cols`]).
     pub fn resize(&mut self, rows: u16, cols: u16, cell_px: (u16, u16)) {
         let rows = rows.max(2);
-        let cols = cols.max(10);
+        let cols = if self.shell.is_some() { shell::screen_cols(cols) } else { cols }.max(10);
         let _ = self.master.resize(pty_size(rows, cols, cell_px));
         self.parser.screen_mut().set_size(rows, cols);
         // The text moves under it: a selection would no longer mark it.
         self.selection.clear();
+        self.measure_history();
     }
 
     /// The child's exit code once it has exited; `None` while it runs.
