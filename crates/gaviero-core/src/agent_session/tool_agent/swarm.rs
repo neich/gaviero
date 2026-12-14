@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 use crate::observer::AcpObserver;
 use crate::types::FileScope;
 
+use super::ApiClient;
 use super::client::DeepseekClient;
 use super::config::ApiDialect;
 use super::policy::ToolPolicy;
@@ -71,9 +72,18 @@ pub async fn run_turn(
         ToolRegistry::from_names(&req.allowed_tools)
     };
 
+    // A llama-server says which effort levels its template accepts and how
+    // large its context is; ask before the level is mapped. A failed probe
+    // leaves the safe defaults in place.
+    if req.dialect == ApiDialect::LlamaCpp
+        && let Some(facts) = client.probe_server().await
+    {
+        crate::swarm::backend::llamacpp::record_server_facts(&req.model, facts);
+    }
+
     // Resolve before the request is decomposed. DeepSeek always gets a level
     // (thinking is always on, so never `off`); llama.cpp only a chosen one.
-    let reasoning_effort = req.dialect.reasoning_effort(req.effort.as_deref());
+    let reasoning_effort = req.dialect.reasoning_effort(&req.model, req.effort.as_deref());
 
     let messages = build_messages(&req.system_prompt, None, req.user_prompt.as_str());
     let snapshot = Arc::new(TokioMutex::new(TurnSnapshot::new()));

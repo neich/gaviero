@@ -87,6 +87,9 @@ pub enum ApiEvent {
     /// across SSE fragments and parsed into [`ToolCall::args`].
     ToolCall(ToolCall),
     Usage(TokenUsage),
+    /// The server stopped generating at a token limit (`finish_reason:
+    /// "length"`), not because the model finished. Sent before `Done`.
+    Truncated,
     Done(StopReason),
     Error(String),
 }
@@ -109,6 +112,13 @@ pub trait ApiClient: Send + Sync {
         &self,
         request: ApiRequest,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ApiEvent>> + Send>>>;
+
+    /// Ask the server what it accepts (a llama-server's `GET /props`).
+    /// `None` when the server has nothing to say or could not be asked; the
+    /// caller then keeps its defaults.
+    async fn probe_server(&self) -> Option<crate::swarm::backend::llamacpp::ServerFacts> {
+        None
+    }
 }
 
 /// In-process tool-agent session: the multi-round loop in [`agent_loop`] over
@@ -153,6 +163,9 @@ pub struct ToolAgentSession {
     /// Whether [`Self::connect_extra_servers`] has run. Connections live in
     /// the registry's `RemoteMcpTool`s and close when the session drops.
     extra_servers_connected: bool,
+    /// Whether the server has answered [`ApiClient::probe_server`]. A failed
+    /// probe (server still loading, `/props` missing) is retried next turn.
+    server_probed: bool,
 }
 
 impl ToolAgentSession {
@@ -288,7 +301,34 @@ impl ToolAgentSession {
             host_capture,
             session_read_folders,
             extra_servers_connected: false,
+            server_probed: false,
         }
+    }
+
+    /// Ask a llama-server, once per session, which effort levels its template
+    /// accepts and how large its context is. The levels are recorded for
+    /// [`crate::swarm::backend::effort::effort_support`] under this session's
+    /// model id; the context size replaces the 64K default that replay
+    /// compaction is sized against. DeepSeek publishes neither here.
+    async fn probe_server(&mut self) {
+        if self.server_probed || self.dialect != ApiDialect::LlamaCpp {
+            return;
+        }
+        let Some(facts) = self.client.probe_server().await else {
+            return;
+        };
+        self.server_probed = true;
+        if let Some(window) = facts.context_window {
+            self.profile.max_context_tokens = Some(window);
+            self.compaction = CompactionPolicy::for_context_window(Some(window));
+        }
+        tracing::debug!(
+            model = %self.model,
+            levels = ?facts.effort_levels,
+            context_window = ?facts.context_window,
+            "llama-server reported its effort levels and context size"
+        );
+        crate::swarm::backend::llamacpp::record_server_facts(&self.model, facts);
     }
 
     /// Connect every permitted `mcp.extraServers` entry and register its
@@ -401,6 +441,9 @@ impl AgentSession for ToolAgentSession {
         &mut self,
         mut turn: Turn,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<UnifiedStreamEvent>> + Send>>> {
+        // Before compaction (sized by the server's window) and before the
+        // effort is mapped (onto the server's levels).
+        self.probe_server().await;
         apply_replay_compaction(&mut turn, &self.compaction, self.profile.max_context_tokens);
         self.connect_extra_servers().await;
 
@@ -418,9 +461,10 @@ impl AgentSession for ToolAgentSession {
         // the turn's value wins over the session default. DeepSeek's thinking
         // mode is always on, so an unset/`off`/`auto` effort becomes its
         // `high` rather than nothing; llama.cpp sends a level only when one
-        // was chosen, leaving the chat template's default otherwise.
+        // was chosen — the nearest the server accepts — leaving the chat
+        // template's default otherwise.
         let effort = turn.effort.as_deref().unwrap_or(self.effort.as_str());
-        let reasoning_effort = self.dialect.reasoning_effort(Some(effort));
+        let reasoning_effort = self.dialect.reasoning_effort(&self.model, Some(effort));
         let snapshot = Arc::new(TokioMutex::new(TurnSnapshot::new()));
         let ctx = ToolCtx {
             workspace_root: self.workspace_root.clone(),

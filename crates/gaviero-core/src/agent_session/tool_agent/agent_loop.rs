@@ -11,6 +11,7 @@
 
 use futures::StreamExt;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
@@ -37,6 +38,25 @@ restate the plan. Report only what the next turn needs to resume without
 re-deriving it: (1) what you already established or changed, naming the exact
 files and symbols; (2) what you verified and how; (3) the concrete next steps
 that remain. Assume the reader has none of your tool output.";
+
+/// Sent once per turn after a round that produced neither visible text nor a
+/// tool call (a reasoning-only reply, or nothing): Qwen4 can stop right after
+/// thinking. A short instruction at the *end* of the context is what restored
+/// correct behaviour in the reported cases (QwenLM/Qwen4#16, 79/80), where the
+/// same rule in the system prompt did not.
+const EMPTY_ROUND_NUDGE: &str = "Your last reply ended without an answer or a tool call. \
+Act now: call a tool, or give your final answer.";
+
+/// Identical calls (same tool, same arguments) in one turn after which each
+/// result carries a note telling the model to stop repeating itself.
+const REPEAT_NUDGE_AT: u32 = 3;
+
+/// Identical calls after which the call is not run and the turn hands off.
+const REPEAT_STOP_AT: u32 = 5;
+
+/// Tools whose success changes the files, so a repeated read or search after
+/// them is legitimate: a successful call resets the repeat counts.
+const EDIT_TOOLS: [&str; 3] = ["Write", "Edit", "MultiEdit"];
 
 /// Runaway bounds for one turn.
 pub(crate) struct LoopLimits {
@@ -107,8 +127,12 @@ pub(crate) async fn run_agent_loop(
     let mut in_thinking = false;
     let mut total_cost = 0.0_f64;
     let reasoning_effort = reasoning_effort.map(str::to_string);
+    // Whether this turn already retried an empty round.
+    let mut nudged_empty = false;
+    // `name + args` → calls this turn since the last successful edit.
+    let mut call_counts: HashMap<String, u32> = HashMap::new();
 
-    for _round in 0..limits.max_rounds {
+    for round in 0..limits.max_rounds {
         if cancel.is_cancelled() {
             return LoopOutcome {
                 visible,
@@ -143,6 +167,7 @@ pub(crate) async fn run_agent_loop(
         let mut round_reasoning = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         let mut round_err: Option<String> = None;
+        let mut round_truncated = false;
 
         loop {
             let event = tokio::select! {
@@ -191,6 +216,7 @@ pub(crate) async fn run_agent_loop(
                         output_tokens: usage.output_tokens,
                     });
                 }
+                Ok(ApiEvent::Truncated) => round_truncated = true,
                 Ok(ApiEvent::Done(_)) => break,
                 Ok(ApiEvent::Error(m)) => round_err = Some(m),
                 Err(e) => {
@@ -212,6 +238,34 @@ pub(crate) async fn run_agent_loop(
         }
 
         if tool_calls.is_empty() {
+            if round_truncated {
+                // No retry: with no `max_tokens` sent, the limit hit is the
+                // server's context window, and a retry would hit it again.
+                let marker = "\n\n[stopped: the server cut the reply off at its token limit \
+                              (finish_reason \"length\"); the conversation may have filled \
+                              its context window]\n\n";
+                observer.on_stream_chunk(marker);
+                visible.push_str(marker);
+            } else if round_text.trim().is_empty() {
+                // Only with a round left: on the last one the loop would fall
+                // through to the hand-off, whose instruction must follow tool
+                // results, never this nudge.
+                if !nudged_empty && round + 1 < limits.max_rounds {
+                    nudged_empty = true;
+                    observer.on_streaming_status("Empty reply; asking the model to continue...");
+                    messages.push(json!({
+                        "role": "assistant",
+                        "content": "",
+                        "reasoning_content": round_reasoning,
+                    }));
+                    messages.push(json!({ "role": "user", "content": EMPTY_ROUND_NUDGE }));
+                    continue;
+                }
+                let marker =
+                    "\n\n[stopped: the model ended its turn without a reply or a tool call]\n\n";
+                observer.on_stream_chunk(marker);
+                visible.push_str(marker);
+            }
             return LoopOutcome {
                 visible,
                 error: None,
@@ -224,6 +278,7 @@ pub(crate) async fn run_agent_loop(
             &tool_calls,
             &round_reasoning,
         ));
+        let mut repeat_stop: Option<String> = None;
         for call in &tool_calls {
             if cancel.is_cancelled() {
                 return LoopOutcome {
@@ -241,13 +296,44 @@ pub(crate) async fn run_agent_loop(
             observer.on_streaming_status(&format!("Using {}...", call.name));
 
             let started = std::time::Instant::now();
-            let (content, is_error) = match tools.get(&call.name) {
-                Some(tool) => {
-                    let outcome = tool.run(call.args.clone(), ctx).await;
-                    (outcome.content, outcome.is_error)
-                }
-                None => (format!("Error: unknown tool '{}'", call.name), true),
+            let repeats = {
+                let n = call_counts
+                    .entry(format!("{}\u{1f}{}", call.name, call.args))
+                    .or_insert(0);
+                *n += 1;
+                *n
             };
+            let (content, is_error) = if repeats >= REPEAT_STOP_AT {
+                repeat_stop.get_or_insert_with(|| call.name.clone());
+                (
+                    format!(
+                        "Not run: this is call {repeats} to {} with exactly these arguments \
+                         in this turn. The turn is stopping.",
+                        call.name
+                    ),
+                    true,
+                )
+            } else {
+                let (mut content, is_error) = match tools.get(&call.name) {
+                    Some(tool) => {
+                        let outcome = tool.run(call.args.clone(), ctx).await;
+                        (outcome.content, outcome.is_error)
+                    }
+                    None => (format!("Error: unknown tool '{}'", call.name), true),
+                };
+                if repeats >= REPEAT_NUDGE_AT {
+                    content.push_str(&format!(
+                        "\n\n[gaviero: you have made this exact {} call {repeats} times this \
+                         turn. Do not repeat it: use the results you already have, try a \
+                         different approach, or give your answer.]",
+                        call.name
+                    ));
+                }
+                (content, is_error)
+            };
+            if !is_error && EDIT_TOOLS.contains(&call.name.as_str()) {
+                call_counts.clear();
+            }
             observer.on_tool_call_completed(&crate::observer::ToolCallOutcome {
                 name: &call.name,
                 tool_use_id: (!call.id.is_empty()).then_some(call.id.as_str()),
@@ -260,6 +346,27 @@ pub(crate) async fn run_agent_loop(
                 duration: Some(started.elapsed()),
             });
             messages.push(tool_result_msg(&call.id, &content));
+        }
+
+        // A model calling the same tool with the same arguments over and over
+        // is looping; a hand-off ends the turn with what it has established.
+        if let Some(name) = repeat_stop {
+            let marker = format!(
+                "\n\n[stopped: {name} was called {REPEAT_STOP_AT} times with the same \
+                 arguments; asking for a hand-off]\n\n"
+            );
+            return finish_with_handoff(
+                client,
+                observer,
+                model,
+                reasoning_effort.as_deref(),
+                &messages,
+                cancel,
+                &marker,
+                visible,
+                total_cost,
+            )
+            .await;
         }
 
         // Checked only here, after this round's tool results are appended, so
@@ -426,7 +533,7 @@ async fn handoff_round(
             }
             // A tools-disabled request should not yield calls; ignore any that
             // arrive rather than inventing tool results for them.
-            Ok(ApiEvent::ToolCall(_) | ApiEvent::Reasoning(_)) => {}
+            Ok(ApiEvent::ToolCall(_) | ApiEvent::Reasoning(_) | ApiEvent::Truncated) => {}
             Ok(ApiEvent::Done(_) | ApiEvent::Error(_)) => break,
             Err(_) => break,
         }
@@ -746,6 +853,239 @@ mod tests {
         .await;
         assert!(outcome.error.is_none());
         assert!(outcome.visible.contains("recovered"));
+    }
+
+    fn recording(rounds: Vec<Vec<ApiEvent>>) -> RecordingClient {
+        RecordingClient {
+            rounds: Mutex::new(VecDeque::from(rounds)),
+            seen: Mutex::new(Vec::new()),
+            seen_effort: Mutex::new(Vec::new()),
+        }
+    }
+
+    async fn run_with(client: &dyn ApiClient, observer: &dyn AcpObserver) -> LoopOutcome {
+        let tools = ToolRegistry::new(vec![Box::new(EchoTool), Box::new(FakeEdit)]);
+        run_agent_loop(
+            client,
+            &tools,
+            &ctx(),
+            observer,
+            "m",
+            None,
+            initial_messages(),
+            &LoopLimits::default(),
+            &CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// A reasoning-only round (Qwen4 stopping right after its thinking) is
+    /// retried once: the round's reasoning on an empty assistant message, then
+    /// the nudge as the last message of the context.
+    #[tokio::test]
+    async fn empty_round_is_retried_once_with_a_nudge() {
+        let client = recording(vec![
+            vec![
+                ApiEvent::Reasoning("hmm".into()),
+                ApiEvent::Done(StopReason::EndTurn),
+            ],
+            vec![
+                ApiEvent::Text("answer".into()),
+                ApiEvent::Done(StopReason::EndTurn),
+            ],
+        ]);
+        let outcome = run_with(&client, &NoopObserver).await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert_eq!(outcome.visible, "answer");
+        let seen = client.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "exactly one retry");
+        let retry = &seen[1];
+        let n = retry.len();
+        assert_eq!(retry[n - 2]["role"], "assistant");
+        assert_eq!(retry[n - 2]["reasoning_content"], "hmm");
+        assert_eq!(retry[n - 1]["role"], "user");
+        assert_eq!(retry[n - 1]["content"], EMPTY_ROUND_NUDGE);
+    }
+
+    /// The retry is spent once per turn: a second empty round ends the turn
+    /// with a visible marker instead of a silent stop.
+    #[tokio::test]
+    async fn second_empty_round_ends_with_a_marker() {
+        let client = recording(vec![
+            vec![ApiEvent::Done(StopReason::EndTurn)],
+            vec![
+                ApiEvent::Reasoning("still thinking".into()),
+                ApiEvent::Done(StopReason::EndTurn),
+            ],
+            vec![
+                ApiEvent::Text("never requested".into()),
+                ApiEvent::Done(StopReason::EndTurn),
+            ],
+        ]);
+        let outcome = run_with(&client, &NoopObserver).await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert!(
+            outcome.visible.contains("without a reply or a tool call"),
+            "{}",
+            outcome.visible
+        );
+        assert!(!outcome.visible.contains("never requested"));
+        assert_eq!(client.seen.lock().unwrap().len(), 2);
+    }
+
+    /// On the last allowed round there is no retry (it would leave the nudge
+    /// for the hand-off to follow): the turn ends with the marker.
+    #[tokio::test]
+    async fn empty_last_round_is_not_retried() {
+        let client = recording(vec![
+            vec![
+                ApiEvent::Reasoning("hmm".into()),
+                ApiEvent::Done(StopReason::EndTurn),
+            ],
+            vec![
+                ApiEvent::Text("never requested".into()),
+                ApiEvent::Done(StopReason::EndTurn),
+            ],
+        ]);
+        let tools = ToolRegistry::new(vec![Box::new(EchoTool)]);
+        let limits = LoopLimits {
+            max_rounds: 1,
+            cost_ceiling_usd: None,
+        };
+        let outcome = run_agent_loop(
+            &client,
+            &tools,
+            &ctx(),
+            &NoopObserver,
+            "m",
+            None,
+            initial_messages(),
+            &limits,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert!(
+            outcome.visible.contains("without a reply or a tool call"),
+            "{}",
+            outcome.visible
+        );
+        assert_eq!(client.seen.lock().unwrap().len(), 1);
+    }
+
+    /// A reply cut off at the server's token limit is reported, not retried:
+    /// with no `max_tokens` sent, the limit is the context window.
+    #[tokio::test]
+    async fn truncated_round_is_reported_without_a_retry() {
+        let client = recording(vec![
+            vec![
+                ApiEvent::Reasoning("long thought".into()),
+                ApiEvent::Truncated,
+                ApiEvent::Done(StopReason::EndTurn),
+            ],
+            vec![
+                ApiEvent::Text("never requested".into()),
+                ApiEvent::Done(StopReason::EndTurn),
+            ],
+        ]);
+        let outcome = run_with(&client, &NoopObserver).await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert!(
+            outcome.visible.contains("finish_reason \"length\""),
+            "{}",
+            outcome.visible
+        );
+        assert_eq!(client.seen.lock().unwrap().len(), 1);
+    }
+
+    /// Five identical calls: the 3rd and 4th results carry the note, the 5th
+    /// is not run, and the turn hands off.
+    #[tokio::test]
+    async fn repeated_identical_calls_are_nudged_then_stopped() {
+        let mut rounds: Vec<Vec<ApiEvent>> = (0..5)
+            .map(|_| vec![tool_call("echo"), ApiEvent::Done(StopReason::ToolUse)])
+            .collect();
+        rounds.push(vec![
+            ApiEvent::Text("looped on echo; next: try grep".into()),
+            ApiEvent::Done(StopReason::EndTurn),
+        ]);
+        let client = recording(rounds);
+        let observer = CompletionObserver::default();
+        let outcome = run_with(&client, &observer).await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+
+        let completed = observer.completed.lock().unwrap().clone();
+        assert_eq!(completed.len(), 5);
+        assert!(!completed[1].content.contains("[gaviero:"), "{}", completed[1].content);
+        assert!(
+            completed[2].content.starts_with("echoed:")
+                && completed[2].content.contains("this exact echo call 3 times"),
+            "{}",
+            completed[2].content
+        );
+        assert!(completed[3].content.contains("4 times"), "{}", completed[3].content);
+        assert!(
+            completed[4].content.starts_with("Not run: this is call 5"),
+            "{}",
+            completed[4].content
+        );
+        assert!(completed[4].is_error);
+        assert!(
+            outcome.visible.contains("echo was called 5 times"),
+            "{}",
+            outcome.visible
+        );
+        assert!(outcome.visible.contains("next: try grep"), "{}", outcome.visible);
+        let seen = client.seen.lock().unwrap();
+        assert_eq!(seen.len(), 6, "five tool rounds, then the hand-off");
+        assert_eq!(
+            seen[5].last().unwrap()["content"],
+            HANDOFF_INSTRUCTION,
+            "the last request is the tools-disabled hand-off"
+        );
+    }
+
+    /// A successful edit changes what a repeated read or command returns, so
+    /// it resets the counts: eight identical calls around one edit never stop.
+    #[tokio::test]
+    async fn a_successful_edit_resets_the_repeat_counts() {
+        let mut rounds: Vec<Vec<ApiEvent>> = Vec::new();
+        for _ in 0..4 {
+            rounds.push(vec![tool_call("echo"), ApiEvent::Done(StopReason::ToolUse)]);
+        }
+        rounds.push(vec![tool_call("Edit"), ApiEvent::Done(StopReason::ToolUse)]);
+        for _ in 0..4 {
+            rounds.push(vec![tool_call("echo"), ApiEvent::Done(StopReason::ToolUse)]);
+        }
+        rounds.push(vec![
+            ApiEvent::Text("finished".into()),
+            ApiEvent::Done(StopReason::EndTurn),
+        ]);
+        let client = recording(rounds);
+        let observer = CompletionObserver::default();
+        let outcome = run_with(&client, &observer).await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert_eq!(outcome.visible, "finished");
+        let completed = observer.completed.lock().unwrap().clone();
+        assert_eq!(completed.len(), 9);
+        assert!(completed.iter().all(|c| !c.content.starts_with("Not run")));
+        assert!(!completed[6].content.contains("[gaviero:"), "2nd call after the edit");
+        assert!(completed[7].content.contains("3 times"), "3rd call after the edit");
+    }
+
+    /// An `Edit` that always succeeds, for the repeat-reset test.
+    struct FakeEdit;
+    #[async_trait::async_trait]
+    impl Tool for FakeEdit {
+        fn name(&self) -> &str {
+            "Edit"
+        }
+        fn schema(&self) -> Value {
+            json!({ "type": "function", "function": { "name": "Edit", "parameters": { "type": "object", "properties": {} } } })
+        }
+        async fn run(&self, _args: Value, _ctx: &ToolCtx) -> ToolOutcome {
+            ToolOutcome::ok("edited".to_string())
+        }
     }
 
     #[derive(Clone)]
