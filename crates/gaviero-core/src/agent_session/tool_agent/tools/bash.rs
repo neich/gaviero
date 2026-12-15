@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 
 use super::{Tool, ToolCtx, ToolOutcome};
+use crate::agent_session::tool_agent::policy::command_reads;
 
 pub struct BashTool;
 
@@ -49,18 +50,30 @@ impl Tool for BashTool {
 
         // The read rail applies to shell reads too: `cat .env` must not get
         // around the Read tool's refusal just because `cat` is allowlisted.
-        if let Some(reason) = crate::agent_session::tool_agent::policy::command_protected_path(
-            command,
-            &ctx.workspace_root,
-            &ctx.sensitive,
-            &ctx.workspace_root,
-        ) {
+        let reads = {
+            let command = command.to_string();
+            let root = ctx.workspace_root.clone();
+            let sensitive = ctx.sensitive.clone();
+            // It may list folders on disk.
+            tokio::task::spawn_blocking(move || command_reads(&command, &root, &sensitive, &root))
+                .await
+        };
+        let reads = match reads {
+            Ok(reads) => reads,
+            Err(e) => return ToolOutcome::error(format!("Blocked: could not check it: {e}")),
+        };
+        if let Some(reason) = reads.refusal {
             return ToolOutcome::error(format!("Blocked: {reason}"));
         }
 
         if let Err(e) = ctx
             .policy
-            .gate_bash(command, ctx.auto_approve, observer)
+            .gate_bash_with(
+                command,
+                ctx.auto_approve,
+                reads.unclear.is_none(),
+                observer,
+            )
             .await
         {
             return ToolOutcome::error(e);
@@ -177,7 +190,7 @@ fn truncate_output(text: &str, cap: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent_session::tool_agent::policy::{NoopObserver, ToolPolicy};
+    use crate::agent_session::tool_agent::policy::{NoopObserver, ScriptingObserver, ToolPolicy};
     use crate::agent_session::tool_agent::snapshot::TurnSnapshot;
     use crate::types::FileScope;
     use std::sync::Arc;
@@ -210,6 +223,49 @@ mod tests {
         let out = BashTool.run(json!({ "command": "ls f.txt" }), &ctx).await;
         assert!(!out.is_error, "{}", out.content);
         assert!(out.content.contains("f.txt"));
+    }
+
+    /// Runs `command` with the default allowlist; the prompts it caused.
+    async fn prompts_for(command: &str, approved: bool) -> Vec<String> {
+        let dir = tempdir().unwrap();
+        let observer = Arc::new(ScriptingObserver {
+            allow: true,
+            prompted: std::sync::Mutex::new(vec![]),
+        });
+        let mut ctx = bash_ctx(dir.path(), false);
+        ctx.observer = Some(observer.clone());
+        if approved {
+            ctx.policy.approved_tools = vec!["Bash".into()];
+        }
+        let out = BashTool.run(json!({ "command": command }), &ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        let prompted = observer.prompted.lock().unwrap();
+        prompted.clone()
+    }
+
+    #[tokio::test]
+    async fn a_command_whose_names_are_unclear_asks() {
+        // Every part is on the allowlist, but there are too many names.
+        let many = format!("echo{}", " a".repeat(5_000));
+        assert!(ToolPolicy::default().matches_allowlist(&many));
+        for command in ["echo $NOT_SET_ANYWHERE", &many] {
+            assert_eq!(prompts_for(command, false).await.len(), 1);
+            // `Bash` in `agent.approvedTools` runs without asking.
+            assert!(prompts_for(command, true).await.is_empty());
+        }
+        assert!(prompts_for("echo a", false).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_protected_file_under_another_name_is_blocked() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "SECRET=1").unwrap();
+        let ctx = bash_ctx(dir.path(), true);
+        for command in ["cat .env", "cat .env*", "F=.env; cat $F"] {
+            let out = BashTool.run(json!({ "command": command }), &ctx).await;
+            assert!(out.is_error, "{command}: {}", out.content);
+            assert!(out.content.contains("Blocked: "), "{}", out.content);
+        }
     }
 
     #[tokio::test]

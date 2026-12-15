@@ -224,8 +224,8 @@ pub enum ReadCheckAnswer {
     /// Answer "allow" without asking: an outside-read check on a Bash
     /// command the shell policy clears, every path of which is inside.
     Allow,
-    /// Ask the user: the command reads (or may read) this path or variable
-    /// outside the working directories.
+    /// Ask the user: the command reads (or may read) outside the working
+    /// directories. Carries the sentence the prompt adds ([`outside_note`]).
     Outside(String),
     /// Ask the user: not a request gaviero answers (the reason says why).
     Pass(String),
@@ -264,14 +264,18 @@ pub fn answer_read_check(
             "Bash is not approved and the command is not allowlisted".to_string(),
         );
     }
+    let home = dirs::home_dir();
     match bash_reads_stay_inside(
         command,
         reason.blocked_path.as_deref(),
         working_dirs,
-        dirs::home_dir().as_deref(),
+        home.as_deref(),
     ) {
         Ok(()) => ReadCheckAnswer::Allow,
-        Err(subject) => ReadCheckAnswer::Outside(subject),
+        Err(subject) => {
+            let home = home.map(|h| h.to_string_lossy().into_owned());
+            ReadCheckAnswer::Outside(outside_note(command, &subject, home.as_deref()))
+        }
     }
 }
 
@@ -281,7 +285,8 @@ pub fn answer_read_check(
 /// Lexical and conservative — anything it cannot place inside counts as
 /// outside: `blocked_path` (when Claude named one); every absolute token,
 /// `~` path and `$HOME` (quoted text included, so `python3 -c
-/// "open('/etc/x')"` is seen), `.` / `..` resolved; relative tokens that
+/// "open('/etc/x')"` is seen, except the `/` of a quoted `]/[`:
+/// [`blank_bracketed_slashes`]), `.` / `..` resolved; relative tokens that
 /// climb above their start (`..`, `../x`); `cd` alone and `cd -`; and every
 /// `$VAR` outside single quotes the command does not assign itself (`PWD`
 /// excepted). `/dev/null` and the std streams are not reads. A program
@@ -383,7 +388,7 @@ fn reads_stay_inside(
         return Err(format!("${name}"));
     }
 
-    for token in command.split(is_path_delimiter) {
+    for token in blank_bracketed_slashes(&command).split(is_path_delimiter) {
         let token = token.trim();
         if token.is_empty() {
             continue;
@@ -428,6 +433,76 @@ fn is_path_delimiter(c: char) -> bool {
             c,
             ';' | '&' | '|' | '<' | '>' | '(' | ')' | '{' | '}' | '[' | ']' | ',' | '=' | '\'' | '"' | '`'
         )
+}
+
+/// `command` with the lone `/` of a quoted `]/[` blanked: splitting at the
+/// brackets would leave a `/` token, the root folder, out of text like
+/// `'[..x]/[x..]'`. Even run by an inner shell, a `/` right after `]`
+/// continues a relative glob (`[ab]/[cd]`). Not so after `)` and `}`: they
+/// may close an expansion that is empty (`$(true)/[e]tc`), so those stay.
+fn blank_bracketed_slashes(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let (mut single, mut double) = (false, false);
+    let mut prev = '\0';
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if !single => {
+                out.push(c);
+                if let Some(escaped) = chars.next() {
+                    out.push(escaped);
+                    prev = escaped;
+                }
+                continue;
+            }
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            _ => {}
+        }
+        let text = (single || double) && c == '/' && prev == ']' && chars.peek() == Some(&'[');
+        out.push(if text { ' ' } else { c });
+        prev = c;
+    }
+    out
+}
+
+/// What the permission prompt says about `subject`, the path or variable
+/// [`bash_reads_stay_inside`] stopped at. A lone `/` is usually a slash in
+/// quoted text, and naming it as a path reads like a request for the whole
+/// drive, so it is shown with the text around it and what Allow covers.
+fn outside_note(command: &str, subject: &str, home: Option<&str>) -> String {
+    if shell_path_key(subject, cfg!(windows)).as_deref() != Some("") {
+        return format!("outside the workspace: {subject}");
+    }
+    let allow = "Allow runs only this command and opens no folder.";
+    let command = normalize_vars(command, home);
+    // Same length as `command`, so offsets fit both.
+    let scanned = blank_bracketed_slashes(&command);
+    let found = scanned.match_indices(subject).map(|(at, _)| at).find(|&at| {
+        scanned[..at].chars().next_back().is_none_or(is_path_delimiter)
+            && scanned[at + subject.len()..].chars().next().is_none_or(is_path_delimiter)
+    });
+    match found {
+        Some(at) => format!(
+            "gaviero cannot tell if the \"{subject}\" in `{}` is the root folder or just text. {allow}",
+            text_around(&command, at, at + subject.len())
+        ),
+        None => format!("it may read the root folder ({subject}). {allow}"),
+    }
+}
+
+/// `text[start..end]` with up to 24 characters on each side, on one line;
+/// `…` marks a cut. `start` and `end` are character boundaries.
+fn text_around(text: &str, start: usize, end: usize) -> String {
+    const SIDE: usize = 24;
+    let from = text[..start].char_indices().rev().take(SIDE).last().map_or(start, |(i, _)| i);
+    let to = text[end..].char_indices().nth(SIDE).map_or(text.len(), |(i, _)| end + i);
+    let shown = text[from..to].replace(['\n', '\r', '\t'], " ");
+    let (head, tail) = (
+        if from > 0 { "…" } else { "" },
+        if to < text.len() { "…" } else { "" },
+    );
+    format!("{head}{}{tail}", shown.trim())
 }
 
 /// `${NAME}` → `$NAME`, `$(pwd)` / `` `pwd` `` → `$PWD`, `$HOME` → `home`.
@@ -785,6 +860,63 @@ mod tests {
     }
 
     #[test]
+    fn a_slash_between_square_brackets_in_quotes_is_text() {
+        for command in [
+            // The label that asked for `/` (2026-12-15).
+            "cd /w/app && c(){ printf '%s ' \"$1\"; shift; rg -c \"$@\" src; }; c 'range slice [..x]/[x..]' -e 'x'",
+            "echo \"[a]/[b]\"",
+            "echo 'é [a]/[b]/[c]' src/a.txt",
+        ] {
+            assert_eq!(unix_check(command), Ok(()), "{command}");
+        }
+        for (command, subject) in [
+            // A real root, quoted or not, also next to such a label.
+            ("ls '/'", "/"),
+            ("python3 -c \"import os; os.listdir('/')\"", "/"),
+            ("bash -c \"ls /\"", "/"),
+            ("echo '[a]/[b]'; ls /", "/"),
+            ("echo '[a]/[b]' /etc/hosts", "/etc/hosts"),
+            // `)` and `}` may close an expansion that is empty: `/[e]tc`.
+            ("bash -c 'ls $(true)/[e]tc'", "/"),
+            ("bash -c 'ls ${X:-}/[e]tc'", "/"),
+            // Only the lone slash, and only in quotes.
+            ("echo '[a]/etc[b]'", "/etc"),
+            ("ls [a]/[b]", "/"),
+            ("echo it\\'s [a]/[b]", "/"),
+        ] {
+            assert_eq!(unix_check(command), Err(subject.to_string()), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_lone_slash_is_shown_in_its_text_not_as_the_whole_drive() {
+        // The labels that asked for "outside the workspace: /" (2026-12-15).
+        let command = "c(){ rg -c \"$@\" src; }; c 'slice [..x]/[x..]' -e x; \
+                       c 'R4 send is_err / channels' -e 'mpsc'";
+        assert_eq!(unix_check(command), Err("/".to_string()));
+        let note = outside_note(command, "/", None);
+        assert!(note.contains("send is_err / channels"), "{note}");
+        assert!(note.contains("just text"), "{note}");
+        assert!(note.contains("only this command"), "{note}");
+        assert!(!note.contains("outside the workspace: /"), "{note}");
+
+        // A really named root reads the same way: the user sees the command.
+        assert!(outside_note("ls /", "/", None).contains("`ls /`"));
+        // Cut at characters, on one line.
+        let long = format!("echo '{}\n / {}'", "é".repeat(60), "ñ".repeat(60));
+        let note = outside_note(&long, "/", None);
+        assert!(note.contains("é  / ñ") && note.contains('…'), "{note}");
+        // Claude named the root itself and the text does not show it.
+        assert!(outside_note("python3 x.py", "/", None).contains("root folder"));
+        // Any other path or variable is named as before.
+        assert_eq!(
+            outside_note("cat /etc/hosts", "/etc/hosts", None),
+            "outside the workspace: /etc/hosts"
+        );
+        assert_eq!(outside_note("ls $X", "$X", None), "outside the workspace: $X");
+    }
+
+    #[test]
     fn blocked_path_decides_first() {
         let roots = vec!["/w/app".to_string()];
         assert_eq!(
@@ -845,7 +977,7 @@ mod tests {
         assert_eq!(answer("Bash", &read_check(), loop_inside, true), ReadCheckAnswer::Allow);
         assert_eq!(
             answer("Bash", &read_check(), "for f in /etc/*; do echo $f; done", true),
-            ReadCheckAnswer::Outside("/etc/*".to_string())
+            ReadCheckAnswer::Outside("outside the workspace: /etc/*".to_string())
         );
         // Not approved: only an allowlisted command (default allowlist) qualifies.
         assert!(matches!(

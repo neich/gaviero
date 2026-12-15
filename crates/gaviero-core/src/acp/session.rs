@@ -12,6 +12,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Child;
 
 use super::protocol::{StreamEvent, parse_stream_line};
+use crate::agent_guard::hook_policy::{HOOK_POLICY_ENV, HookPolicy};
 use crate::agent_session::tool_surface::AgentToolSurface;
 use crate::observer::{PromptEvent, PromptObserver};
 
@@ -368,6 +369,19 @@ fn guard_folders(
     )
 }
 
+/// What the `PostToolUse` hook gets from gaviero through Claude's
+/// environment: where its rules and audit log are rooted (the hook's own `cwd`
+/// follows the Bash tool's `cd`), and the rules themselves, read from the
+/// settings now so that an edit during the turn does not change them.
+fn set_hook_env(cmd: &mut tokio::process::Command, cwd: &Path) -> Result<()> {
+    let policy = HookPolicy::resolve(cwd)
+        .to_env()
+        .context("hook policy for claude")?;
+    cmd.env(crate::agent_guard::hook::HOOK_ROOT_ENV, cwd)
+        .env(HOOK_POLICY_ENV, policy);
+    Ok(())
+}
+
 impl AcpSession {
     /// Spawn a new Claude Code subprocess.
     ///
@@ -674,9 +688,7 @@ impl AcpSession {
         // CLIs that predate the flag (v2.1.211+); an argv flag would fail
         // spawn on older builds.
         cmd.env("CLAUDE_CODE_FORWARD_SUBAGENT_TEXT", "1");
-        // The `PostToolUse` hook roots its policy and audit log here: the
-        // hook's own `cwd` follows the Bash tool's `cd`.
-        cmd.env(crate::agent_guard::hook::HOOK_ROOT_ENV, cwd);
+        set_hook_env(&mut cmd, cwd)?;
         // Record what actually leaves for the API: Claude writes each raw
         // request body under `.gaviero/egress/claude-bodies/` (inside the
         // read floor), and `egress::bodies` scans then deletes them after
@@ -946,6 +958,19 @@ pub fn is_claude_available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hook_gets_the_rules_of_its_own_root() {
+        use crate::agent_guard::hook::HOOK_ROOT_ENV;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = tokio::process::Command::new("claude");
+        set_hook_env(&mut cmd, dir.path()).unwrap();
+        let env: std::collections::BTreeMap<_, _> = cmd.as_std().get_envs().collect();
+        let value = |key: &str| env[std::ffi::OsStr::new(key)].unwrap();
+        assert_eq!(value(HOOK_ROOT_ENV), dir.path().as_os_str());
+        let policy = HookPolicy::from_env(value(HOOK_POLICY_ENV).to_str().unwrap()).unwrap();
+        assert_eq!(policy.root, dir.path());
+    }
 
     #[test]
     fn guard_folders_include_session_grants() {

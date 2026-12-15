@@ -2,15 +2,17 @@
 //!
 //! `agy acp` serves the Agent Client Protocol on stdio. gaviero always adds
 //! `--disable-telemetry` and hands the hook it registers in
-//! `<folder>/.agents/hooks.json` (`gaviero-cli --hook agy:pre-tool-use`) two
+//! `<folder>/.agents/hooks.json` (`gaviero-cli --hook agy:pre-tool-use`) three
 //! variables through agy's environment, which agy passes on to hook commands:
-//! the workspace root and the conversation's `/add-dir` read grants.
+//! the workspace root, the rules resolved from the settings at spawn and the
+//! conversation's `/add-dir` read grants.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use crate::agent_guard::hook_policy::{HOOK_POLICY_ENV, HookPolicy};
 use crate::util::spawn::{agent_command, resolve_program};
 
 pub const DEFAULT_AGY_COMMAND: &str = "agy";
@@ -150,8 +152,9 @@ impl AgyLaunchSpec {
 
     /// The spawn command, through [`agent_command`] so the egress proxy
     /// environment applies. agy passes its environment on to hook commands,
-    /// which is how the hook learns the workspace root and the `/add-dir`
-    /// grants of this conversation.
+    /// which is how the hook learns the workspace root, the settings as they
+    /// are now ([`HookPolicy`]) and the `/add-dir` grants of this
+    /// conversation.
     pub fn build_command(
         &self,
         workspace_root: &Path,
@@ -162,6 +165,10 @@ impl AgyLaunchSpec {
         cmd.current_dir(workspace_root);
         cmd.env("NO_COLOR", "1");
         cmd.env(crate::agent_guard::hook::HOOK_ROOT_ENV, workspace_root);
+        let hook_policy = HookPolicy::resolve(workspace_root)
+            .to_env()
+            .context("hook policy for agy")?;
+        cmd.env(HOOK_POLICY_ENV, hook_policy);
         if !session_read_folders.is_empty() {
             let joined = std::env::join_paths(session_read_folders)
                 .context("agy: joining /add-dir folders for the hook environment")?;
@@ -445,11 +452,35 @@ mod tests {
             Some(dir.path().as_os_str().to_os_string())
         );
         assert!(env_of(&plain, HOOK_READ_FOLDERS_ENV).is_none());
+        let value = env_of(&plain, HOOK_POLICY_ENV).expect("policy env");
+        let policy = HookPolicy::from_env(value.to_str().unwrap()).unwrap();
+        assert_eq!(policy.root, dir.path());
 
         let grants = vec![dir.path().join("a"), dir.path().join("b")];
         let granted = spec.build_command(dir.path(), &grants).unwrap();
         let joined = env_of(&granted, HOOK_READ_FOLDERS_ENV).expect("grants env");
         assert_eq!(std::env::split_paths(&joined).collect::<Vec<_>>(), grants);
+    }
+
+    /// Without the rules the hook would read settings the agent can edit, so
+    /// agy is not started at all.
+    #[test]
+    fn a_policy_that_does_not_fit_stops_the_spawn() {
+        let dir = tempdir().unwrap();
+        let deny: Vec<String> = (0..5_000).map(|i| format!("private/{i}/**")).collect();
+        std::fs::create_dir_all(dir.path().join(".gaviero")).unwrap();
+        std::fs::write(
+            dir.path().join(".gaviero/settings.json"),
+            serde_json::json!({"agent": {"permissions": {"read": {"deny": deny}}}}).to_string(),
+        )
+        .unwrap();
+        let spec = AgyLaunchSpec {
+            command: "agy".into(),
+            args: vec![],
+            fake: false,
+        };
+        let error = format!("{:#}", spec.build_command(dir.path(), &[]).unwrap_err());
+        assert!(error.starts_with("hook policy for agy: "), "{error}");
     }
 
     #[test]

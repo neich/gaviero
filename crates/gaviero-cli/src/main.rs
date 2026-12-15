@@ -858,6 +858,11 @@ impl SwarmObserver for CliSwarmObserver {
         eprintln!("[conflict] branch={}  files={}", branch, files.join(", "));
     }
 
+    fn on_unit_notice(&self, id: &str, message: &str) {
+        self.publish(LiveUpdate::Notice(format!("{id}: {message}")));
+        eprintln!("[{id}] note — {message}");
+    }
+
     fn on_completed(&self, result: &SwarmResult) {
         let n_ok = result
             .manifests
@@ -3334,7 +3339,8 @@ fn run_hook(arg: &str) -> Result<()> {
         .context("reading hook input from stdin")?;
     let input: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
     let root = hook::hook_root(provider, &input);
-    let outcome = hook::handle_hook_at(provider, event, &input, root.clone());
+    let frozen = hook::FrozenPolicy::from_process_env();
+    let outcome = hook::handle_hook_at(provider, event, &input, root.clone(), frozen);
     if let Some(root) = root {
         hook::append_audit(&root, &outcome.audit);
     }

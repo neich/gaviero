@@ -20,6 +20,7 @@ pub mod client;
 pub mod config;
 pub mod policy;
 mod replay;
+mod shell_words;
 mod snapshot;
 pub mod swarm;
 pub mod tools;

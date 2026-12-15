@@ -40,7 +40,7 @@ use crate::context_planner::{ContinuityHandle, ContinuityMode, ProviderProfile};
 use crate::observer::AcpObserver;
 use crate::swarm::backend::cursor::{
     CursorEvent, cursor_argv, is_auth_error, parse_cursor_event, prepare_cursor_prompt,
-    tool_display_name, write_tool_args,
+    set_cursor_process, tool_display_name, write_tool_args,
 };
 use crate::swarm::backend::shared;
 use crate::swarm::backend::{Capabilities, RetrievalToolset, UnifiedStreamEvent};
@@ -286,9 +286,9 @@ impl CursorSession {
         ) {
             cmd.arg(arg);
         }
+        // Sets `HOOK_POLICY_ENV` too, resolved for the same root as the hooks.
+        set_cursor_process(&mut cmd, &self.workspace_root)?;
         cmd.arg(&argv_prompt)
-            .current_dir(&self.workspace_root)
-            .env("NO_COLOR", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
