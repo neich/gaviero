@@ -3225,6 +3225,19 @@ impl AgentChatState {
         self.text_input.cursor = 0;
     }
 
+    /// Close the conversation at `idx`. Closing one that is not active leaves
+    /// the active one, its scroll and its typed prompt alone.
+    pub fn close_conversation_at(&mut self, idx: usize) {
+        if idx == self.active_conv {
+            self.close_conversation();
+        } else if idx < self.conversations.len() {
+            self.conversations.remove(idx);
+            if idx < self.active_conv {
+                self.active_conv -= 1;
+            }
+        }
+    }
+
     /// Hit-test chat conversation tabs. Returns `Some(index)` for a tab click,
     /// or `Some(self.conversations.len())` for the "+" button.
     pub fn conv_tab_at_x(&self, click_x: u16, area_x: u16) -> Option<usize> {

@@ -31,6 +31,7 @@ use gaviero_core::write_gate::{WriteGatePipeline, WriteMode};
 mod agent_writes;
 mod auto_consolidate;
 mod chat_memory;
+mod close_chat;
 mod commands;
 mod controller;
 mod editing;
@@ -131,6 +132,8 @@ pub struct App {
     pub should_quit: bool,
     /// When true, a quit-confirmation dialog is shown (unsaved files or active agents).
     quit_confirm: bool,
+    /// The chat (conversation id) the close question asks about, while it is open.
+    close_chat_confirm: Option<String>,
     /// Codex MCP trust prompt. `Some` while the user must answer the
     /// one-time consent modal before a pending codex chat turn proceeds.
     pub(crate) codex_trust_dialog: Option<CodexTrustDialog>,
@@ -553,6 +556,7 @@ impl App {
             },
             should_quit: false,
             quit_confirm: false,
+            close_chat_confirm: None,
             codex_trust_dialog: None,
             settings_error_dialog: None,
             syntax_error_dialog: None,
