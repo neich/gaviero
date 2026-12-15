@@ -5803,8 +5803,9 @@ fn line_start_space_args(
     }
     let args: Vec<String> = tail.split_whitespace().map(|s| s.to_string()).collect();
     let raw = tail.to_string();
-    let leading_ws = rest.len() - rest.trim_start().len();
-    Some((args, raw, leading_ws + line_end))
+    // Counted from the end of the name, so the spaces before the arguments
+    // are already in it.
+    Some((args, raw, line_end))
 }
 
 struct ParsedInvocation<'a> {
@@ -6250,6 +6251,51 @@ mod tests {
         assert!(resolved.is_empty());
         assert!(warnings.is_empty());
         assert_eq!(cleaned, "budget $100 and $3-4 days");
+    }
+
+    #[test]
+    fn parse_skill_invocations_unknown_name_at_line_start_does_not_panic() {
+        let (catalog, _tmp) = test_skill_catalog("plan", "Plan it.", "Write a plan");
+        for text in ["$HOME is not set", "$HOME  é", "a\n$HOME   日本", "$HOME   "] {
+            let (cleaned, resolved, warnings) = parse_skill_invocations(text, &catalog, None);
+            assert_eq!(cleaned, text);
+            assert!(resolved.is_empty());
+            assert_eq!(warnings.len(), 1, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn parse_skill_invocations_extra_spaces_before_args() {
+        let (catalog, _tmp) = test_skill_catalog("plan", "Plan: $ARGUMENTS", "Write a plan");
+        let (cleaned, resolved, warnings) =
+            parse_skill_invocations("$plan   foo", &catalog, None);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cleaned, "");
+        assert_eq!(resolved.len(), 1);
+        assert!(
+            resolved[0].rendered_body.contains("Plan: foo"),
+            "{}",
+            resolved[0].rendered_body
+        );
+
+        let (cleaned, resolved, warnings) =
+            parse_skill_invocations("$nope   foo", &catalog, None);
+        assert_eq!(cleaned, "$nope   foo");
+        assert!(resolved.is_empty());
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn parse_skill_invocations_keeps_the_next_line() {
+        let (catalog, _tmp) = test_skill_catalog("plan", "Plan: $ARGUMENTS", "Write a plan");
+        for (text, expected) in [
+            ("$plan  foo\nétc", "\nétc"),
+            ("$plan   foo\nnext line", "\nnext line"),
+            ("$nope  foo\nétc", "$nope  foo\nétc"),
+        ] {
+            let (cleaned, _, _) = parse_skill_invocations(text, &catalog, None);
+            assert_eq!(cleaned, expected, "{text:?}");
+        }
     }
 
     #[test]
