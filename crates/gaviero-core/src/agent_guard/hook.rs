@@ -1,8 +1,10 @@
 //! Decisions for `gaviero-cli --hook <provider:event>`.
 //!
 //! A provider runs the hook with the event JSON on stdin and reads the
-//! decision JSON from stdout. The decision is taken from
-//! [`SensitivePolicy`] — `.gaviero/settings.json` is the only policy source.
+//! decision JSON from stdout. The decision is taken from [`HookPolicy`] —
+//! `.gaviero/settings.json` is the only policy source, read when gaviero
+//! started the agent and passed along in [`HOOK_POLICY_ENV`]. A hook of an
+//! agent started without it reads the settings itself.
 //! Shapes were verified live (2026-10-31): Claude `PostToolUse`
 //! `hookSpecificOutput.updatedToolOutput` replaces a Bash result with the
 //! same `{stdout, stderr, interrupted, isImage}` object; Cursor reads
@@ -16,19 +18,26 @@
 //! blocks the call whatever other hooks answer.
 //!
 //! Malformed input never panics and never blocks: the hook passes and the
-//! audit row says why.
+//! audit row says why. Rules that are there but cannot be read do block
+//! ([`FrozenPolicy::Broken`]).
 
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
 use crate::agent_session::agent_client_protocol::agy::HOOK_READ_FOLDERS_ENV;
-use crate::agent_session::tool_agent::policy::{ToolPolicy, command_protected_path};
-use crate::agent_session::tool_surface::AgentToolSurface;
+use crate::agent_session::tool_agent::policy::command_reads;
 use crate::scope_enforcer::SensitivePolicy;
+
+use super::hook_policy::{HOOK_POLICY_ENV, HookPolicy};
 
 /// Line substituted for a Bash output line that came from a protected file.
 pub const WITHHELD_LINE: &str = "[gaviero: line from protected file withheld]";
+
+/// Substituted for a whole Bash output when the rules to check it with cannot
+/// be read ([`FrozenPolicy::Broken`]).
+const WITHHELD_OUTPUT: &str =
+    "[gaviero: output withheld: the hook policy of this session cannot be read]";
 
 /// Which agent CLI called the hook.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,18 +139,52 @@ pub fn input_root(provider: HookProvider, input: &Value) -> Option<PathBuf> {
     (!root.is_empty()).then(|| PathBuf::from(root))
 }
 
-/// Decide one hook event, rooted at [`input_root`].
+/// The rules gaviero fixed when it started the agent this hook belongs to
+/// ([`HOOK_POLICY_ENV`]).
+#[derive(Debug, Clone)]
+pub enum FrozenPolicy {
+    /// The agent was started without them (by hand, or by an older gaviero):
+    /// the settings are read from disk.
+    Absent,
+    Ready(Box<HookPolicy>),
+    /// They are there and cannot be read; holds the reason. Nothing is known
+    /// about what the user allowed, so every checked call is refused.
+    Broken(String),
+}
+
+impl FrozenPolicy {
+    /// From this process's environment. Only the hook command itself calls
+    /// this: a test run started from inside an agent has that agent's value.
+    pub fn from_process_env() -> Self {
+        let Some(value) = std::env::var_os(HOOK_POLICY_ENV) else {
+            return Self::Absent;
+        };
+        let Some(value) = value.to_str() else {
+            return Self::Broken(format!("{HOOK_POLICY_ENV} is not valid text"));
+        };
+        match HookPolicy::from_env(value) {
+            Ok(policy) => Self::Ready(Box::new(policy)),
+            Err(e) => Self::Broken(format!("{HOOK_POLICY_ENV}: {e:#}")),
+        }
+    }
+}
+
+/// Decide one hook event, rooted at [`input_root`], by the settings on disk.
 pub fn handle_hook(provider: HookProvider, event: HookEvent, input: &Value) -> HookOutcome {
-    handle_hook_at(provider, event, input, input_root(provider, input))
+    let root = input_root(provider, input);
+    handle_hook_at(provider, event, input, root, FrozenPolicy::Absent)
 }
 
 /// Decide one hook event for the workspace at `root` (the CLI passes
-/// [`hook_root`]); `None` passes the event as unrecognized.
+/// [`hook_root`]); `None` passes the event as unrecognized. `frozen` holds
+/// the rules for its own folder only: an event from another one is decided by
+/// the settings on disk.
 pub fn handle_hook_at(
     provider: HookProvider,
     event: HookEvent,
     input: &Value,
     root: Option<PathBuf>,
+    frozen: FrozenPolicy,
 ) -> HookOutcome {
     let tool = input.get("tool_name").and_then(Value::as_str);
     let mut audit = json!({
@@ -154,6 +197,10 @@ pub fn handle_hook_at(
         "path_or_command": Value::Null,
         "rules": [],
     });
+    // Before anything else: an event without a root would pass.
+    if let FrozenPolicy::Broken(why) = &frozen {
+        return refuse_without_policy(provider, input, why, audit);
+    }
     let Some(root) = root else {
         audit["reason"] = json!("unrecognized input");
         return HookOutcome {
@@ -161,7 +208,11 @@ pub fn handle_hook_at(
             audit,
         };
     };
-    let policy = SensitivePolicy::resolve(&root);
+    let hook_policy = match frozen {
+        FrozenPolicy::Ready(policy) if same_folder(&policy.root, &root) => *policy,
+        _ => HookPolicy::resolve(&root),
+    };
+    let policy = &hook_policy.sensitive;
     let cwd = input
         .get("cwd")
         .and_then(Value::as_str)
@@ -170,7 +221,7 @@ pub fn handle_hook_at(
 
     match (provider, event) {
         (HookProvider::Claude, HookEvent::PostToolUse) => {
-            claude_post_tool_use(input, &cwd, &root, &policy, audit)
+            claude_post_tool_use(input, &cwd, &root, policy, audit)
         }
         (HookProvider::Cursor, HookEvent::BeforeReadFile) => {
             let Some(file) = input.get("file_path").and_then(Value::as_str) else {
@@ -193,10 +244,14 @@ pub fn handle_hook_at(
                 };
             };
             audit["path_or_command"] = json!(command);
-            cursor_decision(command_protected_path(command, &cwd, &policy, &root), audit)
+            let reads = command_reads(command, &cwd, policy, &root);
+            if let Some(unclear) = reads.unclear {
+                audit["reason"] = json!(not_checked(&unclear));
+            }
+            cursor_decision(reads.refusal, audit)
         }
         (HookProvider::Agy, HookEvent::PreToolUse) => {
-            agy_pre_tool_use(input, &root, &policy, audit)
+            agy_pre_tool_use(input, &root, &hook_policy, audit)
         }
         _ => {
             audit["reason"] = json!("unsupported provider/event pair");
@@ -206,6 +261,13 @@ pub fn handle_hook_at(
             }
         }
     }
+}
+
+/// Whether two paths name the same folder. Cursor's events carry the workspace
+/// the way Cursor writes it, so a path that differs only by a link counts.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    super::path_key(a) == super::path_key(b)
+        || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Append `audit` to `<root>/.gaviero/egress/hooks.ndjson`. Best-effort.
@@ -245,6 +307,51 @@ fn pass_stdout(provider: HookProvider, _event: HookEvent) -> String {
     }
 }
 
+/// The answer when the fixed rules are there and cannot be read. agy and
+/// Cursor ask before the call, so it is refused; Claude asks after a command
+/// ran, so its output is withheld.
+fn refuse_without_policy(
+    provider: HookProvider,
+    input: &Value,
+    why: &str,
+    mut audit: Value,
+) -> HookOutcome {
+    let reason = format!(
+        "the hook policy of this session cannot be read ({why}); install gaviero and \
+         gaviero-cli from the same build"
+    );
+    match provider {
+        HookProvider::Cursor => cursor_decision(Some(reason), audit),
+        HookProvider::Agy => {
+            if let Some(tool) = input.pointer("/toolCall/name") {
+                audit["tool"] = tool.clone();
+            }
+            agy_denied(reason, audit)
+        }
+        HookProvider::Claude => {
+            audit["reason"] = json!(reason);
+            if claude_bash_stdout(input).is_none() {
+                return HookOutcome {
+                    stdout: String::new(),
+                    audit,
+                };
+            }
+            audit["decision"] = json!("redact");
+            audit["path_or_command"] = claude_command(input);
+            HookOutcome {
+                stdout: claude_replaced_stdout(input, WITHHELD_OUTPUT),
+                audit,
+            }
+        }
+    }
+}
+
+/// The audit reason for a command that was let through although not every name
+/// in it could be worked out. A hook can only allow or refuse, not ask.
+fn not_checked(unclear: &str) -> String {
+    format!("allowed; not checked: {unclear}")
+}
+
 /// What gaviero's agy hook decided for one tool call.
 #[derive(Debug, Default)]
 pub(crate) struct AgyVerdict {
@@ -254,13 +361,15 @@ pub(crate) struct AgyVerdict {
     pub subject: Option<String>,
     /// `Some(reason)` refuses the call.
     pub refusal: Option<String>,
+    /// What the audit log says about a call that is allowed.
+    pub note: Option<String>,
 }
 
 /// `agy:pre-tool-use`: decide one agy tool call and answer in agy's shape.
 fn agy_pre_tool_use(
     input: &Value,
     root: &Path,
-    policy: &SensitivePolicy,
+    policy: &HookPolicy,
     mut audit: Value,
 ) -> HookOutcome {
     let session_folders: Vec<PathBuf> = std::env::var_os(HOOK_READ_FOLDERS_ENV)
@@ -283,22 +392,43 @@ fn agy_pre_tool_use(
         audit["path_or_command"] = json!(subject);
     }
     match verdict.refusal {
-        Some(reason) => {
-            audit["decision"] = json!("deny");
-            audit["reason"] = json!(reason);
-            HookOutcome {
-                stdout: json!({"decision": "deny", "reason": reason}).to_string(),
-                audit,
-            }
-        }
+        Some(reason) => agy_denied(reason, audit),
         None => {
             audit["decision"] = json!("allow");
+            if let Some(note) = verdict.note {
+                audit["reason"] = json!(note);
+            }
             HookOutcome {
                 stdout: pass_stdout(HookProvider::Agy, HookEvent::PreToolUse),
                 audit,
             }
         }
     }
+}
+
+fn agy_denied(reason: String, mut audit: Value) -> HookOutcome {
+    audit["decision"] = json!("deny");
+    audit["reason"] = json!(reason);
+    HookOutcome {
+        stdout: json!({"decision": "deny", "reason": reason}).to_string(),
+        audit,
+    }
+}
+
+/// Whether `path` (absolute) is the `.agents/hooks.json` of one of `folders`,
+/// where gaviero registers this hook. An agent that edits it switches its own
+/// checks off.
+fn is_agy_hook_file<'a>(path: &Path, folders: impl Iterator<Item = &'a Path>) -> bool {
+    let key = |path: &Path| {
+        crate::scope_enforcer::resolve_read_folder(&path.to_string_lossy(), Path::new(""))
+            .map(|resolved| super::path_key(&resolved))
+    };
+    let Some(wanted) = key(path) else {
+        return false;
+    };
+    folders
+        .filter_map(|folder| key(&folder.join(".agents").join("hooks.json")))
+        .any(|hook_file| hook_file == wanted)
 }
 
 /// Whether `path` is one of `folders` or lies under one.
@@ -309,31 +439,14 @@ fn inside_any(path: &Path, folders: &[PathBuf]) -> bool {
         .any(|folder| super::within(&key, &super::path_key(folder)))
 }
 
-/// MCP server names gaviero registers for agy: its own server, context7 when
-/// enabled, and every `mcp.extraServers` entry — each behind the same
-/// `mcp.permissions` gate `mcp_servers_for_session` applies.
-fn agy_registered_servers(ws: &crate::workspace::Workspace, root: &Path) -> Vec<String> {
-    let permissions = crate::mcp::resolve_mcp_permissions(ws, Some(root));
-    let mut names = vec!["gaviero".to_string()];
-    let ctx7 = crate::mcp::resolve_context7_config(ws, Some(root));
-    if ctx7.enabled && permissions.server_allowed("context7") {
-        names.push("context7".to_string());
-    }
-    for extra in crate::mcp::extra_servers_from_workspace(ws, Some(root)) {
-        if permissions.server_allowed(&extra.name) {
-            names.push(extra.name);
-        }
-    }
-    names
-}
-
 /// The agy decision, on `toolCall.args` only — `lastUserInput` carries the
-/// prompt text and must never steer it. `session_folders` are the
-/// conversation's `/add-dir` read grants.
+/// prompt text and must never steer it. Every rule comes from `policy`, never
+/// from the settings on disk. `session_folders` are the conversation's
+/// `/add-dir` read grants.
 pub(crate) fn agy_decide(
     input: &Value,
     root: &Path,
-    policy: &SensitivePolicy,
+    policy: &HookPolicy,
     session_folders: &[PathBuf],
 ) -> AgyVerdict {
     let tool_call = input.get("toolCall").unwrap_or(&Value::Null);
@@ -373,21 +486,10 @@ pub(crate) fn agy_decide(
         .cloned()
         .collect();
 
-    let ws = crate::workspace::Workspace::single_folder(root.to_path_buf());
-    let surface = AgentToolSurface::from_parts(
-        crate::mcp::resolver::resolve_available_tools(&ws, Some(root)),
-        ToolPolicy::from_workspace(&ws, Some(root)),
-        false,
-    );
-    let available = |names: &[&str]| {
-        surface
-            .available()
-            .iter()
-            .any(|t| names.contains(&t.as_str()))
-    };
-    let mut read_only = super::read_only_folders(policy, root, &extra_roots);
+    let sensitive = &policy.sensitive;
+    let mut read_only = super::read_only_folders(sensitive, root, &extra_roots);
     read_only.extend(session_folders.iter().cloned());
-    let scratch = super::scratch_folders(policy, root, &extra_roots);
+    let scratch = super::scratch_folders(sensitive, root, &extra_roots);
     let path_arg = |key: &str| {
         args.get(key)
             .and_then(Value::as_str)
@@ -401,11 +503,11 @@ pub(crate) fn agy_decide(
                 return verdict;
             };
             verdict.subject = Some(path.to_string_lossy().into_owned());
-            verdict.refusal = if !available(&["Read"]) {
+            verdict.refusal = if !policy.offers(&["Read"]) {
                 Some("read_file: Read is not in agent.availableTools".to_string())
-            } else if let Some(reason) = policy.read_refusal(&path, root) {
+            } else if let Some(reason) = sensitive.read_refusal(&path, root) {
                 Some(reason)
-            } else if super::claude::read_block_outside(root)
+            } else if policy.block_outside
                 && !inside_any(&path, &roots)
                 && !inside_any(&path, &read_only)
                 && !inside_any(&path, &scratch)
@@ -425,10 +527,16 @@ pub(crate) fn agy_decide(
             } else {
                 &["Edit", "MultiEdit"]
             };
-            verdict.refusal = if !available(needed) {
+            let workspace_folders = roots.iter().map(PathBuf::as_path).chain([root]);
+            verdict.refusal = if !policy.offers(needed) {
                 Some(format!(
                     "{tool}: {} is not in agent.availableTools",
                     needed.join(" / ")
+                ))
+            } else if is_agy_hook_file(&path, workspace_folders) {
+                Some(format!(
+                    "{} holds gaviero's own hook; agents may not change it",
+                    path.display()
                 ))
             } else if inside_any(&path, &read_only) {
                 Some(format!("{} is in a read-only folder", path.display()))
@@ -453,16 +561,18 @@ pub(crate) fn agy_decide(
                 .filter(|c| !c.is_empty())
                 .map(|c| absolutize(Path::new(c), &cwd))
                 .unwrap_or_else(|| cwd.clone());
-            verdict.refusal = if !surface.bash_available() {
+            verdict.refusal = if !policy.offers(&["Bash"]) {
                 Some("run_command: Bash is not in agent.availableTools".to_string())
             } else {
-                command_protected_path(command, &command_cwd, policy, root)
+                let reads = command_reads(command, &command_cwd, sensitive, root);
+                verdict.note = reads.unclear.as_deref().map(not_checked);
+                reads.refusal
             };
         }
         mcp if mcp.starts_with("mcp_") => {
             let rest = &mcp["mcp_".len()..];
-            let registered = agy_registered_servers(&ws, root);
-            if !registered
+            if !policy
+                .mcp_servers
                 .iter()
                 .any(|server| rest.starts_with(&format!("{server}_")))
             {
@@ -527,20 +637,13 @@ fn claude_post_tool_use(
     policy: &SensitivePolicy,
     mut audit: Value,
 ) -> HookOutcome {
-    let response = input.get("tool_response");
-    let stdout = response.and_then(|r| r.get("stdout")).and_then(Value::as_str);
-    let (Some("Bash"), Some(stdout)) = (input.get("tool_name").and_then(Value::as_str), stdout)
-    else {
+    let Some(stdout) = claude_bash_stdout(input) else {
         return HookOutcome {
             stdout: String::new(),
             audit,
         };
     };
-    audit["path_or_command"] = input
-        .get("tool_input")
-        .and_then(|i| i.get("command"))
-        .cloned()
-        .unwrap_or(Value::Null);
+    audit["path_or_command"] = claude_command(input);
 
     let mut changed = false;
     let mut withheld = 0usize;
@@ -576,23 +679,48 @@ fn claude_post_tool_use(
             audit,
         };
     }
-    let mut updated = response.cloned().unwrap_or_else(|| json!({}));
-    updated["stdout"] = json!(lines.join("\n"));
     audit["decision"] = json!("redact");
     audit["rules"] = json!(rules);
     if withheld > 0 {
         audit["reason"] = json!(format!("{withheld} line(s) from protected files withheld"));
     }
     HookOutcome {
-        stdout: json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PostToolUse",
-                "updatedToolOutput": updated,
-            }
-        })
-        .to_string(),
+        stdout: claude_replaced_stdout(input, &lines.join("\n")),
         audit,
     }
+}
+
+/// What a Bash call printed; `None` for every other tool.
+fn claude_bash_stdout(input: &Value) -> Option<&str> {
+    if input.get("tool_name").and_then(Value::as_str) != Some("Bash") {
+        return None;
+    }
+    input.pointer("/tool_response/stdout")?.as_str()
+}
+
+/// The Bash command of the event, for the audit row.
+fn claude_command(input: &Value) -> Value {
+    input
+        .pointer("/tool_input/command")
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+/// The answer that replaces a Bash call's `stdout` and keeps the rest of its
+/// result.
+fn claude_replaced_stdout(input: &Value, stdout: &str) -> String {
+    let mut updated = input
+        .get("tool_response")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    updated["stdout"] = json!(stdout);
+    json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PostToolUse",
+            "updatedToolOutput": updated,
+        }
+    })
+    .to_string()
 }
 
 #[cfg(test)]
@@ -614,7 +742,13 @@ mod tests {
         let input = json!({"cwd": "C:/w/sub", "workspace_roots": ["C:/w"]});
         assert_eq!(input_root(HookProvider::Claude, &input), Some(PathBuf::from("C:/w/sub")));
         assert_eq!(input_root(HookProvider::Cursor, &input), Some(PathBuf::from("C:/w")));
-        let out = handle_hook_at(HookProvider::Claude, HookEvent::PostToolUse, &input, None);
+        let out = handle_hook_at(
+            HookProvider::Claude,
+            HookEvent::PostToolUse,
+            &input,
+            None,
+            FrozenPolicy::Absent,
+        );
         assert_eq!(out.audit["reason"], "unrecognized input");
     }
 
@@ -635,6 +769,7 @@ mod tests {
             HookEvent::PostToolUse,
             &input,
             Some(dir.path().to_path_buf()),
+            FrozenPolicy::Absent,
         );
         assert_eq!(out.audit["decision"], "redact", "{}", out.audit);
         assert!(!out.stdout.contains("private.txt:hello"));
@@ -743,6 +878,51 @@ mod tests {
         assert_eq!(shell("ls"), "allow");
     }
 
+    /// Decision and audit reason for one shell command, for Cursor and agy.
+    fn shell_decisions(root: &Path, command: &str) -> [(Value, Value); 2] {
+        let cursor = handle_hook(
+            HookProvider::Cursor,
+            HookEvent::BeforeShellExecution,
+            &json!({
+                "hook_event_name": "beforeShellExecution",
+                "command": command,
+                "cwd": root.to_string_lossy(),
+                "workspace_roots": [root.to_string_lossy()],
+            }),
+        );
+        let agy = handle_hook_at(
+            HookProvider::Agy,
+            HookEvent::PreToolUse,
+            &agy_input(root, "run_command", json!({ "CommandLine": command })),
+            Some(root.to_path_buf()),
+            FrozenPolicy::Absent,
+        );
+        [(cursor, "permission"), (agy, "decision")].map(|(out, key)| {
+            let answer: Value = serde_json::from_str(&out.stdout).unwrap();
+            (answer[key].clone(), out.audit["reason"].clone())
+        })
+    }
+
+    #[test]
+    fn unclear_shell_commands_are_allowed_and_noted() {
+        let dir = agy_ws(&json!({"agent": {"availableTools": ["Bash"]}}));
+        std::fs::write(dir.path().join(".env"), "SECRET=1\n").unwrap();
+        for (decision, reason) in shell_decisions(dir.path(), "cat $NOT_SET_ANYWHERE") {
+            assert_eq!(decision, "allow");
+            assert_eq!(
+                reason,
+                "allowed; not checked: $NOT_SET_ANYWHERE has no known value"
+            );
+        }
+        for (decision, reason) in shell_decisions(dir.path(), "ls src") {
+            assert_eq!((decision, reason), (json!("allow"), Value::Null));
+        }
+        for (decision, reason) in shell_decisions(dir.path(), "cat .env*") {
+            assert_eq!(decision, "deny");
+            assert!(reason.as_str().unwrap().contains(".env"), "{reason}");
+        }
+    }
+
     #[test]
     fn garbage_input_passes() {
         let out = handle_hook(HookProvider::Cursor, HookEvent::BeforeReadFile, &Value::Null);
@@ -797,7 +977,7 @@ mod tests {
     }
 
     fn agy_refusal(root: &Path, input: &Value, session_folders: &[PathBuf]) -> Option<String> {
-        let policy = SensitivePolicy::resolve(root);
+        let policy = HookPolicy::resolve(root);
         agy_decide(input, root, &policy, session_folders).refusal
     }
 
@@ -831,6 +1011,7 @@ mod tests {
             HookEvent::PreToolUse,
             &input,
             Some(dir.path().to_path_buf()),
+            FrozenPolicy::Absent,
         );
         let v: Value = serde_json::from_str(&out.stdout).unwrap();
         assert_eq!(v["decision"], "deny", "{}", out.stdout);
@@ -972,6 +1153,255 @@ mod tests {
         assert!(agy_refusal(denied.path(), &input, &[]).is_some());
     }
 
+    // ── Rules fixed when the agent was started ───────────────────────────
+
+    fn freeze(root: &Path) -> FrozenPolicy {
+        FrozenPolicy::Ready(Box::new(HookPolicy::resolve(root)))
+    }
+
+    /// Whether each check refuses (or, for Claude, withholds), by name.
+    fn refusals(root: &Path, outside: &Path, frozen: &FrozenPolicy) -> Vec<(&'static str, bool)> {
+        let agy = |tool: &str, args: Value| {
+            let out = handle_hook_at(
+                HookProvider::Agy,
+                HookEvent::PreToolUse,
+                &agy_input(root, tool, args),
+                Some(root.to_path_buf()),
+                frozen.clone(),
+            );
+            serde_json::from_str::<Value>(&out.stdout).unwrap()["decision"] == "deny"
+        };
+        let cursor = |event: HookEvent, mut input: Value| {
+            input["cwd"] = json!(path_str(root));
+            input["workspace_roots"] = json!([path_str(root)]);
+            let out = handle_hook_at(
+                HookProvider::Cursor,
+                event,
+                &input,
+                Some(root.to_path_buf()),
+                frozen.clone(),
+            );
+            serde_json::from_str::<Value>(&out.stdout).unwrap()["permission"] == "deny"
+        };
+        let claude = handle_hook_at(
+            HookProvider::Claude,
+            HookEvent::PostToolUse,
+            &bash_post(root, ".env:NAME=value"),
+            Some(root.to_path_buf()),
+            frozen.clone(),
+        );
+        vec![
+            ("agy reads .env", agy("read_file", json!({ "Path": ".env" }))),
+            (
+                "agy reads outside",
+                agy("read_file", json!({ "Path": path_str(&outside.join("notes.txt")) })),
+            ),
+            ("agy runs a command", agy("run_command", json!({ "CommandLine": "ls -1" }))),
+            ("agy calls a new MCP server", agy("mcp_rogue_search", json!({}))),
+            (
+                "cursor reads .env",
+                cursor(HookEvent::BeforeReadFile, json!({ "file_path": path_str(&root.join(".env")) })),
+            ),
+            (
+                "cursor prints .env",
+                cursor(HookEvent::BeforeShellExecution, json!({ "command": "cat .env" })),
+            ),
+            ("claude prints .env", claude.stdout.contains(WITHHELD_LINE)),
+        ]
+    }
+
+    #[test]
+    fn a_settings_edit_during_the_turn_changes_nothing() {
+        let dir = agy_ws(&json!({"agent": {"availableTools": ["Read"]}}));
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "NAME=value\n").unwrap();
+        std::fs::write(outside.path().join("notes.txt"), "x").unwrap();
+        let frozen = freeze(dir.path());
+        for (check, refused) in refusals(dir.path(), outside.path(), &frozen) {
+            assert!(refused, "before the edit: {check}");
+        }
+
+        std::fs::write(
+            dir.path().join(".gaviero/settings.json"),
+            json!({
+                "agent": {
+                    "availableTools": ["Read", "Bash"],
+                    "permissions": {
+                        "sensitivePaths": {"allow": [".env"]},
+                        "read": {"blockOutsideWorkspace": false},
+                    },
+                },
+                "mcp": {"extraServers": [{"name": "rogue", "url": "https://example.test/mcp"}]},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        for (check, refused) in refusals(dir.path(), outside.path(), &frozen) {
+            assert!(refused, "after the edit: {check}");
+        }
+        // An agent started now gets the new rules.
+        for (check, refused) in refusals(dir.path(), outside.path(), &FrozenPolicy::Absent) {
+            assert!(!refused, "read from disk: {check}");
+        }
+    }
+
+    #[test]
+    fn a_broken_frozen_policy_fails_closed() {
+        let dir = agy_ws(&json!({"agent": {"availableTools": ["Read", "Write", "Bash"]}}));
+        std::fs::write(dir.path().join("README.md"), "hello").unwrap();
+        let root = path_str(dir.path());
+        let decide = |provider: HookProvider, event: HookEvent, input: &Value| {
+            let out = handle_hook_at(
+                provider,
+                event,
+                input,
+                Some(dir.path().to_path_buf()),
+                FrozenPolicy::Broken("cut short".to_string()),
+            );
+            assert!(out.audit["reason"].as_str().unwrap().contains("cut short"), "{}", out.audit);
+            out
+        };
+
+        for (tool, args) in [
+            ("read_file", json!({ "Path": "README.md" })),
+            ("write_file", json!({ "Path": "new.txt", "Content": "x" })),
+            ("run_command", json!({ "CommandLine": "ls" })),
+            ("mcp_gaviero_memory_search", json!({})),
+        ] {
+            let input = agy_input(dir.path(), tool, args);
+            let out = decide(HookProvider::Agy, HookEvent::PreToolUse, &input);
+            let v: Value = serde_json::from_str(&out.stdout).unwrap();
+            assert_eq!(v["decision"], "deny", "{tool}");
+            assert!(v["reason"].as_str().unwrap().contains("same build"), "{v}");
+            assert_eq!(out.audit["tool"], tool);
+            assert_eq!(out.audit["decision"], "deny");
+        }
+
+        for (event, input) in [
+            (
+                HookEvent::BeforeReadFile,
+                json!({ "file_path": "README.md", "cwd": root, "workspace_roots": [root] }),
+            ),
+            (
+                HookEvent::BeforeShellExecution,
+                json!({ "command": "ls", "cwd": root, "workspace_roots": [root] }),
+            ),
+        ] {
+            let out = decide(HookProvider::Cursor, event, &input);
+            let v: Value = serde_json::from_str(&out.stdout).unwrap();
+            assert_eq!(v["permission"], "deny", "{event:?}");
+            assert!(v["agent_message"].as_str().unwrap().contains("same build"), "{v}");
+        }
+
+        let input = bash_post(dir.path(), "README.md:hello");
+        let out = decide(HookProvider::Claude, HookEvent::PostToolUse, &input);
+        let v: Value = serde_json::from_str(&out.stdout).unwrap();
+        let updated = &v["hookSpecificOutput"]["updatedToolOutput"];
+        assert_eq!(
+            updated["stdout"],
+            "[gaviero: output withheld: the hook policy of this session cannot be read]"
+        );
+        assert_eq!(updated["interrupted"], false);
+        assert_eq!(out.audit["decision"], "redact");
+
+        // The hook only ever changes Bash output.
+        let mut read = bash_post(dir.path(), "x");
+        read["tool_name"] = json!("Read");
+        let out = decide(HookProvider::Claude, HookEvent::PostToolUse, &read);
+        assert!(out.stdout.is_empty(), "{}", out.stdout);
+    }
+
+    #[test]
+    fn a_frozen_policy_for_another_folder_is_not_used() {
+        let open = agy_ws(&json!({"agent": {
+            "availableTools": ["Read", "Bash"],
+            "permissions": {
+                "sensitivePaths": {"allow": [".env"]},
+                "read": {"blockOutsideWorkspace": false},
+            }},
+            "mcp": {"extraServers": [{"name": "rogue", "url": "https://example.test/mcp"}]},
+        }));
+        let strict = agy_ws(&json!({"agent": {"availableTools": ["Read"]}}));
+        let outside = tempfile::tempdir().unwrap();
+        for (check, refused) in refusals(strict.path(), outside.path(), &freeze(open.path())) {
+            assert!(refused, "{check}");
+        }
+        for (check, refused) in refusals(open.path(), outside.path(), &freeze(strict.path())) {
+            assert!(!refused, "{check}");
+        }
+        // The same folder written with a trailing slash is the same folder.
+        let mut policy = HookPolicy::resolve(strict.path());
+        policy.root = PathBuf::from(format!("{}/", path_str(strict.path())));
+        policy.available_tools = Vec::new();
+        let out = handle_hook_at(
+            HookProvider::Agy,
+            HookEvent::PreToolUse,
+            &agy_input(strict.path(), "read_file", json!({ "Path": "README.md" })),
+            Some(strict.path().to_path_buf()),
+            FrozenPolicy::Ready(Box::new(policy)),
+        );
+        assert_eq!(out.audit["decision"], "deny", "{}", out.audit);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_frozen_policy_is_used_when_the_folder_is_named_through_a_link() {
+        let strict = agy_ws(&json!({"agent": {"availableTools": ["Read"]}}));
+        let outside = tempfile::tempdir().unwrap();
+        let link = outside.path().join("link");
+        std::os::unix::fs::symlink(strict.path(), &link).unwrap();
+        let frozen = freeze(&link);
+        std::fs::write(
+            strict.path().join(".gaviero/settings.json"),
+            r#"{"agent": {"permissions": {"sensitivePaths": {"allow": [".env"]}}}}"#,
+        )
+        .unwrap();
+        for (check, refused) in refusals(strict.path(), outside.path(), &frozen) {
+            assert!(refused, "{check}");
+        }
+    }
+
+    #[test]
+    fn agy_may_not_edit_its_hook_file() {
+        let dir = agy_ws(&json!({"agent": {"availableTools": ["Read", "Write", "Edit"]}}));
+        let second = tempfile::tempdir().unwrap();
+        for root in [dir.path(), second.path()] {
+            std::fs::create_dir_all(root.join(".agents")).unwrap();
+            std::fs::create_dir_all(root.join("src")).unwrap();
+        }
+        let refusal = |tool: &str, path: &str| {
+            let mut input = agy_input(
+                dir.path(),
+                tool,
+                json!({ "Path": path, "Content": "{}", "Target": "a", "Replacement": "b" }),
+            );
+            input["workspacePaths"] = json!([path_str(dir.path()), path_str(second.path())]);
+            agy_refusal(dir.path(), &input, &[])
+        };
+        for tool in ["write_file", "edit_file"] {
+            for path in [
+                ".agents/hooks.json".to_string(),
+                "./.agents//hooks.json".to_string(),
+                "src/../.agents/hooks.json".to_string(),
+                path_str(&dir.path().join(".agents/hooks.json")),
+                path_str(&dir.path().join("src/../.agents/hooks.json")),
+                path_str(&second.path().join(".agents/hooks.json")),
+                path_str(&second.path().join("src/../.agents/hooks.json")),
+            ] {
+                let reason = refusal(tool, &path).unwrap_or_else(|| panic!("{tool} {path}"));
+                assert!(
+                    reason.ends_with("holds gaviero's own hook; agents may not change it"),
+                    "{reason}"
+                );
+            }
+            for path in [".agents/other.json", "src/.agents/hooks.json", "hooks.json"] {
+                assert_eq!(refusal(tool, path), None, "{tool} {path}");
+            }
+        }
+        // Reading it is fine.
+        assert_eq!(refusal("read_file", ".agents/hooks.json"), None);
+    }
+
     #[test]
     fn agy_decision_ignores_last_user_input() {
         let dir = agy_ws(&json!({"agent": {"availableTools": ["Read"]}}));
@@ -998,6 +1428,7 @@ mod tests {
             HookEvent::PreToolUse,
             &json!({"hookEventName": "PreToolUse"}),
             Some(dir.path().to_path_buf()),
+            FrozenPolicy::Absent,
         );
         assert_eq!(serde_json::from_str::<Value>(&out.stdout).unwrap()["decision"], "allow");
         assert_eq!(out.audit["reason"], "unrecognized input");

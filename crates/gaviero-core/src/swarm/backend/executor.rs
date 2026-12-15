@@ -465,4 +465,55 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("boom"));
     }
+
+    #[tokio::test]
+    async fn an_ollama_file_block_is_written() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let reply = [
+            r#"{"message":{"content":"<file path=\"out/a.txt\">\nhi\n</file>"},"done":false}"#,
+            r#"{"done":true,"eval_count":2,"prompt_eval_count":5}"#,
+        ]
+        .join("\n");
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(reply))
+            .mount(&server)
+            .await;
+        let backend =
+            crate::swarm::backend::ollama::OllamaStreamBackend::new(&server.uri(), "qwen");
+        let workspace = tempfile::tempdir().unwrap();
+        let request = CompletionRequest {
+            prompt: "test".into(),
+            workspace_root: workspace.path().to_path_buf(),
+            auto_approve: true,
+            suppress_hooks: true,
+            ..CompletionRequest::default()
+        };
+        // The real gate writes only what the agent's scope covers.
+        let mut pipeline =
+            WriteGatePipeline::new(WriteMode::AutoAccept, Box::new(NoopWriteGateObserver));
+        pipeline.register_agent_scope(
+            "agent-x",
+            &crate::types::FileScope {
+                owned_paths: vec!["out/".into()],
+                ..Default::default()
+            },
+        );
+        let gate = Arc::new(Mutex::new(pipeline));
+
+        let outcome =
+            complete_to_write_gate(&backend, request, &NoopObserver, gate, "agent-x", None)
+                .await
+                .unwrap();
+
+        let file = workspace.path().join("out/a.txt");
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("the file was written").trim(),
+            "hi"
+        );
+        assert_eq!(outcome.modified_files, [file]);
+    }
 }

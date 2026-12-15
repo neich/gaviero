@@ -10,6 +10,7 @@ use futures::Stream;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::acp::protocol::parse_file_blocks;
+use crate::util::line_buffer::LineBuffer;
 
 use super::shared::request_prompt;
 use super::{
@@ -155,60 +156,100 @@ impl AgentBackend for OllamaStreamBackend {
 }
 
 /// Drive the streaming response, parsing NDJSON lines and emitting unified events.
+///
+/// Consumers stop at `Done`, so it is always the last event. `<file>` blocks
+/// go out right before it, and only for a reply that reached its final
+/// message without an error: a reply cut short may hold half an edit.
 async fn drive_ollama_stream(
     mut response: reqwest::Response,
     tx: tokio::sync::mpsc::Sender<Result<UnifiedStreamEvent>>,
 ) -> Result<()> {
-    let mut accumulated_text = String::new();
-    let mut line_buf = String::new();
+    let mut reply = Reply::default();
+    let mut lines = LineBuffer::default();
 
-    // Read chunks from the response body and split by newlines.
     // NDJSON lines may be split across chunks.
-    while let Some(chunk) = response.chunk().await? {
-        let text = String::from_utf8_lossy(&chunk);
-        line_buf.push_str(&text);
-
-        // Process complete lines
-        while let Some(newline_pos) = line_buf.find('\n') {
-            let line: String = line_buf.drain(..=newline_pos).collect();
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
+    while reply.done.is_none() {
+        let chunk = tokio::select! {
+            chunk = response.chunk() => chunk?,
+            // Nobody reads any more; the next chunk may never come.
+            _ = tx.closed() => return Ok(()),
+        };
+        let Some(chunk) = chunk else {
+            // The last line may lack its newline.
+            if let Some(line) = lines.take_rest()
+                && !reply.forward(&line, &tx).await
+            {
+                return Ok(());
             }
-
-            let events = parse_ollama_chunk(line);
-            for event in events {
-                if let UnifiedStreamEvent::TextDelta(ref t) = event {
-                    accumulated_text.push_str(t);
-                }
-                if tx.send(Ok(event)).await.is_err() {
-                    return Ok(()); // receiver dropped
-                }
+            break;
+        };
+        lines.push(&chunk);
+        while reply.done.is_none()
+            && let Some(line) = lines.next_line()
+        {
+            if !line.is_empty() && !reply.forward(&line, &tx).await {
+                return Ok(());
             }
         }
     }
 
-    // Process any remaining data in the buffer (last line without trailing newline)
-    let remaining_line = line_buf.trim();
-    if !remaining_line.is_empty() {
-        let events = parse_ollama_chunk(remaining_line);
-        for event in events {
-            if let UnifiedStreamEvent::TextDelta(ref t) = event {
-                accumulated_text.push_str(t);
+    let mut last = Vec::new();
+    match reply.done {
+        _ if reply.failed => last.push(UnifiedStreamEvent::Done(StopReason::Error)),
+        None => {
+            last.push(UnifiedStreamEvent::Error(
+                "Ollama's reply ended before its final message".into(),
+            ));
+            last.push(UnifiedStreamEvent::Done(StopReason::Error));
+        }
+        Some(reason) => {
+            for (path, content) in parse_file_blocks(&reply.text) {
+                last.push(UnifiedStreamEvent::FileBlock { path, content });
             }
-            let _ = tx.send(Ok(event)).await;
+            last.push(UnifiedStreamEvent::Done(reason));
         }
     }
-
-    // Post-stream: extract <file> blocks from accumulated text
-    let file_blocks = parse_file_blocks(&accumulated_text);
-    for (path, content) in file_blocks {
-        let _ = tx
-            .send(Ok(UnifiedStreamEvent::FileBlock { path, content }))
-            .await;
+    for event in last {
+        if tx.send(Ok(event)).await.is_err() {
+            return Ok(()); // receiver dropped
+        }
     }
-
     Ok(())
+}
+
+/// What the stream has said so far.
+#[derive(Default)]
+struct Reply {
+    text: String,
+    /// An `Error` went out.
+    failed: bool,
+    /// The final message arrived. Held back until the file blocks are out.
+    done: Option<StopReason>,
+}
+
+impl Reply {
+    /// Pass on the events of one line. `false` when the receiver is gone.
+    async fn forward(
+        &mut self,
+        line: &str,
+        tx: &tokio::sync::mpsc::Sender<Result<UnifiedStreamEvent>>,
+    ) -> bool {
+        for event in parse_ollama_chunk(line) {
+            match &event {
+                UnifiedStreamEvent::Done(reason) => {
+                    self.done = Some(reason.clone());
+                    continue;
+                }
+                UnifiedStreamEvent::TextDelta(text) => self.text.push_str(text),
+                UnifiedStreamEvent::Error(_) => self.failed = true,
+                _ => {}
+            }
+            if tx.send(Ok(event)).await.is_err() {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// Parse a single NDJSON line from Ollama's `/api/chat` streaming response.
@@ -226,29 +267,34 @@ pub fn parse_ollama_chunk(line: &str) -> Vec<UnifiedStreamEvent> {
         }
     };
 
+    // A failure after the reply has started arrives as a line of its own.
+    if let Some(error) = json.get("error").and_then(|e| e.as_str()) {
+        out.push(UnifiedStreamEvent::Error(format!("Ollama: {error}")));
+        return out;
+    }
+
+    // The final chunk may carry text too.
+    if let Some(content) = json
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        && !content.is_empty()
+    {
+        out.push(UnifiedStreamEvent::TextDelta(content.to_string()));
+    }
+
+    // Thinking content (if model supports it)
+    if let Some(thinking) = json
+        .get("message")
+        .and_then(|m| m.get("thinking"))
+        .and_then(|t| t.as_str())
+        && !thinking.is_empty()
+    {
+        out.push(UnifiedStreamEvent::ThinkingDelta(thinking.to_string()));
+    }
+
     let done = json.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
-
-    if !done {
-        // Streaming chunk: extract message.content
-        if let Some(content) = json
-            .get("message")
-            .and_then(|m| m.get("content"))
-            .and_then(|c| c.as_str())
-            && !content.is_empty()
-        {
-            out.push(UnifiedStreamEvent::TextDelta(content.to_string()));
-        }
-
-        // Thinking content (if model supports it)
-        if let Some(thinking) = json
-            .get("message")
-            .and_then(|m| m.get("thinking"))
-            .and_then(|t| t.as_str())
-            && !thinking.is_empty()
-        {
-            out.push(UnifiedStreamEvent::ThinkingDelta(thinking.to_string()));
-        }
-    } else {
+    if done {
         // Final chunk: extract usage metrics
         let eval_count = json.get("eval_count").and_then(|v| v.as_u64()).unwrap_or(0);
         let prompt_eval_count = json
@@ -484,5 +530,135 @@ mod tests {
             UnifiedStreamEvent::FileBlock { path, content }
                 if path == &PathBuf::from("src/lib.rs") && content.contains("mod foo;")
         ));
+    }
+
+    const BLOCK: &str = r#"{"message":{"content":"<file path=\"a.txt\">\nhi\n</file>"},"done":false}"#;
+    const FINAL: &str = r#"{"done":true,"eval_count":2,"prompt_eval_count":5}"#;
+
+    /// Every event of a reply made of `lines`.
+    async fn events_of(lines: &[&str]) -> Vec<UnifiedStreamEvent> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(lines.join("\n")))
+            .mount(&server)
+            .await;
+        events_from(&server.uri()).await
+    }
+
+    async fn events_from(url: &str) -> Vec<UnifiedStreamEvent> {
+        let request = CompletionRequest {
+            prompt: "test".into(),
+            workspace_root: PathBuf::from("/tmp"),
+            ..CompletionRequest::default()
+        };
+        OllamaStreamBackend::new(url, "qwen")
+            .stream_completion(request)
+            .await
+            .unwrap()
+            .map(|event| event.unwrap())
+            .collect()
+            .await
+    }
+
+    fn file_blocks(events: &[UnifiedStreamEvent]) -> usize {
+        events
+            .iter()
+            .filter(|e| matches!(e, UnifiedStreamEvent::FileBlock { .. }))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn file_blocks_arrive_before_done() {
+        // Every consumer stops reading at `Done`.
+        let events = events_of(&[BLOCK, FINAL]).await;
+        assert_eq!(file_blocks(&events), 1, "{events:?}");
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    ..,
+                    UnifiedStreamEvent::FileBlock { .. },
+                    UnifiedStreamEvent::Done(StopReason::EndTurn)
+                ]
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_without_its_final_message_is_an_error_and_applies_nothing() {
+        let events = events_of(&[BLOCK]).await;
+        assert_eq!(file_blocks(&events), 0, "{events:?}");
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    UnifiedStreamEvent::TextDelta(_),
+                    UnifiedStreamEvent::Error(why),
+                    UnifiedStreamEvent::Done(StopReason::Error)
+                ] if why == "Ollama's reply ended before its final message"
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_error_line_is_reported() {
+        let error = r#"{"error":"model runner has unexpectedly stopped"}"#;
+        for lines in [&[BLOCK, error][..], &[BLOCK, error, FINAL]] {
+            let events = events_of(lines).await;
+            assert_eq!(file_blocks(&events), 0, "{events:?}");
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(e, UnifiedStreamEvent::Error(_)))
+                    .collect::<Vec<_>>(),
+                [&UnifiedStreamEvent::Error(
+                    "Ollama: model runner has unexpectedly stopped".into()
+                )]
+            );
+            assert_eq!(
+                events.last(),
+                Some(&UnifiedStreamEvent::Done(StopReason::Error))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn text_in_the_final_chunk_is_kept() {
+        let last = r#"{"message":{"content":"</file>","thinking":"hm"},"done":true,"eval_count":2}"#;
+        let first = r#"{"message":{"content":"<file path=\"a.txt\">\nhi\n"},"done":false}"#;
+        let events = events_of(&[first, last]).await;
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    UnifiedStreamEvent::TextDelta(_),
+                    UnifiedStreamEvent::TextDelta(text),
+                    UnifiedStreamEvent::ThinkingDelta(thinking),
+                    UnifiedStreamEvent::Usage(_),
+                    UnifiedStreamEvent::FileBlock { .. },
+                    UnifiedStreamEvent::Done(StopReason::EndTurn)
+                ] if text == "</file>" && thinking == "hm"
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_character_split_between_two_chunks_is_intact() {
+        let reply = format!("{}\n{FINAL}\n", r#"{"message":{"content":"café"},"done":false}"#);
+        let url = crate::util::line_buffer::serve_in_chunks(
+            "application/x-ndjson",
+            crate::util::line_buffer::cut_inside_e_acute(&reply),
+        )
+        .await;
+        let events = events_from(&url).await;
+        assert_eq!(events[0], UnifiedStreamEvent::TextDelta("café".into()));
+        assert_eq!(
+            events.last(),
+            Some(&UnifiedStreamEvent::Done(StopReason::EndTurn))
+        );
     }
 }

@@ -941,8 +941,8 @@ impl ClaudeSession {
                                             idle_count = 0;
                                             continue;
                                         }
-                                        ReadCheckAnswer::Outside(subject) => {
-                                            format!("{description} — outside the workspace: {subject}")
+                                        ReadCheckAnswer::Outside(note) => {
+                                            format!("{description} — {note}")
                                         }
                                         ReadCheckAnswer::Pass(why) => {
                                             tracing::debug!(

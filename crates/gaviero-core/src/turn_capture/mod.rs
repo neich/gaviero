@@ -17,6 +17,14 @@
 //! A pre-turn copy is the price of being generic: once a shell command
 //! overwrites a file, its old content is gone unless it was stored first.
 //!
+//! The walk honours ignore files, and a turn may edit those. A file that a
+//! new rule hides is still compared with its baseline, so it is never taken
+//! for deleted. A file that was hidden when the turn started and shows up at
+//! its end was there all along: it is never `Added`, because rejecting an
+//! added file deletes it. When the turn did not touch it, it stays out of the
+//! change set and a warning counts it; otherwise it is `Modified` without a
+//! pre-turn copy, which can be accepted but not rejected.
+//!
 //! The capture never decides anything. Review (keep / revert per file or
 //! hunk) is the host's, via [`revert`]; pending reviews persist under
 //! `<workspace>/.gaviero/turns/pending/` so a restart cannot skip one.
@@ -31,7 +39,7 @@ pub mod revert;
 pub mod store;
 pub mod walk;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
@@ -61,6 +69,8 @@ pub const RETAINED_TURNS: usize = 5;
 /// An mtime this close to the scan cannot prove content is unchanged
 /// (coarse timestamps, same-tick rewrites).
 const RACY_WINDOW_NS: i64 = 2_000_000_000;
+/// Names listed in a note about many files.
+const NOTE_GROUPS: usize = 5;
 
 pub(crate) fn now_ns() -> i64 {
     std::time::SystemTime::now()
@@ -105,6 +115,8 @@ pub struct TurnHandle {
     conv_id: Option<String>,
     scope: CaptureScope,
     pre: Manifest,
+    /// What an ignore rule kept out of `pre`.
+    hidden: walk::Hidden,
     started_ns: i64,
     warnings: Vec<String>,
     /// Root-relative paths that changed since the previous capture, outside
@@ -241,7 +253,7 @@ impl TurnCapture {
             None => self.load_baseline(),
         };
 
-        let observed = walk::walk(&scope);
+        let (observed, hidden) = walk::walk_with_hidden(&scope);
         let mut budget = Budget::default();
         let mut next = Manifest::default();
         let mut between = Vec::new();
@@ -309,6 +321,7 @@ impl TurnCapture {
             conv_id: conv_id.map(str::to_string),
             scope,
             pre: next,
+            hidden,
             started_ns,
             warnings,
             between_turns: if others_active { Vec::new() } else { between },
@@ -323,23 +336,39 @@ impl TurnCapture {
             conv_id,
             scope,
             pre,
+            hidden,
             started_ns,
             mut warnings,
             attribution,
             ..
         } = handle;
         let scan_ns = now_ns();
-        let observed = walk::walk(&scope);
+        let mut observed = walk::walk(&scope);
+        // Files a new ignore rule hides. They are compared like the others,
+        // but stay out of the new baseline, which holds what a walk lists.
+        let mut unlisted: HashSet<PathBuf> = HashSet::new();
+        for (path, e) in pre.in_scope(&scope.roots) {
+            if !observed.contains_key(path)
+                && let Some(o) = still_there(e, path)
+            {
+                observed.insert(path.clone(), o);
+                unlisted.insert(path.clone());
+            }
+        }
         let mut budget = Budget::default();
         let mut scoped = Manifest::default();
         let mut files = Vec::new();
+        // Hidden at the start, visible now, and not touched by the turn.
+        let mut untouched: Vec<String> = Vec::new();
 
         for (path, o) in &observed {
             let before = pre.entries.get(path);
             if let Some(e) = before.filter(|e| self.reusable(e, o)) {
-                let mut e = e.clone();
-                e.mode = o.mode;
-                scoped.entries.insert(path.clone(), e);
+                if !unlisted.contains(path) {
+                    let mut e = e.clone();
+                    e.mode = o.mode;
+                    scoped.entries.insert(path.clone(), e);
+                }
                 budget.files += 1;
                 continue;
             }
@@ -372,9 +401,28 @@ impl TurnCapture {
             match before {
                 Some(b) if b.sha256.is_some() && b.sha256 == after.sha256 => {}
                 Some(b) => files.push(change(path, ChangeKind::Modified, Some(b), Some(&after))),
+                None if hidden.contains(path) => {
+                    if changed_at_ns(path).is_some_and(|at| at < started_ns - RACY_WINDOW_NS) {
+                        untouched.push(after.rel.clone());
+                    } else {
+                        let unknown = Entry {
+                            sha256: None,
+                            stored: false,
+                            ..after.clone()
+                        };
+                        files.push(change(
+                            path,
+                            ChangeKind::Modified,
+                            Some(&unknown),
+                            Some(&after),
+                        ));
+                    }
+                }
                 None => files.push(change(path, ChangeKind::Added, None, Some(&after))),
             }
-            scoped.entries.insert(path.clone(), after);
+            if !unlisted.contains(path) {
+                scoped.entries.insert(path.clone(), after);
+            }
         }
         for (path, b) in pre.in_scope(&scope.roots) {
             if !observed.contains_key(path) {
@@ -387,6 +435,12 @@ impl TurnCapture {
         if let Some(a) = &attribution {
             files = attribute_files(a, files, started_ns, scan_ns, &mut left_out, &mut warnings);
         }
+        let no_copy: Vec<String> = files
+            .iter()
+            .filter(|c| hidden.contains(&c.path))
+            .map(|c| c.rel.clone())
+            .collect();
+        warnings.extend(un_ignored_notes(&untouched, &no_copy));
         for c in &mut files {
             c.binary =
                 self.is_binary_side(c.before.as_ref()) || self.is_binary_side(c.after.as_ref());
@@ -918,6 +972,103 @@ fn change(
         overlap_with: Vec::new(),
         maybe_from: Vec::new(),
     }
+}
+
+/// `path` as the walk would list it, when the file is still in that very place.
+///
+/// Opening the old path is not enough. It also works when a folder was moved
+/// and a link left behind, and, on a case-insensitive disk, after `a.txt` was
+/// renamed to `A.txt`. The moved copy is then the only content there is.
+fn still_there(entry: &Entry, path: &Path) -> Option<Observed> {
+    let observed = walk::observe(&entry.root, path)?;
+    let (Ok(root), Ok(real)) = (std::fs::canonicalize(&entry.root), std::fs::canonicalize(path))
+    else {
+        // It is there; only its real place cannot be told.
+        return Some(observed);
+    };
+    // Not `entry.rel`: that is text, and a name need not be valid UTF-8.
+    let in_place = matches!(
+        (real.strip_prefix(&root), path.strip_prefix(&entry.root)),
+        (Ok(real), Ok(rel)) if real == rel
+    );
+    in_place.then_some(observed)
+}
+
+/// When the file or its metadata last changed. On Unix this is the ctime,
+/// which, unlike the mtime, no program can set back.
+fn changed_at_ns(path: &Path) -> Option<i64> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.ctime()
+            .checked_mul(1_000_000_000)?
+            .checked_add(meta.ctime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        let latest = meta.modified().ok()?.max(meta.created().ok()?);
+        let since = latest.duration_since(std::time::UNIX_EPOCH).ok()?;
+        i64::try_from(since.as_nanos()).ok()
+    }
+}
+
+/// One line per group of files that an ignore rule hid when the turn started.
+fn un_ignored_notes(untouched: &[String], no_copy: &[String]) -> Vec<String> {
+    let mut notes = Vec::new();
+    match untouched.len() {
+        0 => {}
+        1 => notes.push(format!(
+            "1 file that was ignored when the turn started is visible now; the agent did not \
+             touch it, so it is not in this review: {}",
+            by_top_folder(untouched)
+        )),
+        n => notes.push(format!(
+            "{n} files that were ignored when the turn started are visible now; the agent did \
+             not touch them, so they are not in this review: {}",
+            by_top_folder(untouched)
+        )),
+    }
+    match no_copy.len() {
+        0 => {}
+        1 => notes.push(format!(
+            "1 file was ignored when the turn started and changed during it: it can be accepted \
+             but not rejected, because there is no earlier copy: {}",
+            by_top_folder(no_copy)
+        )),
+        n => notes.push(format!(
+            "{n} files were ignored when the turn started and changed during it: they can be \
+             accepted but not rejected, because there is no earlier copy: {}",
+            by_top_folder(no_copy)
+        )),
+    }
+    notes
+}
+
+/// `data/ (12), a.log`: files grouped by their top-level folder, the largest
+/// group first. A group of one is named in full.
+fn by_top_folder(rels: &[String]) -> String {
+    let mut groups: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for rel in rels {
+        let first = rel.split('/').next().unwrap_or(rel);
+        groups.entry(first).or_default().push(rel);
+    }
+    let mut groups: Vec<(&str, Vec<&str>)> = groups.into_iter().collect();
+    groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(b.0)));
+    let hidden = groups.len().saturating_sub(NOTE_GROUPS);
+    let mut note = groups
+        .iter()
+        .take(NOTE_GROUPS)
+        .map(|(first, rels)| match rels.as_slice() {
+            [only] => only.to_string(),
+            _ => format!("{first}/ ({})", rels.len()),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if hidden > 0 {
+        note.push_str(&format!(" and {hidden} more"));
+    }
+    note
 }
 
 /// File-name-safe form of a turn id.

@@ -295,7 +295,7 @@ fn relative_slash(path: &Path, root: &Path) -> String {
 /// ([`crate::agent_guard::read_only_folders`]), and
 /// `agent.permissions.scratchFolders`: folders outside the workspace agents
 /// may read and write without review ([`crate::agent_guard::scratch_folders`]).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct SensitivePolicy {
     allow: Vec<String>,
     read_deny: Vec<String>,
@@ -317,6 +317,9 @@ pub struct SensitivePolicy {
     /// `skills.extraRoots` count among those skill folders. False when a
     /// settings layer does not parse, like the other widening keys.
     skill_extra_roots: bool,
+    /// The skill folders found by [`Self::freeze_skill_folders`]. `None`
+    /// looks them up, which reads `skills.extraRoots` from the settings.
+    frozen_skill_folders: Option<Vec<PathBuf>>,
 }
 
 fn non_blank(list: Vec<String>) -> Vec<String> {
@@ -460,13 +463,24 @@ impl SensitivePolicy {
 
     /// Every existing folder `$name` skills are read from for a session over
     /// `workspace_root` ([`crate::skills::SkillCatalog::skill_roots`]), or
-    /// nothing when this policy was not built by [`Self::resolve`].
+    /// nothing when this policy was not built by [`Self::resolve`]. After
+    /// [`Self::freeze_skill_folders`], the folders found then.
     pub fn skill_folders(&self, workspace_root: &Path) -> Vec<PathBuf> {
+        if let Some(folders) = &self.frozen_skill_folders {
+            return folders.clone();
+        }
         let Some(global) = self.skills_global_dir.as_deref() else {
             return Vec::new();
         };
         let workspace = crate::workspace::Workspace::single_folder(workspace_root.to_path_buf());
         crate::skills::SkillCatalog::skill_roots(&workspace, global, self.skill_extra_roots)
+    }
+
+    /// Look the skill folders up now and keep them, so a later change to the
+    /// settings does not change what [`Self::skill_folders`] answers.
+    pub(crate) fn freeze_skill_folders(mut self, workspace_root: &Path) -> Self {
+        self.frozen_skill_folders = Some(self.skill_folders(workspace_root));
+        self
     }
 
     /// `agent.permissions.read.deny` globs.

@@ -32,6 +32,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::acp::protocol::is_subagent_tool_name;
+use crate::agent_guard::hook_policy::{HOOK_POLICY_ENV, HookPolicy};
 use crate::write_claims::FileWrite;
 
 use super::shared::{build_enriched_prompt, default_editor_system_prompt};
@@ -88,6 +89,26 @@ pub(crate) fn prepare_cursor_prompt(
         "spilling cursor prompt to tempfile (`agent` CLI has no stdin/--prompt-file)"
     );
     Ok((Some(file), wrapper))
+}
+
+/// Where the Cursor CLI runs and what gaviero puts in its environment, for the
+/// chat path and the swarm alike.
+///
+/// [`HOOK_POLICY_ENV`] holds the settings as they are now, so that an edit
+/// during the turn does not change what `.cursor/hooks.json` lets through.
+/// Not checked against a real Cursor CLI: whether it passes its environment on
+/// to hook commands. If it does not, the hook reads the settings from disk.
+pub(crate) fn set_cursor_process(
+    cmd: &mut tokio::process::Command,
+    workspace_root: &Path,
+) -> Result<()> {
+    let policy = HookPolicy::resolve(workspace_root)
+        .to_env()
+        .context("hook policy for cursor")?;
+    cmd.current_dir(workspace_root)
+        .env("NO_COLOR", "1")
+        .env(HOOK_POLICY_ENV, policy);
+    Ok(())
 }
 
 /// Backend that spawns the Cursor CLI as a subprocess.
@@ -165,9 +186,8 @@ impl AgentBackend for CursorBackend {
         }
         cmd.arg(&argv_prompt);
 
-        cmd.current_dir(&request.workspace_root)
-            .env("NO_COLOR", "1")
-            .stdin(Stdio::null())
+        set_cursor_process(&mut cmd, &request.workspace_root)?;
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -862,6 +882,20 @@ pub(crate) fn write_tool_args(name: &str, args_json: &str) -> Option<(PathBuf, S
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn the_process_runs_in_the_workspace_with_its_hook_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = tokio::process::Command::new("agent");
+        set_cursor_process(&mut cmd, dir.path()).unwrap();
+        let cmd = cmd.as_std();
+        assert_eq!(cmd.get_current_dir(), Some(dir.path()));
+        let env: HashMap<_, _> = cmd.get_envs().collect();
+        let value = env[std::ffi::OsStr::new(HOOK_POLICY_ENV)].unwrap();
+        let policy = HookPolicy::from_env(value.to_str().unwrap()).unwrap();
+        assert_eq!(policy.root, dir.path());
+        assert_eq!(env[std::ffi::OsStr::new("NO_COLOR")].unwrap(), "1");
+    }
 
     #[test]
     fn track_write_emits_files_written_on_completed_write_tool() {

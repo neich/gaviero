@@ -6,6 +6,9 @@
 //! * [`hook`] — the decision logic behind `gaviero-cli --hook`, the command
 //!   Claude (`PostToolUse` Bash output redaction) and Cursor
 //!   (`beforeReadFile` / `beforeShellExecution`) call per tool use.
+//! * [`hook_policy`] — the rules those hooks apply, read from the settings
+//!   once when the agent is started, so an agent that edits the settings
+//!   during its turn does not change its own access.
 //! * [`claude`] — the `--settings` layer (Read denies, outside-read block,
 //!   the Bash hook) every Claude spawn carries.
 //! * [`cursor`] — `.cursor/hooks.json`, written before every Cursor spawn.
@@ -41,6 +44,7 @@ pub mod claude;
 pub mod codex;
 pub mod cursor;
 pub mod hook;
+pub mod hook_policy;
 
 use std::path::{Path, PathBuf};
 

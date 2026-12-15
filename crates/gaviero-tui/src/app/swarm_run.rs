@@ -73,6 +73,10 @@ impl gaviero_core::observer::SwarmObserver for TuiSwarmObserver {
         )));
     }
 
+    fn on_unit_notice(&self, id: &str, message: &str) {
+        self.send(SwarmUpdate::Notice(format!("{id}: {message}")));
+    }
+
     /// `execute`'s return value is what ends the run in the panel.
     fn on_completed(&self, _result: &SwarmResult) {}
 

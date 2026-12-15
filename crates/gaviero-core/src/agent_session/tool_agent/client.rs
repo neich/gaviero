@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::swarm::backend::{StopReason, TokenUsage};
+use crate::util::line_buffer::LineBuffer;
 
 use super::config::{ApiClientConfig, ApiDialect, PriceTable};
 use super::{ApiClient, ApiEvent, ApiRequest, ToolCall};
@@ -391,16 +392,14 @@ async fn drive_sse_stream(
     tx: &mpsc::Sender<Result<ApiEvent>>,
     pricing: &PriceTable,
 ) -> Result<()> {
-    let mut buf = String::new();
+    let mut lines = LineBuffer::default();
     let mut acc = ToolCallAccumulator::default();
     let mut finish = StopReason::EndTurn;
 
     while let Some(chunk) = resp.chunk().await? {
-        buf.push_str(&String::from_utf8_lossy(&chunk));
+        lines.push(&chunk);
 
-        while let Some(newline) = buf.find('\n') {
-            let line: String = buf.drain(..=newline).collect();
-            let line = line.trim();
+        while let Some(line) = lines.next_line() {
             let Some(data) = line.strip_prefix("data:") else {
                 continue; // blank lines, comments, event: fields
             };
@@ -1129,5 +1128,33 @@ mod tests {
             reasoning_effort: None,
         };
         assert!(client.complete(request).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_character_split_between_two_chunks_is_intact() {
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"café\"}}]}\n\ndata: [DONE]\n\n";
+        let url = crate::util::line_buffer::serve_in_chunks(
+            "text/event-stream",
+            crate::util::line_buffer::cut_inside_e_acute(body),
+        )
+        .await;
+        let request = ApiRequest {
+            model: "deepseek-flash".into(),
+            messages: vec![json!({ "role": "user", "content": "hi" })],
+            tools: vec![],
+            max_tokens: None,
+            reasoning_effort: None,
+        };
+        let mut stream = DeepseekClient::new(Ok(cfg(&url)))
+            .complete(request)
+            .await
+            .unwrap();
+        let mut text = String::new();
+        while let Some(event) = stream.next().await {
+            if let ApiEvent::Text(piece) = event.unwrap() {
+                text.push_str(&piece);
+            }
+        }
+        assert_eq!(text, "café");
     }
 }

@@ -766,3 +766,309 @@ fn attribution_does_not_affect_in_process_overlap_of_kept_files() {
         assert_eq!(c.overlap_with, want, "{}", c.rel);
     }
 }
+
+/// Long enough for a file made before it to count as untouched by a turn that
+/// starts after it. The ctime cannot be set back, so the test has to wait.
+fn age_files() {
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+}
+
+fn decide_all(set: &TurnChangeSet, decision: FileDecision) -> PendingReview {
+    let mut review = PendingReview::new(set.clone());
+    for c in &set.files {
+        review.decisions.insert(c.key(), decision.clone());
+    }
+    review
+}
+
+#[test]
+fn un_ignored_files_the_turn_did_not_touch_are_left_out() {
+    let w = ws();
+    w.write(".gitignore", "data/\n*.log\n");
+    w.write("data/mine.csv", "years of work\n");
+    w.write("data/.env", "SECRET=1\n");
+    w.write("a.log", "noise\n");
+    age_files();
+
+    let mut set = w.turn("t1", |w| w.write(".gitignore", ""));
+
+    assert_eq!(
+        kinds(&set),
+        vec![(".gitignore".into(), ChangeKind::Modified)]
+    );
+    assert_eq!(
+        set.warnings,
+        ["3 files that were ignored when the turn started are visible now; the agent \
+          did not touch them, so they are not in this review: data/ (2), a.log"]
+    );
+
+    w.cap.auto_revert_sensitive(&mut set);
+    assert!(set.auto_reverted.is_empty(), "{:?}", set.auto_reverted);
+    w.cap
+        .resolve(&decide_all(&set, FileDecision::Revert), &HashSet::new());
+    assert_eq!(w.read("data/mine.csv").as_deref(), Some("years of work\n"));
+    assert_eq!(w.read("data/.env").as_deref(), Some("SECRET=1\n"));
+    assert_eq!(w.read("a.log").as_deref(), Some("noise\n"));
+}
+
+#[test]
+fn an_un_ignored_file_the_turn_changed_cannot_be_rejected() {
+    let w = ws();
+    w.write(".gitignore", "data/\n");
+    w.write("data/out.csv", "old\n");
+    w.write("data/.env", "SECRET=1\n");
+    age_files();
+
+    let mut set = w.turn("t1", |w| {
+        w.write(".gitignore", "");
+        w.write("data/out.csv", "new\n");
+        w.write("data/.env", "SECRET=2\n");
+    });
+
+    assert_eq!(
+        kinds(&set),
+        vec![
+            (".gitignore".into(), ChangeKind::Modified),
+            ("data/.env".into(), ChangeKind::Modified),
+            ("data/out.csv".into(), ChangeKind::Modified),
+        ]
+    );
+    assert_eq!(
+        set.warnings,
+        ["2 files were ignored when the turn started and changed during it: they can be \
+          accepted but not rejected, because there is no earlier copy: data/ (2)"]
+    );
+    let change = file(&set, "data/out.csv");
+    assert!(!change.revertible);
+    for force in [false, true] {
+        let outcome = revert_file(&w.cap, change, force).unwrap();
+        assert!(
+            matches!(&outcome, RevertOutcome::NotRevertible(why)
+                if why.contains("ignored when the turn started")),
+            "{outcome:?}"
+        );
+    }
+    w.cap.auto_revert_sensitive(&mut set);
+    assert!(set.auto_reverted.is_empty(), "{:?}", set.auto_reverted);
+    w.cap
+        .resolve(&decide_all(&set, FileDecision::Revert), &HashSet::new());
+    assert_eq!(w.read("data/out.csv").as_deref(), Some("new\n"));
+    assert_eq!(w.read("data/.env").as_deref(), Some("SECRET=2\n"));
+}
+
+#[test]
+fn a_new_file_is_still_added_and_rejectable_after_a_rule_is_removed() {
+    let w = ws();
+    w.write(".gitignore", "*.log\nbuild/\n");
+    w.write("old.log", "noise\n");
+    age_files();
+
+    let set = w.turn("t1", |w| {
+        w.write(".gitignore", "");
+        w.write("new.log", "fresh\n");
+        // The rule was there, the folder was not.
+        w.write("build/out.txt", "fresh\n");
+    });
+
+    assert_eq!(
+        kinds(&set),
+        vec![
+            (".gitignore".into(), ChangeKind::Modified),
+            ("build/out.txt".into(), ChangeKind::Added),
+            ("new.log".into(), ChangeKind::Added),
+        ]
+    );
+    for rel in ["new.log", "build/out.txt"] {
+        let change = file(&set, rel);
+        assert!(change.revertible, "{rel}");
+        assert_eq!(
+            revert_file(&w.cap, change, false).unwrap(),
+            RevertOutcome::Reverted
+        );
+        assert_eq!(w.read(rel), None);
+    }
+    assert_eq!(w.read("old.log").as_deref(), Some("noise\n"));
+}
+
+#[test]
+fn a_newly_ignored_folder_is_not_reported_deleted() {
+    let w = ws();
+    w.write(".gitignore", "");
+    w.write("src/a.rs", "v1\n");
+    w.write("src/b.rs", "v1\n");
+
+    let set = w.turn("t1", |w| {
+        w.write(".gitignore", "src/\n");
+        w.write("src/a.rs", "v2\n");
+    });
+
+    assert_eq!(
+        kinds(&set),
+        vec![
+            (".gitignore".into(), ChangeKind::Modified),
+            ("src/a.rs".into(), ChangeKind::Modified),
+        ]
+    );
+    assert_eq!(
+        revert_file(&w.cap, file(&set, "src/a.rs"), false).unwrap(),
+        RevertOutcome::Reverted
+    );
+    assert_eq!(w.read("src/a.rs").as_deref(), Some("v1\n"));
+    assert_eq!(w.read("src/b.rs").as_deref(), Some("v1\n"));
+
+    // The baseline holds what a walk lists, so the next turn is quiet.
+    let next = w.turn("t2", |_| {});
+    assert!(next.is_empty(), "{next:?}");
+}
+
+#[test]
+fn a_file_deleted_after_being_ignored_is_still_deleted() {
+    let w = ws();
+    w.write(".gitignore", "");
+    w.write("src/a.rs", "v1\n");
+    w.write("src/b.rs", "v1\n");
+
+    let set = w.turn("t1", |w| {
+        w.write(".gitignore", "src/\n");
+        std::fs::remove_file(w.root.join("src/a.rs")).unwrap();
+    });
+
+    assert_eq!(
+        kinds(&set),
+        vec![
+            (".gitignore".into(), ChangeKind::Modified),
+            ("src/a.rs".into(), ChangeKind::Deleted),
+        ]
+    );
+    assert_eq!(
+        revert_file(&w.cap, file(&set, "src/a.rs"), false).unwrap(),
+        RevertOutcome::Reverted
+    );
+    assert_eq!(w.read("src/a.rs").as_deref(), Some("v1\n"));
+}
+
+#[test]
+fn new_files_in_included_ignored_folders_stay_added() {
+    let w = ws();
+    w.write(".gitignore", "plans/\n");
+    w.write("plans/next.md", "v1\n");
+    let scope = CaptureScope {
+        include_ignored: vec!["plans".into()],
+        ..w.scope()
+    };
+    let h = w.cap.begin("t1", Some("conv"), scope).unwrap();
+    w.write("plans/new.md", "fresh\n");
+    w.write("plans/deep/new.md", "fresh\n");
+    let set = w.cap.end(h, TurnOutcome::Completed).unwrap().set;
+
+    assert_eq!(
+        kinds(&set),
+        vec![
+            ("plans/deep/new.md".into(), ChangeKind::Added),
+            ("plans/new.md".into(), ChangeKind::Added),
+        ]
+    );
+    assert!(set.files.iter().all(|c| c.revertible));
+}
+
+#[test]
+fn a_note_on_files_lists_at_most_five_folders() {
+    let rels: Vec<String> = (0..7)
+        .map(|n| format!("f{n}.log"))
+        .chain(["big/a".into(), "big/b".into(), "one/deep/x".into()])
+        .collect();
+    assert_eq!(
+        by_top_folder(&rels),
+        "big/ (2), f0.log, f1.log, f2.log, f3.log and 4 more"
+    );
+}
+
+/// The old name still opens the file, through a link, but the file is gone
+/// from there: taking it for unchanged would leave the moved copy as a plain
+/// `Added`, and rejecting that deletes the only content.
+#[cfg(unix)]
+#[test]
+fn a_folder_moved_and_linked_back_keeps_its_content_on_reject() {
+    for (from, to) in [("skills", ".agents/skills"), ("src", "lib")] {
+        let w = ws();
+        w.write(&format!("{from}/a.md"), "the only copy\n");
+        w.write(".agents/keep.txt", "x\n");
+        let set = w.turn("t1", |w| {
+            std::fs::rename(w.root.join(from), w.root.join(to)).unwrap();
+            std::os::unix::fs::symlink(w.root.join(to), w.root.join(from)).unwrap();
+        });
+
+        assert_eq!(file(&set, &format!("{from}/a.md")).kind, ChangeKind::Deleted);
+        w.cap
+            .resolve(&decide_all(&set, FileDecision::Revert), &HashSet::new());
+        assert_eq!(
+            w.read(&format!("{from}/a.md")).as_deref(),
+            Some("the only copy\n"),
+            "{from} -> {to}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ignore_rules_count_in_a_workspace_folder_that_is_a_link() {
+    let w = ws();
+    w.write(".gitignore", "data/\n*.log\n");
+    w.write("data/mine.csv", "years of work\n");
+    w.write("a.log", "noise\n");
+    let link = w.root.parent().unwrap().join("link");
+    std::os::unix::fs::symlink(&w.root, &link).unwrap();
+    age_files();
+
+    let scope = CaptureScope {
+        roots: vec![link],
+        ..CaptureScope::default()
+    };
+    let h = w.cap.begin("t1", Some("conv"), scope).unwrap();
+    w.write(".gitignore", "");
+    let set = w.cap.end(h, TurnOutcome::Completed).unwrap().set;
+
+    assert_eq!(
+        kinds(&set),
+        vec![(".gitignore".into(), ChangeKind::Modified)]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn new_files_in_an_included_folder_that_is_a_link_stay_added() {
+    let w = ws();
+    w.write(".gitignore", "plans\n");
+    let target = w.root.parent().unwrap().join("elsewhere");
+    std::fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&target, w.root.join("plans")).unwrap();
+    let scope = CaptureScope {
+        include_ignored: vec!["plans".into()],
+        ..w.scope()
+    };
+    let h = w.cap.begin("t1", Some("conv"), scope).unwrap();
+    w.write("plans/new.md", "fresh\n");
+    let set = w.cap.end(h, TurnOutcome::Completed).unwrap().set;
+
+    assert_eq!(kinds(&set), vec![("plans/new.md".into(), ChangeKind::Added)]);
+    assert!(set.files[0].revertible);
+}
+
+/// Linux only: other systems refuse such names.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_newly_ignored_file_with_a_broken_name_is_not_reported_deleted() {
+    use std::os::unix::ffi::OsStrExt;
+    let w = ws();
+    w.write(".gitignore", "");
+    let name = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+    std::fs::create_dir_all(w.root.join("src")).unwrap();
+    std::fs::write(w.root.join("src").join(name), "v1\n").unwrap();
+
+    let set = w.turn("t1", |w| w.write(".gitignore", "src/\n"));
+
+    assert_eq!(
+        kinds(&set),
+        vec![(".gitignore".into(), ChangeKind::Modified)]
+    );
+}

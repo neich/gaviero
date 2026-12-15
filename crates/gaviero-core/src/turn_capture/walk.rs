@@ -15,8 +15,11 @@
 //! * the folders in [`CaptureScope::include_ignored`] (the user's
 //!   `turnReview.includeIgnored`), walked whole whether or not an ignore file
 //!   hides them — `files.exclude` still applies inside them.
+//!
+//! What stays out of the listing is remembered too ([`Hidden`]): once a rule
+//! is gone, a later walk lists files that were there all along.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -54,17 +57,72 @@ pub struct Observed {
 /// Directory names never descended into.
 const ALWAYS_SKIPPED: &[&str] = &[".git", ".gaviero"];
 
+/// What the walk did not list, so a later walk can tell "new" from
+/// "was there, hidden by an ignore rule".
+#[derive(Debug, Clone, Default)]
+pub struct Hidden {
+    /// Directories some walk entered.
+    walked: HashSet<PathBuf>,
+    /// Entries of those directories that no walk listed.
+    skipped: HashSet<PathBuf>,
+}
+
+impl Hidden {
+    /// Whether `path`, or a folder above it, was there and not listed.
+    pub fn contains(&self, path: &Path) -> bool {
+        for p in path.ancestors() {
+            if self.skipped.contains(p) {
+                return true;
+            }
+            if self.walked.contains(p) {
+                return false;
+            }
+        }
+        false
+    }
+}
+
+/// What the walks have come across so far.
+#[derive(Default)]
+struct Seen {
+    observed: BTreeMap<PathBuf, Observed>,
+    walked: HashSet<PathBuf>,
+    /// Entries a walk yielded that are neither a folder nor in `observed`:
+    /// symlinks, sockets, files that vanished.
+    other: HashSet<PathBuf>,
+    /// Every entry of the folders yielded in [`walk_root`], listed or not.
+    children: Vec<PathBuf>,
+}
+
 /// Walk every root. Output is keyed by absolute path, so overlapping roots,
 /// included folders and the sensitive sweep cannot produce duplicates.
 pub fn walk(scope: &CaptureScope) -> BTreeMap<PathBuf, Observed> {
-    let mut out = BTreeMap::new();
-    for root in &scope.roots {
-        walk_root(root, scope, &mut out);
-    }
-    out
+    walk_with_hidden(scope).0
 }
 
-fn walk_root(root: &Path, scope: &CaptureScope, out: &mut BTreeMap<PathBuf, Observed>) {
+/// [`walk`], plus what it left out. The second part is settled after all
+/// roots are walked: one root's ignored folder can be another root, or an
+/// included folder.
+pub fn walk_with_hidden(scope: &CaptureScope) -> (BTreeMap<PathBuf, Observed>, Hidden) {
+    let mut seen = Seen::default();
+    for root in &scope.roots {
+        walk_root(root, scope, &mut seen);
+    }
+    let Seen {
+        observed,
+        walked,
+        other,
+        mut children,
+    } = seen;
+    children.retain(|p| !observed.contains_key(p) && !walked.contains(p) && !other.contains(p));
+    let hidden = Hidden {
+        walked,
+        skipped: children.into_iter().collect(),
+    };
+    (observed, hidden)
+}
+
+fn walk_root(root: &Path, scope: &CaptureScope, seen: &mut Seen) {
     let excluder = build_excluder(root, &scope.excludes);
     let filter_root = root.to_path_buf();
     let filter_excluder = excluder.clone();
@@ -90,28 +148,30 @@ fn walk_root(root: &Path, scope: &CaptureScope, out: &mut BTreeMap<PathBuf, Obse
         let Some(file_type) = entry.file_type() else {
             continue;
         };
-        if file_type.is_file() {
-            push(out, root, entry.path());
-        } else if file_type.is_dir() {
-            sweep_sensitive(out, root, entry.path());
+        // The walk starts at a folder, also when that is a link to one.
+        if file_type.is_dir() || entry.depth() == 0 {
+            seen.walked.insert(entry.path().to_path_buf());
+            sweep_dir(seen, root, entry.path());
+        } else if !file_type.is_file() || !push(&mut seen.observed, root, entry.path()) {
+            seen.other.insert(entry.path().to_path_buf());
         }
     }
 
     for folder in &scope.include_ignored {
         if let Some(dir) = included_dir(root, folder) {
-            walk_included(root, &dir, &excluder, out);
+            walk_included(root, &dir, &excluder, seen);
         }
     }
 
     let settings = root.join(".gaviero").join("settings.json");
     if settings.is_file() {
-        push(out, root, &settings);
+        push(&mut seen.observed, root, &settings);
     }
 
     for sub in GAVIERO_CONTENT_DIRS {
         let dir = root.join(".gaviero").join(sub);
         if dir.is_dir() {
-            walk_included(root, &dir, &excluder, out);
+            walk_included(root, &dir, &excluder, seen);
         }
     }
 }
@@ -146,7 +206,7 @@ fn walk_included(
     root: &Path,
     dir: &Path,
     excluder: &Option<Gitignore>,
-    out: &mut BTreeMap<PathBuf, Observed>,
+    seen: &mut Seen,
 ) {
     let filter_root = root.to_path_buf();
     let filter_excluder = excluder.clone();
@@ -162,8 +222,13 @@ fn walk_included(
         })
         .build();
     for entry in walker.flatten() {
-        if entry.file_type().is_some_and(|t| t.is_file()) {
-            push(out, root, entry.path());
+        let Some(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_file() {
+            push(&mut seen.observed, root, entry.path());
+        } else if file_type.is_dir() || entry.depth() == 0 {
+            seen.walked.insert(entry.path().to_path_buf());
         }
     }
 }
@@ -197,24 +262,27 @@ fn is_excluded(excluder: &Option<Gitignore>, root: &Path, path: &Path, is_dir: b
     }
 }
 
-/// Add the direct children of `dir` whose name is on the sensitive block-list,
-/// whether or not an ignore rule hid them. A sensitive *directory* (`.ssh`,
-/// `.aws`) is listed recursively.
-fn sweep_sensitive(out: &mut BTreeMap<PathBuf, Observed>, root: &Path, dir: &Path) {
+/// Read one walked folder: note all its entries, and add those whose name is
+/// on the sensitive block-list, whether or not an ignore rule hid them. A
+/// sensitive *directory* (`.ssh`, `.aws`) is listed recursively.
+fn sweep_dir(seen: &mut Seen, root: &Path, dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
+        let path = entry.path();
+        if !always_skipped(&name) {
+            seen.children.push(path.clone());
+        }
         if sensitive_match(Path::new(&name)).is_none() {
             continue;
         }
-        let path = entry.path();
         let Ok(ft) = entry.file_type() else {
             continue;
         };
         if ft.is_file() {
-            push(out, root, &path);
+            push(&mut seen.observed, root, &path);
         } else if ft.is_dir() {
             for sub in walkdir::WalkDir::new(&path)
                 .follow_links(false)
@@ -222,39 +290,46 @@ fn sweep_sensitive(out: &mut BTreeMap<PathBuf, Observed>, root: &Path, dir: &Pat
                 .flatten()
             {
                 if sub.file_type().is_file() {
-                    push(out, root, sub.path());
+                    push(&mut seen.observed, root, sub.path());
+                } else if sub.file_type().is_dir() {
+                    seen.walked.insert(sub.into_path());
                 }
             }
         }
     }
 }
 
-fn push(out: &mut BTreeMap<PathBuf, Observed>, root: &Path, path: &Path) {
+/// List `path` unless it already is. `false` when it is not a readable file.
+fn push(out: &mut BTreeMap<PathBuf, Observed>, root: &Path, path: &Path) -> bool {
     if out.contains_key(path) {
-        return;
+        return true;
     }
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return;
+    let Some(observed) = observe(root, path) else {
+        return false;
     };
+    out.insert(path.to_path_buf(), observed);
+    true
+}
+
+/// `path` as the walk would list it; `None` when there is no regular file.
+pub(crate) fn observe(root: &Path, path: &Path) -> Option<Observed> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.is_file() {
-        return;
+        return None;
     }
     let rel = path
         .strip_prefix(root)
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/");
-    out.insert(
-        path.to_path_buf(),
-        Observed {
-            path: path.to_path_buf(),
-            root: root.to_path_buf(),
-            rel,
-            size: meta.len(),
-            mtime_ns: mtime_ns(&meta),
-            mode: crate::util::fs::file_mode(&meta),
-        },
-    );
+    Some(Observed {
+        path: path.to_path_buf(),
+        root: root.to_path_buf(),
+        rel,
+        size: meta.len(),
+        mtime_ns: mtime_ns(&meta),
+        mode: crate::util::fs::file_mode(&meta),
+    })
 }
 
 pub(crate) fn mtime_ns(meta: &std::fs::Metadata) -> i64 {
@@ -412,5 +487,70 @@ mod tests {
             ..scope(root)
         });
         assert_eq!(got, vec!["keep.txt".to_string()]);
+    }
+
+    #[test]
+    fn hidden_holds_what_an_ignore_rule_kept_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join(".gitignore"), "data/\n*.log\n.ssh/\nplans/\n").unwrap();
+        for rel in [
+            "src/lib.rs",
+            "data/a.csv",
+            "data/deep/b",
+            "a.log",
+            "src/b.log",
+            "plans/next.md",
+            ".ssh/id_rsa",
+            ".git/HEAD",
+            ".gaviero/memory.db",
+        ] {
+            write(root, rel);
+        }
+        let (observed, hidden) = walk_with_hidden(&CaptureScope {
+            include_ignored: vec!["plans".into()],
+            ..scope(root)
+        });
+
+        for rel in ["data/a.csv", "data/deep/b", "data/not-there-yet", "a.log", "src/b.log"] {
+            assert!(hidden.contains(&root.join(rel)), "{rel} was hidden");
+            assert!(!observed.contains_key(&root.join(rel)), "{rel}");
+        }
+        for rel in [
+            "new.log",
+            "plans/new.md",
+            "plans/deep/new.md",
+            ".ssh/new",
+            "brand/new/file.rs",
+            "src/new.rs",
+            "src/lib.rs",
+            // Never captured, so never "hidden by an ignore rule".
+            ".git/HEAD",
+            ".gaviero/memory.db",
+        ] {
+            assert!(!hidden.contains(&root.join(rel)), "{rel} was not hidden");
+        }
+        assert!(!hidden.contains(Path::new("/somewhere/else")));
+    }
+
+    /// A folder ignored by one root but walked as a root, or as an included
+    /// folder, of its own is not hidden.
+    #[test]
+    fn a_folder_some_other_walk_entered_is_not_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join(".gitignore"), "member/\ndocs/\n").unwrap();
+        for rel in ["member/a.rs", "docs/private/notes.md", "docs/other.md"] {
+            write(root, rel);
+        }
+        let hidden = walk_with_hidden(&CaptureScope {
+            roots: vec![root.to_path_buf(), root.join("member")],
+            include_ignored: vec!["docs/private".into()],
+            ..CaptureScope::default()
+        })
+        .1;
+        assert!(!hidden.contains(&root.join("member/new.rs")));
+        assert!(!hidden.contains(&root.join("docs/private/new.md")));
+        assert!(hidden.contains(&root.join("docs/other.md")));
     }
 }

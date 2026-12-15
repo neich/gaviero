@@ -295,7 +295,7 @@ async fn an_unchanged_workspace_reports_the_gate_was_not_rerun() {
         .and(path("/api/chat"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_string(ndjson_turn("identical every pass"))
+                .set_body_string(ndjson_turn_text("The report is already right."))
                 .insert_header("content-type", "application/x-ndjson"),
         )
         .mount(&server)
