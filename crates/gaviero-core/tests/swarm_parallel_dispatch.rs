@@ -277,6 +277,11 @@ async fn a_dependent_of_a_parallel_tier_runs() {
     );
     let prompts = prompts_seen(&server).await;
     assert_eq!(count_containing(&prompts, "MARK-CCC"), 1, "c was dispatched once");
+    for file in ["out/a.md", "out/b.md", "out/c.md"] {
+        let text = std::fs::read_to_string(workspace.join(file))
+            .unwrap_or_else(|e| panic!("{file} was not written: {e}"));
+        assert_eq!(text.trim(), "done", "{file}");
+    }
 }
 
 #[tokio::test]

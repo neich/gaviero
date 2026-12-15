@@ -545,7 +545,14 @@ pub fn current_head_sha(repo_dir: &Path) -> Result<String> {
 /// Return the list of files changed in the most recent commit at `repo_dir`.
 pub fn files_changed_in_commit(repo_dir: &Path) -> Result<Vec<PathBuf>> {
     let out = Command::new("git")
-        .args(["diff-tree", "--no-commit-id", "-r", "--name-only", "HEAD"])
+        .args([
+            "diff-tree",
+            "--no-commit-id",
+            "-r",
+            "-z",
+            "--name-only",
+            "HEAD",
+        ])
         .current_dir(repo_dir)
         .output()
         .context("git diff-tree")?;
@@ -554,11 +561,25 @@ pub fn files_changed_in_commit(repo_dir: &Path) -> Result<Vec<PathBuf>> {
         "git diff-tree failed: {}",
         String::from_utf8_lossy(&out.stderr).trim()
     );
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(PathBuf::from)
+    Ok(out
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|name| !name.is_empty())
+        .map(path_from_bytes)
         .collect())
+}
+
+/// A path as git prints it with `-z`: raw bytes, no quoting.
+fn path_from_bytes(name: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(name))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(name).into_owned())
+    }
 }
 
 /// Paths that differ between `from` and `to` (`git diff --name-only
@@ -1011,7 +1032,7 @@ impl WorktreeManager {
     /// Write `<wt_path>/.cargo/config.toml` so any cargo invocation rooted
     /// in this worktree writes/reads from the per-repo shared target dir.
     /// Also adds `.cargo/` to the worktree's per-worktree info/exclude so
-    /// `git add -A` (used by `commit_agent_changes`) doesn't sweep our
+    /// `git add -A` (used by `swarm::agent_commit`) doesn't sweep our
     /// runtime config into the agent's commits.
     fn write_cargo_target_config(&self, wt_path: &Path) -> Result<()> {
         let target_dir = self.cargo_target_dir();
@@ -1173,7 +1194,7 @@ impl Drop for WorktreeManager {
 /// worktrees that share the same `.git` directory.
 ///
 /// File I/O within worktree working directories is unrestricted — only git
-/// state mutations need this lock. Wrap `commit_agent_changes` calls with
+/// state mutations need this lock. `swarm::agent_commit` takes it through
 /// `lock_git` to prevent `.git/index.lock` races under parallel swarms.
 pub struct GitCoordinator {
     lock: tokio::sync::Mutex<()>,

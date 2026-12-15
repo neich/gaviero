@@ -1,3 +1,4 @@
+pub(crate) mod agent_commit;
 pub mod backend;
 pub mod board;
 pub mod bus;

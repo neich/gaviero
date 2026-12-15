@@ -311,6 +311,9 @@ pub trait SwarmObserver: Send + Sync {
     /// Called when a merge conflict is detected.
     fn on_merge_conflict(&self, branch: &str, files: &[String]);
 
+    /// One line the user should see about a unit that is not a failure.
+    fn on_unit_notice(&self, _work_unit_id: &str, _message: &str) {}
+
     /// Called when the swarm execution completes.
     fn on_completed(&self, result: &SwarmResult);
 

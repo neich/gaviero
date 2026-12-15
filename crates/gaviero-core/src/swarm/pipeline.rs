@@ -8,6 +8,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use tokio::sync::{Mutex, Semaphore};
 
+use super::agent_commit::commit_unit;
 use super::backend::shared;
 use super::board::SharedBoard;
 use super::bus::AgentBus;
@@ -176,6 +177,10 @@ fn push_manifest(
         ..Default::default()
     });
 }
+
+/// What a unit's task returns once its work is committed: the manifest, and
+/// what to tell the user about files left out of the commit.
+type CommittedUnit = (AgentManifest, Option<String>);
 
 /// A spawned agent task that dies with the run awaiting it.
 ///
@@ -1350,33 +1355,19 @@ pub async fn execute(
                         .await
                         .manifest;
 
+                    let mut notice = None;
                     if in_worktree && matches!(manifest.status, AgentStatus::Completed) {
-                        let summary = manifest
-                            .summary
-                            .as_deref()
-                            .unwrap_or("task complete")
-                            .to_string();
-                        let agent_root_c = agent_root.clone();
-                        let unit_id_c = unit.id.clone();
-                        let owned_c = unit.scope.owned_paths.clone();
-                        let changed = git_coord
-                            .lock_git(move || {
-                                commit_agent_changes(&agent_root_c, &unit_id_c, &summary, &owned_c)
-                            })
-                            .await
-                            .unwrap_or_else(|e| {
-                                tracing::warn!(
-                                    "Failed to commit worktree changes for {}: {}",
-                                    unit.id,
-                                    e
-                                );
-                                vec![]
-                            });
-                        manifest.modified_files = changed;
-                        manifest.branch = Some(format!("gaviero/{}", unit.id));
+                        notice = commit_unit(
+                            &git_coord,
+                            &agent_root,
+                            format!("gaviero/{}", unit.id),
+                            &unit,
+                            &mut manifest,
+                        )
+                        .await;
                     }
 
-                    Ok::<_, anyhow::Error>(manifest)
+                    Ok::<_, anyhow::Error>((manifest, notice))
                 })));
                 spawned_ids.push(unit_id.clone());
             }
@@ -1387,7 +1378,10 @@ pub async fn execute(
             // against it, and `--resume` reads it back from the checkpoint.
             for (handle_idx, handle) in handles.into_iter().enumerate() {
                 match handle.await {
-                    Ok(Ok(manifest)) => {
+                    Ok(Ok((manifest, notice))) => {
+                        if let Some(notice) = notice {
+                            observer.on_unit_notice(&manifest.work_unit_id, &notice);
+                        }
                         observer.on_agent_state_changed(
                             &manifest.work_unit_id,
                             &manifest.status,
@@ -2106,7 +2100,7 @@ pub async fn execute(
                 let mut handles: Vec<(
                     String,
                     WorkUnit,
-                    AbortOnDrop<anyhow::Result<AgentManifest>>,
+                    AbortOnDrop<anyhow::Result<CommittedUnit>>,
                 )> = Vec::new();
                 for (agent_id, unit, agent_root, branch_override) in prepared {
                     let mem = memory.clone();
@@ -2168,51 +2162,30 @@ pub async fn execute(
                                 .await
                                 .manifest;
 
+                            let mut notice = None;
                             if in_worktree && matches!(manifest.status, AgentStatus::Completed) {
-                                let summary = manifest
-                                    .summary
-                                    .as_deref()
-                                    .unwrap_or("task complete")
-                                    .to_string();
-                                let agent_root_c = agent_root.clone();
-                                let unit_id_c = unit.id.clone();
-                                let owned_c = unit.scope.owned_paths.clone();
-                                let changed = git_coord
-                                    .lock_git(move || {
-                                        commit_agent_changes(
-                                            &agent_root_c,
-                                            &unit_id_c,
-                                            &summary,
-                                            &owned_c,
-                                        )
-                                    })
-                                    .await
-                                    .unwrap_or_else(|e| {
-                                        tracing::warn!(
-                                            "Failed to commit worktree changes for {}: {}",
-                                            unit.id,
-                                            e
-                                        );
-                                        vec![]
-                                    });
-                                manifest.modified_files = changed;
-                                manifest.branch = Some(
+                                notice = commit_unit(
+                                    &git_coord,
+                                    &agent_root,
                                     override_branch_name
                                         .unwrap_or_else(|| format!("gaviero/{}", unit.id)),
-                                );
+                                    &unit,
+                                    &mut manifest,
+                                )
+                                .await;
                             }
 
-                            Ok(manifest)
+                            Ok((manifest, notice))
                         })),
                     ));
                 }
 
                 for (agent_id, unit, handle) in handles {
-                    let manifest = match handle.await {
-                        Ok(Ok(m)) => m,
+                    let (manifest, notice) = match handle.await {
+                        Ok(Ok(outcome)) => outcome,
                         Ok(Err(e)) => {
                             tracing::error!("Loop agent {} error: {:#}", agent_id, e);
-                            AgentManifest {
+                            let failed = AgentManifest {
                                 work_unit_id: agent_id.clone(),
                                 status: AgentStatus::Failed(format!("{e:#}")),
                                 modified_files: vec![],
@@ -2220,11 +2193,12 @@ pub async fn execute(
                                 summary: Some("Agent task error".into()),
                                 output: None,
                                 cost_usd: 0.0,
-                            }
+                            };
+                            (failed, None)
                         }
                         Err(e) => {
                             tracing::error!("Loop agent {} panicked: {}", agent_id, e);
-                            AgentManifest {
+                            let failed = AgentManifest {
                                 work_unit_id: agent_id.clone(),
                                 status: AgentStatus::Failed(format!("task panicked: {e}")),
                                 modified_files: vec![],
@@ -2232,9 +2206,13 @@ pub async fn execute(
                                 summary: Some("Agent task panicked".into()),
                                 output: None,
                                 cost_usd: 0.0,
-                            }
+                            };
+                            (failed, None)
                         }
                     };
+                    if let Some(notice) = notice {
+                        observer.on_unit_notice(&manifest.work_unit_id, &notice);
+                    }
                     observer.on_agent_state_changed(
                         &manifest.work_unit_id,
                         &manifest.status,
@@ -3956,37 +3934,25 @@ async fn run_agent_inner(
         .await
         .manifest;
 
+    // Commit before reporting the state: a unit whose commit fails must never
+    // be shown as completed. The GitCoordinator serializes concurrent commits
+    // to prevent .git/index.lock races.
+    if in_worktree && matches!(manifest.status, AgentStatus::Completed) {
+        // When the caller provided a per-iteration branch override (stacked
+        // mode), record THAT branch name on the manifest so the merge phase
+        // can treat it correctly and downstream iterations can chain off it.
+        let branch = override_branch_name.unwrap_or_else(|| format!("gaviero/{}", unit.id));
+        let notice = commit_unit(&git_coordinator, &agent_root, branch, unit, &mut manifest).await;
+        if let Some(notice) = notice {
+            swarm_observer.on_unit_notice(&unit.id, &notice);
+        }
+    }
+
     swarm_observer.on_agent_state_changed(
         &unit.id,
         &manifest.status,
         manifest.summary.as_deref().unwrap_or(""),
     );
-
-    // Commit changes and record branch name if running in a worktree.
-    // The GitCoordinator serializes concurrent commits to prevent .git/index.lock races.
-    if in_worktree && matches!(manifest.status, AgentStatus::Completed) {
-        let summary = manifest
-            .summary
-            .as_deref()
-            .unwrap_or("task complete")
-            .to_string();
-        let agent_root_c = agent_root.clone();
-        let unit_id_c = unit.id.clone();
-        let owned_c = unit.scope.owned_paths.clone();
-        let changed = git_coordinator
-            .lock_git(move || commit_agent_changes(&agent_root_c, &unit_id_c, &summary, &owned_c))
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!("Failed to commit worktree changes for {}: {}", unit.id, e);
-                vec![]
-            });
-        manifest.modified_files = changed;
-        // When the caller provided a per-iteration branch override (stacked
-        // mode), record THAT branch name on the manifest so the merge phase
-        // can treat it correctly and downstream iterations can chain off it.
-        manifest.branch =
-            Some(override_branch_name.unwrap_or_else(|| format!("gaviero/{}", unit.id)));
-    }
 
     Ok(manifest)
 }
@@ -4236,162 +4202,6 @@ async fn run_conservative_impact_tests(
             run_verification_command(workspace_root, "cargo", &["test"]).await
         }
     }
-}
-
-/// Commit all changes in a worktree after an agent completes.
-///
-/// Stages everything with `git add -A` then commits. Returns the list of files
-/// changed in the commit, or an empty vec if the working tree was already clean.
-/// Commit all changes in an agent's worktree.
-///
-/// Stages with `git add -A`, then force-adds any **owned** paths that are
-/// gitignored (e.g. `plans/` in this repo). Without `-f`, ignored artefact
-/// directories look like an empty worktree: agents "succeed", merge has
-/// nothing to bring back, and teardown deletes the only copies.
-///
-/// Returns the list of files in the resulting commit (empty if nothing to commit).
-fn commit_agent_changes(
-    worktree_path: &std::path::Path,
-    agent_id: &str,
-    summary: &str,
-    owned_paths: &[String],
-) -> Result<Vec<std::path::PathBuf>> {
-    use std::process::Command;
-
-    force_stage_owned_ignored(worktree_path, owned_paths)?;
-
-    // Check for changes
-    let status = Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(worktree_path)
-        .output()
-        .context("git status in worktree")?;
-
-    if status.stdout.is_empty() {
-        return Ok(vec![]); // Nothing to commit
-    }
-
-    // Stage all changes
-    let add = Command::new("git")
-        .args(["add", "-A"])
-        .current_dir(worktree_path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .context("git add in worktree")?;
-    anyhow::ensure!(
-        add.success(),
-        "git add failed in worktree {}",
-        worktree_path.display()
-    );
-
-    // Re-force owned ignored paths after `git add -A` (which won't include them).
-    force_stage_owned_ignored(worktree_path, owned_paths)?;
-
-    // Commit — silence stdout/stderr so git's progress output doesn't corrupt the TUI
-    let msg = format!(
-        "gaviero: agent {} — {}",
-        agent_id,
-        if summary.is_empty() {
-            "task complete"
-        } else {
-            summary
-        }
-    );
-    let commit = Command::new("git")
-        .args(["commit", "-m", &msg])
-        .current_dir(worktree_path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .context("git commit in worktree")?;
-    anyhow::ensure!(
-        commit.success(),
-        "git commit failed in worktree {}",
-        worktree_path.display()
-    );
-
-    let files = crate::git::files_changed_in_commit(worktree_path).unwrap_or_default();
-    Ok(files)
-}
-
-/// `git add -f` every ignored path under the worktree that matches the agent's
-/// owned scope. Skips empty / `.` owned entries so we never force-add the whole tree.
-fn force_stage_owned_ignored(
-    worktree_path: &std::path::Path,
-    owned_paths: &[String],
-) -> Result<()> {
-    use std::process::Command;
-
-    if owned_paths.is_empty() {
-        return Ok(());
-    }
-
-    let scope = crate::types::FileScope {
-        owned_paths: owned_paths.to_vec(),
-        ..Default::default()
-    };
-
-    // Ask git which ignored paths exist; filter to owned scope only.
-    let output = Command::new("git")
-        .args(["status", "--porcelain", "--ignored=matching"])
-        .current_dir(worktree_path)
-        .output()
-        .context("git status --ignored in worktree")?;
-    if !output.status.success() {
-        return Ok(());
-    }
-
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut to_force: Vec<String> = Vec::new();
-    for line in text.lines() {
-        let path = line
-            .strip_prefix("!! ")
-            .or_else(|| line.strip_prefix("!!"))
-            .map(str::trim)
-            .unwrap_or("");
-        if path.is_empty() {
-            continue;
-        }
-        // Directories may appear as `plans/`; also try without trailing slash.
-        let candidates = [path, path.trim_end_matches('/')];
-        let owned = candidates.iter().any(|c| scope.is_owned(c))
-            || scope.owned_paths.iter().any(|owned| {
-                let prefix = owned
-                    .split(['*', '?'])
-                    .next()
-                    .unwrap_or(owned)
-                    .trim_end_matches(['/', '\\']);
-                !prefix.is_empty()
-                    && prefix != "."
-                    && (path == prefix
-                        || path.starts_with(&format!("{prefix}/"))
-                        || path.starts_with(&format!("{prefix}\\")))
-            });
-        if owned {
-            to_force.push(path.to_string());
-        }
-    }
-
-    if to_force.is_empty() {
-        return Ok(());
-    }
-
-    let mut args = vec!["add".to_string(), "-f".to_string(), "--".to_string()];
-    args.extend(to_force);
-    let add = Command::new("git")
-        .args(&args)
-        .current_dir(worktree_path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .context("git add -f owned ignored paths")?;
-    anyhow::ensure!(
-        add.success(),
-        "git add -f failed in worktree {}",
-        worktree_path.display()
-    );
-    Ok(())
 }
 
 /// With a `budget { usd }`, name the units whose provider reports no cost:
