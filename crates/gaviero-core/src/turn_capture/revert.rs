@@ -66,7 +66,9 @@ pub fn revert_file(cap: &TurnCapture, change: &FileChange, force: bool) -> Resul
     }
     if !change.revertible {
         return Ok(RevertOutcome::NotRevertible(
-            "pre-turn content was not stored (file over 8 MiB or past the baseline cap)".into(),
+            "pre-turn content was not stored (file over 8 MiB, past the baseline cap, or ignored \
+             when the turn started)"
+                .into(),
         ));
     }
     if !force && has_drifted(change) {
