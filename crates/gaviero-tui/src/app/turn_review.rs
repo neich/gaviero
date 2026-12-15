@@ -1511,6 +1511,12 @@ mod tests {
         f.app.focus = Focus::SidePanel;
         super::super::controller::handle_action(&mut f.app, Action::CloseTab);
         assert!(
+            f.app.chat_state.find_conv_idx(&conv).is_some(),
+            "closing asks first"
+        );
+        let yes = crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('y'));
+        f.app.handle_event(Event::Key(yes));
+        assert!(
             f.app.chat_state.find_conv_idx(&conv).is_none(),
             "closable once the review is finalized"
         );

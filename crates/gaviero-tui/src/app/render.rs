@@ -48,6 +48,7 @@ pub(super) fn render(app: &mut App, frame: &mut Frame) {
         if app.quit_confirm {
             app.render_quit_confirm(frame, size);
         }
+        render_close_chat_dialog(app, frame, size);
         if app.codex_trust_dialog.is_some() {
             app.render_codex_trust_dialog(frame, size);
         }
@@ -221,6 +222,7 @@ pub(super) fn render(app: &mut App, frame: &mut Frame) {
     if app.quit_confirm {
         app.render_quit_confirm(frame, size);
     }
+    render_close_chat_dialog(app, frame, size);
     if matches!(
         app.bulk_op_state,
         Some(
@@ -2796,6 +2798,20 @@ fn draw_modal_box(
             }
         }
     }
+}
+
+/// The "Close chat?" question (`close_chat`), when it is open.
+fn render_close_chat_dialog(app: &App, frame: &mut Frame, area: Rect) {
+    let Some(lines) = super::close_chat::dialog_lines(app) else {
+        return;
+    };
+    let bg_style = Style::default().fg(theme::TEXT_BRIGHT).bg(theme::INPUT_BG);
+    let title_style = Style::default()
+        .fg(theme::FOCUS_BORDER)
+        .bg(theme::INPUT_BG)
+        .add_modifier(Modifier::BOLD);
+    let hint_style = Style::default().fg(theme::TEXT_DIM).bg(theme::INPUT_BG);
+    draw_modal_box(frame, area, &lines, "Close", bg_style, title_style, hint_style);
 }
 
 // ── Bulk operation dialogs ────────────────────────────────────────────────────

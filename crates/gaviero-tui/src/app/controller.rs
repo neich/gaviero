@@ -67,6 +67,7 @@ pub(super) fn handle_event(app: &mut App, event: Event) {
                 KeyRoute::Modal(Modal::RestartPopup) => super::restart::handle_popup_key(app),
                 KeyRoute::Modal(Modal::CodexTrust) => super::session::handle_codex_trust_key(app, &key),
                 KeyRoute::Modal(Modal::QuitConfirm) => handle_quit_confirm_key(app, &key),
+                KeyRoute::Modal(Modal::CloseChat) => super::close_chat::handle_key(app, &key),
                 KeyRoute::Modal(Modal::BulkConfirm) => handle_bulk_confirm_key(app, &key),
                 KeyRoute::Modal(Modal::TreeDialog) => app.handle_dialog_key(&key),
                 KeyRoute::Modal(Modal::LocationPicker) => {
@@ -2250,28 +2251,7 @@ pub(super) fn handle_action(app: &mut App, action: Action) {
             if app.focus == Focus::Terminal {
                 app.handle_action(Action::CloseTerminal);
             } else if app.focus == Focus::SidePanel && app.side_panel == SidePanelMode::AgentChat {
-                let closing_conv_id = app
-                    .chat_state
-                    .conversations
-                    .get(app.chat_state.active_conv)
-                    .map(|c| c.id.clone());
-                // A pending turn review belongs to its conversation: closing
-                // the tab would orphan it (still pending, nothing to unblock).
-                if let Some(ref id) = closing_conv_id
-                    && super::turn_review::conv_has_pending_review(app, id)
-                {
-                    super::turn_review::open_for_conv(app, Some(id));
-                    app.status_message = Some((
-                        "Finalize this conversation's turn review before closing it".to_string(),
-                        std::time::Instant::now(),
-                    ));
-                    return;
-                }
-                if let Some(ref id) = closing_conv_id {
-                    let session = super::auto_consolidate::on_close_request(app, id);
-                    super::chat_memory::consolidate_conversation(app, id, session);
-                }
-                app.chat_state.close_conversation();
+                super::close_chat::request(app);
             } else {
                 app.close_tab();
             }
