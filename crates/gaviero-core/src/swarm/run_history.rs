@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::execution_state::{ExecutionState, NodeStatus};
 use super::models::AgentStatus;
+use crate::harness::HarnessStamp;
 use crate::types::ModelTier;
 
 /// Runs kept per folder; older ones are pruned when a run starts.
@@ -85,6 +86,9 @@ pub struct RunAgentRecord {
     pub modified_files: Vec<String>,
     pub tier: Option<ModelTier>,
     pub backend: Option<String>,
+    /// The concrete model `backend` stood for when the record was last saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_resolved: Option<String>,
     pub elapsed_secs: Option<u64>,
 }
 
@@ -112,6 +116,10 @@ pub struct SwarmRunRecord {
     /// tree, so it cannot be continued.
     #[serde(default)]
     pub reverted: bool,
+    /// Which gaviero ran it. A continued run holds the stamp of its newest
+    /// pass. None on records written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<HarnessStamp>,
     pub inputs: RunInputs,
     #[serde(default)]
     pub agents: Vec<RunAgentRecord>,
@@ -140,6 +148,7 @@ impl SwarmRunRecord {
             cost_usd: 0.0,
             resumes: 0,
             reverted: false,
+            harness: None,
             inputs,
             agents: Vec::new(),
         }
@@ -344,7 +353,13 @@ mod tests {
             modified_files: vec!["a.md".into()],
             tier: Some(ModelTier::Expensive),
             backend: Some("claude:opus".into()),
+            model_resolved: Some("claude:claude-opus-5-5".into()),
             elapsed_secs: Some(3),
+        });
+        old.harness = Some(HarnessStamp {
+            build: "f7ae50a2".into(),
+            editor_prompt: "0123456789ab".into(),
+            instructions: None,
         });
         let new = record("20260101-000001-000", dir.path(), "h", 20);
         history.save(&old).unwrap();
@@ -358,6 +373,26 @@ mod tests {
             !history.run_dir(&old.id).join("run.json.tmp").exists(),
             "no tmp file left behind"
         );
+    }
+
+    #[test]
+    fn a_record_without_the_stamp_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = serde_json::to_value(record("r1", dir.path(), "h", 1)).unwrap();
+        assert!(old.get("harness").is_none(), "an empty stamp is not written");
+        old["agents"] = serde_json::json!([{
+            "id": "writer",
+            "status": "completed",
+            "detail": "",
+            "branch": null,
+            "tier": null,
+            "backend": "claude:opus",
+            "elapsed_secs": 3,
+        }]);
+        let parsed: SwarmRunRecord = serde_json::from_value(old).unwrap();
+        assert_eq!(parsed.harness, None);
+        assert_eq!(parsed.agents[0].backend.as_deref(), Some("claude:opus"));
+        assert_eq!(parsed.agents[0].model_resolved, None);
     }
 
     #[test]

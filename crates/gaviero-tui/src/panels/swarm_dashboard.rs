@@ -1712,6 +1712,10 @@ impl SwarmDashboardState {
                 modified_files: a.modified_files.clone(),
                 tier: a.model_tier,
                 backend: a.backend.clone(),
+                model_resolved: a
+                    .backend
+                    .as_deref()
+                    .map(gaviero_core::harness::resolve_model_spec),
                 elapsed_secs: a.elapsed().map(|d| d.as_secs()),
             })
             .collect()
