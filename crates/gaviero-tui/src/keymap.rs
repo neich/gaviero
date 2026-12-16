@@ -80,6 +80,8 @@ pub enum Action {
     ToggleFold,
     /// Jump to the graph definition of the identifier under the cursor.
     GoToDefinition,
+    /// Go back to where the last link in a markdown preview was followed from.
+    LinkBack,
     /// Collapse every block, or expand all of them when any is collapsed.
     ToggleAllFolds,
     FindInBuffer,
@@ -242,6 +244,9 @@ impl Keymap {
             // host layers; Alt+. is the muscle-memory shortcut.
             KeyCode::F(12) => Action::GoToDefinition,
             KeyCode::Char('.') if alt => Action::GoToDefinition,
+            // Beside Alt+. on the keyboard. Alt+Left, the browser's "back",
+            // belongs to the session host and tmux.
+            KeyCode::Char(',') if alt => Action::LinkBack,
 
             // ── Tab character ────────────────────────────────────
             KeyCode::Tab => Action::Tab,
@@ -574,6 +579,13 @@ mod tests {
             Keymap::resolve(&key(KeyCode::Char('.'), KeyModifiers::NONE)),
             Action::InsertChar('.')
         );
+    }
+
+    #[test]
+    fn alt_comma_goes_back_from_a_link() {
+        let comma = |modifiers| Keymap::resolve(&key(KeyCode::Char(','), modifiers));
+        assert_eq!(comma(KeyModifiers::ALT), Action::LinkBack);
+        assert_eq!(comma(KeyModifiers::NONE), Action::InsertChar(','));
     }
 
     #[test]

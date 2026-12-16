@@ -2295,6 +2295,7 @@ pub(super) fn handle_action(app: &mut App, action: Action) {
         Action::ToggleFold => super::editing::toggle_fold_at_cursor(app),
         Action::ToggleAllFolds => super::editing::toggle_all_folds(app),
         Action::GoToDefinition => super::nav::goto_definition(app),
+        Action::LinkBack => super::editing::follow_link_back(app),
         Action::ToggleFullscreen => app.toggle_fullscreen(),
         Action::SwitchLayout(n) => app.switch_layout(n),
         Action::FindInBuffer => {
