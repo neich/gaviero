@@ -557,10 +557,87 @@ pub(super) fn get_clipboard(app: &mut App) -> String {
     app.internal_clipboard.clone()
 }
 
+/// A preview as it was when a link in it was followed: where [`follow_link_back`]
+/// goes back to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkOrigin {
+    path: std::path::PathBuf,
+    /// Whether it was the path's diff tab; the file's own tab can be open too.
+    diff: bool,
+    mode: MarkdownPreviewMode,
+    preview_scroll: usize,
+    /// A jump into a collapsed section expands them all.
+    folds: std::collections::HashSet<crate::editor::preview_fold::HeadingKey>,
+    outline: Option<u8>,
+    /// The line of `App::preview_synced_top`. Without it the split view would
+    /// scroll the preview back to the source's top line.
+    synced_top: Option<usize>,
+    /// Line and column in the source.
+    cursor: (usize, usize),
+    /// Top row and left column of the source.
+    source_scroll: (usize, usize),
+}
+
+impl LinkOrigin {
+    /// What the active tab shows; `None` when it has no file.
+    fn of_active(app: &App) -> Option<Self> {
+        let buf = app.buffers.get(app.active_buffer)?;
+        Some(Self {
+            path: buf.path.clone()?,
+            diff: buf.diff_view.is_some(),
+            mode: buf.preview_mode,
+            preview_scroll: buf.preview_scroll,
+            folds: buf.preview_folds.clone(),
+            outline: buf.preview_outline,
+            synced_top: app.preview_synced_top.map(|(_, line)| line),
+            cursor: (buf.cursor.line, buf.cursor.col),
+            source_scroll: (buf.scroll.top_line, buf.scroll.left_col),
+        })
+    }
+
+    fn is_tab(&self, buf: &Buffer) -> bool {
+        buf.path.as_deref() == Some(&self.path) && buf.diff_view.is_some() == self.diff
+    }
+}
+
+/// Go back to where the last link was followed from, shown as it was then. A
+/// tab closed since is opened again.
+pub(super) fn follow_link_back(app: &mut App) {
+    let Some(origin) = app.link_trail.pop() else {
+        app.status_message =
+            Some(("No followed link to go back from".to_string(), std::time::Instant::now()));
+        return;
+    };
+    if let Some(tab) = app.buffers.iter().position(|buf| origin.is_tab(buf)) {
+        app.active_buffer = tab;
+    } else if !try_open_file(app, &origin.path) {
+        return;
+    }
+    let Some(buf) = app.buffers.get_mut(app.active_buffer) else {
+        return;
+    };
+    buf.preview_mode = origin.mode;
+    buf.preview_scroll = origin.preview_scroll;
+    buf.preview_folds = origin.folds;
+    buf.preview_outline = origin.outline;
+    // The text can be shorter now. The scroll rows, the preview's and the
+    // source's, are bounded by the next render.
+    let (line, col) = origin.cursor;
+    buf.cursor.line = line.min(buf.line_count().saturating_sub(1));
+    buf.cursor.col = col.min(buf.line_len(buf.cursor.line));
+    buf.cursor.anchor = None;
+    (buf.scroll.top_line, buf.scroll.left_col) = origin.source_scroll;
+    buf.request_scroll_clamp();
+    sync_preview_mode_for_active_buffer(app);
+    app.preview_synced_top = origin.synced_top.map(|line| (app.active_buffer, line));
+    app.focus = Focus::Editor;
+}
+
 /// Follow a markdown-preview link under `(col, row)`: http(s)/mailto open in
 /// the OS handler, local paths open in the editor — at the line a `#L<n>`
 /// fragment names — and any other `#fragment` scrolls the preview to the
-/// matching heading.
+/// matching heading. A link that leads somewhere else in the editor is noted
+/// in `App::link_trail`.
 fn follow_preview_link_at(app: &mut App, col: u16, row: u16) {
     use crate::editor::markdown::{MarkdownLinkTarget, classify_markdown_link};
 
@@ -574,6 +651,7 @@ fn follow_preview_link_at(app: &mut App, col: u16, row: u16) {
         ));
         return;
     };
+    let origin = LinkOrigin::of_active(app);
     match target {
         MarkdownLinkTarget::External(url) => open_external_link(app, &url),
         MarkdownLinkTarget::Fragment(frag) => scroll_preview_to_fragment(app, &frag),
@@ -585,6 +663,14 @@ fn follow_preview_link_at(app: &mut App, col: u16, row: u16) {
                 .and_then(|p| p.parent())
                 .map(|p| p.to_path_buf());
             follow_local_link(app, &path, fragment.as_deref(), base_dir.as_deref());
+        }
+    }
+    if let Some(origin) = origin {
+        // The sync line alone is no place: following a link resets it.
+        let here = LinkOrigin::of_active(app)
+            .map(|here| LinkOrigin { synced_top: origin.synced_top, ..here });
+        if here.as_ref() != Some(&origin) {
+            app.link_trail.push(origin);
         }
     }
 }
@@ -4455,6 +4541,172 @@ mod tests {
         assert_eq!(app.buffers[0].preview_folds.len(), 1, "release on the same cell folds");
         assert!(app.preview_selection.is_none());
         assert!(app.internal_clipboard.is_empty(), "a click copies nothing");
+        cleanup_session(dir.path());
+    }
+
+    /// Draw the app and click the first `needle` in the preview.
+    fn click_preview(app: &mut App, needle: &str) {
+        let screen = render_app(app);
+        let (x, y) = preview_cell_of(app, &screen, needle);
+        handle_mouse(app, left(MouseEventKind::Down(MouseButton::Left), x, y));
+        handle_mouse(app, left(MouseEventKind::Up(MouseButton::Left), x, y));
+        render_app(app);
+    }
+
+    fn press_link_back(app: &mut App) {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Char(','), KeyModifiers::ALT)));
+        render_app(app);
+    }
+
+    fn active_name(app: &App) -> String {
+        display_name(app.buffers[app.active_buffer].path.as_deref().unwrap())
+    }
+
+    /// An app with `a.md` open in `mode`: `first`, then 100 paragraphs, each
+    /// followed by an empty line, with `link` after "para 50".
+    fn link_back_app(dir: &Path, mode: MarkdownPreviewMode, first: &str, link: &str) -> App {
+        let paras = |from: usize, to: usize| -> String {
+            (from..to).map(|i| format!("para {i}\n\n")).collect()
+        };
+        let text = format!("{first}{}{link}\n\n{}", paras(0, 51), paras(51, 100));
+        std::fs::write(dir.join("a.md"), text).unwrap();
+        let mut app = agent_edit_app(dir);
+        app.clipboard = None;
+        open_file(&mut app, &dir.join("a.md"));
+        app.focus = Focus::Editor;
+        app.set_preview_mode(mode);
+        render_app(&mut app);
+        app
+    }
+
+    #[test]
+    fn link_back_returns_through_each_followed_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app =
+            link_back_app(dir.path(), MarkdownPreviewMode::PreviewOnly, "", "[to b](b.md)");
+        std::fs::write(dir.path().join("b.md"), "intro\n\n[to c](c.rs#L3)\n").unwrap();
+        std::fs::write(dir.path().join("c.rs"), "// 1\n// 2\n// 3\n// 4\n").unwrap();
+        scroll_preview_lines(&mut app, 90);
+        render_app(&mut app);
+        assert_eq!(preview_top_text(&app), "para 45");
+
+        click_preview(&mut app, "to b");
+        assert_eq!(active_name(&app), "b.md");
+        app.set_preview_mode(MarkdownPreviewMode::PreviewOnly);
+        click_preview(&mut app, "to c");
+        assert_eq!((active_name(&app).as_str(), app.buffers[2].cursor.line), ("c.rs", 2));
+
+        press_link_back(&mut app);
+        assert_eq!(active_name(&app), "b.md");
+        assert_eq!(app.preview_mode(), MarkdownPreviewMode::PreviewOnly);
+
+        // From another panel too, and whatever the tab was scrolled to since.
+        app.buffers[0].preview_scroll = 3;
+        app.focus = Focus::FileTree;
+        press_link_back(&mut app);
+        assert_eq!(active_name(&app), "a.md");
+        assert_eq!(preview_top_text(&app), "para 45");
+        assert_eq!(app.focus, Focus::Editor);
+
+        press_link_back(&mut app);
+        assert_eq!(active_name(&app), "a.md");
+        assert_eq!(preview_top_text(&app), "para 45");
+        assert!(status_text(&app).starts_with("No followed link"), "{}", status_text(&app));
+        cleanup_session(dir.path());
+    }
+
+    #[test]
+    fn link_back_undoes_a_jump_into_a_collapsed_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = "# Folded\n\n## Inner\n\nhidden\n\n# Open\n\n";
+        let mode = MarkdownPreviewMode::PreviewOnly;
+        let mut app = link_back_app(dir.path(), mode, first, "[to inner](#inner)");
+        click_preview(&mut app, "Folded");
+        let folds = app.buffers[0].preview_folds.clone();
+        assert_eq!(folds.len(), 1);
+        scroll_preview_lines(&mut app, 90);
+        render_app(&mut app);
+        let before = preview_top_text(&app);
+        assert!(before.starts_with("para "), "{before}");
+
+        click_preview(&mut app, "to inner");
+        assert!(preview_top_text(&app).contains("Inner"), "{}", preview_top_text(&app));
+        assert!(app.buffers[0].preview_folds.is_empty());
+
+        press_link_back(&mut app);
+        assert_eq!(preview_top_text(&app), before);
+        assert_eq!(app.buffers[0].preview_folds, folds);
+        cleanup_session(dir.path());
+    }
+
+    /// In split view the preview can be scrolled away from the source.
+    #[test]
+    fn link_back_keeps_a_split_preview_where_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = link_back_app(dir.path(), MarkdownPreviewMode::Split, "", "[to b](b.md)");
+        std::fs::write(dir.path().join("b.md"), "intro\n").unwrap();
+        app.buffers[0].scroll.top_line = 20;
+        render_app(&mut app);
+        assert_eq!(preview_top_text(&app), "para 10");
+        app.set_preview_scroll(90);
+        render_app(&mut app);
+        assert_eq!(preview_top_text(&app), "para 45");
+
+        click_preview(&mut app, "to b");
+        assert_eq!(active_name(&app), "b.md");
+        press_link_back(&mut app);
+        assert_eq!(active_name(&app), "a.md");
+        assert_eq!(preview_top_text(&app), "para 45");
+        assert_eq!(editor_top_line(&app), 20);
+        cleanup_session(dir.path());
+    }
+
+    /// The tab was closed, or its text got shorter than where the link was.
+    #[test]
+    fn link_back_opens_a_closed_tab_and_bounds_a_shorter_one() {
+        for mode in [MarkdownPreviewMode::PreviewOnly, MarkdownPreviewMode::Split] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = link_back_app(dir.path(), mode, "", "[to b](b.md)");
+            std::fs::write(dir.path().join("b.md"), "intro\n").unwrap();
+            app.buffers[0].scroll.top_line = 90;
+            app.buffers[0].cursor.line = 95;
+            app.buffers[0].cursor.col = 4;
+            app.set_preview_scroll(90);
+            render_app(&mut app);
+
+            click_preview(&mut app, "to b");
+            app.active_buffer = 0;
+            close_tab(&mut app);
+            assert_eq!(app.buffers.len(), 1);
+            press_link_back(&mut app);
+            assert_eq!((active_name(&app).as_str(), app.buffers.len()), ("a.md", 2), "{mode:?}");
+            assert_eq!(app.preview_mode(), mode);
+            assert_eq!(preview_top_text(&app), "para 45", "{mode:?}");
+            let cursor = &app.buffers[app.active_buffer].cursor;
+            assert_eq!((cursor.line, cursor.col), (95, 0), "line 95 is empty");
+
+            click_preview(&mut app, "to b");
+            let a = app.buffers.iter().position(|b| b.path.as_deref().unwrap().ends_with("a.md"));
+            app.buffers[a.unwrap()].text = ropey::Rope::from_str("short\n");
+            press_link_back(&mut app);
+            assert_eq!(active_name(&app), "a.md");
+            assert_eq!(preview_top_text(&app), "short", "{mode:?}");
+            let buf = &app.buffers[app.active_buffer];
+            assert!(buf.cursor.line < buf.line_count());
+            cleanup_session(dir.path());
+        }
+    }
+
+    #[test]
+    fn link_back_ignores_a_link_that_led_nowhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = "[gone](gone.md) and [self](a.md)\n\n";
+        let mut app = link_back_app(dir.path(), MarkdownPreviewMode::Split, first, "");
+        click_preview(&mut app, "gone");
+        assert!(status_text(&app).contains("not found"), "{}", status_text(&app));
+        click_preview(&mut app, "self");
+        assert!(app.link_trail.is_empty(), "{:?}", app.link_trail);
         cleanup_session(dir.path());
     }
 

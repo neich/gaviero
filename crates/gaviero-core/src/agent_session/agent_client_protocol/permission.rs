@@ -16,13 +16,14 @@
 //! approvals — `agent.approvedTools` containing `Bash`, the bash allowlist, the
 //! denylist — so an operator who approved Bash for Claude and Codex is not
 //! prompted for dsh either. Everything else still asks, with a description
-//! that names the tool instead of a bare "ACP permission".
+//! that names the tool, every file an edit touches, and the sandbox request.
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use serde_json::{Value, json};
 
+use super::edits::edit_paths;
 use crate::acp::client::format_tool_summary;
 use crate::agent_session::tool_surface::{AgentToolSurface, CommandDecision};
 
@@ -119,14 +120,16 @@ fn approved_mcp_tool(name: &str, approved: &[String]) -> bool {
     })
 }
 
-/// Decide one `session/request_permission`. `agent_label` (`dsh`, `agy`)
-/// names the agent when the request carries no tool name.
+/// Decide one `session/request_permission`. `session_cwd` is the folder the
+/// agent resolves relative paths against, which in a multi-folder workspace may
+/// enclose the primary folder. `agent_label` (`dsh`, `agy`) names the agent
+/// when the request carries no tool name.
 pub(super) fn plan_permission(
     params: &Value,
     log: &ToolCallLog,
     surface: &AgentToolSurface,
     auto_approve: bool,
-    workspace_root: &Path,
+    session_cwd: &Path,
     agent_label: &str,
 ) -> PermissionPlan {
     if auto_approve {
@@ -184,7 +187,7 @@ pub(super) fn plan_permission(
             CommandDecision::Deny => PermissionPlan::Reject,
             CommandDecision::UnattendedFallback => PermissionPlan::Ask {
                 tool_name: "Bash".to_string(),
-                description: shell_description(command, &raw_input),
+                description: with_sandbox_request(command, &raw_input),
                 input: json!({ "command": command }),
             },
         };
@@ -197,7 +200,21 @@ pub(super) fn plan_permission(
             .map(str::to_string)
             .unwrap_or_else(|| format!("{agent_label} asks to run a tool call"))
     } else {
-        format_tool_summary(name, &raw_input, workspace_root)
+        let files = edited_files(
+            &json!({
+                "title": name,
+                "kind": field("kind"),
+                "locations": field("locations"),
+                "rawInput": raw_input,
+            }),
+            session_cwd,
+        );
+        let summary = if files.is_empty() {
+            format_tool_summary(name, &raw_input, session_cwd)
+        } else {
+            format!("{name}: {}", files.join(", "))
+        };
+        with_sandbox_request(&summary, &raw_input)
     };
     PermissionPlan::Ask {
         tool_name: if name.is_empty() { agent_label } else { name }.to_string(),
@@ -206,14 +223,33 @@ pub(super) fn plan_permission(
     }
 }
 
-/// `command` plus the sandbox widening dsh asks for and the model's reason.
-fn shell_description(command: &str, raw_input: &Value) -> String {
+/// Every file an edit tool call names, for the approval prompt: none is left
+/// out, since the user approves them all at once. Paths inside `session_cwd`
+/// are shown relative to it, as the agent's own relative paths are.
+fn edited_files(call: &Value, session_cwd: &Path) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new();
+    for raw in edit_paths(call) {
+        let path = Path::new(&raw);
+        let shown = path
+            .strip_prefix(session_cwd)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned();
+        if !files.contains(&shown) {
+            files.push(shown);
+        }
+    }
+    files
+}
+
+/// `summary` plus the sandbox widening dsh asks for and the model's reason.
+fn with_sandbox_request(summary: &str, raw_input: &Value) -> String {
     let mode = raw_input.get("sandbox_permissions").and_then(|v| v.as_str());
     let reason = raw_input.get("justification").and_then(|v| v.as_str());
     match (mode, reason) {
-        (Some(mode), Some(reason)) => format!("{command}\n(dsh sandbox → {mode}: {reason})"),
-        (Some(mode), None) => format!("{command}\n(dsh sandbox → {mode})"),
-        _ => command.to_string(),
+        (Some(mode), Some(reason)) => format!("{summary}\n(dsh sandbox → {mode}: {reason})"),
+        (Some(mode), None) => format!("{summary}\n(dsh sandbox → {mode})"),
+        _ => summary.to_string(),
     }
 }
 
@@ -361,6 +397,79 @@ mod tests {
         assert!(
             matches!(&plan, PermissionPlan::Ask { tool_name, .. } if tool_name == "write_file"),
             "{plan:?}"
+        );
+    }
+
+    /// What the user reads for one dsh tool call that needs approval.
+    fn ask_description(title: &str, raw_input: Value) -> String {
+        let log = log_with("c1", title, raw_input);
+        match plan_permission(
+            &request("c1"),
+            &log,
+            &surface(&["Bash", "Write"], &[], &[]),
+            false,
+            Path::new("/ws"),
+            "dsh",
+        ) {
+            PermissionPlan::Ask {
+                tool_name,
+                description,
+                ..
+            } => {
+                assert_eq!(tool_name, title);
+                description
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// dsh offers `apply_patch` by default since 0.2.3: approving a patch
+    /// outside the workspace needs every file it touches and the reason.
+    #[test]
+    fn apply_patch_prompt_names_every_file_and_the_reason() {
+        let patch = "*** Begin Patch\n*** Add File: ../new.rs\n+x\n*** Update File: /ws/src/old.rs\n*** Move to: /etc/moved.rs\n@@\n-a\n+b\n*** Delete File: dead.rs\n*** End Patch";
+        assert_eq!(
+            ask_description(
+                "apply_patch",
+                json!({
+                    "input": patch,
+                    "sandbox_permissions": "danger-full-access",
+                    "justification": "the shared crate lives beside the workspace"
+                }),
+            ),
+            "apply_patch: ../new.rs, src/old.rs, /etc/moved.rs, dead.rs\n\
+             (dsh sandbox → danger-full-access: the shared crate lives beside the workspace)"
+        );
+    }
+
+    #[test]
+    fn write_and_edit_prompts_name_the_file() {
+        assert_eq!(
+            ask_description("write", json!({ "file_path": "../a.txt", "content": "x" })),
+            "write: ../a.txt"
+        );
+        assert_eq!(
+            ask_description(
+                "edit",
+                json!({
+                    "file_path": "/ws/src/a.rs", "old_string": "a", "new_string": "b",
+                    "sandbox_permissions": "danger-full-access"
+                }),
+            ),
+            "edit: src/a.rs\n(dsh sandbox → danger-full-access)"
+        );
+    }
+
+    /// A call that names no file keeps its name; the sandbox reason still shows.
+    #[test]
+    fn prompt_without_a_file_still_shows_the_reason() {
+        assert_eq!(ask_description("web_fetch", json!({ "url": "x" })), "web_fetch");
+        assert_eq!(
+            ask_description(
+                "apply_patch",
+                json!({ "input": "garbage", "sandbox_permissions": "danger-full-access", "justification": "why" }),
+            ),
+            "apply_patch\n(dsh sandbox → danger-full-access: why)"
         );
     }
 

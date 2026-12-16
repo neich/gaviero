@@ -915,19 +915,34 @@ fn config_option_id(option: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
+/// Whether the session already runs `requested`, so nothing needs to be set.
+///
+/// An alias counts only while the exact id is not on offer: dsh (0.3.0-rc.2)
+/// starts ACP sessions on `deepseek-v4-flash`, which is off its catalog, so it
+/// treats that id as text-only and refuses images, unlike `deepseek-flash`.
 fn option_already_selects_model(option: &Value, requested: &str) -> bool {
-    option
+    let Some(current) = option
         .get("currentValue")
         .and_then(Value::as_str)
-        .is_some_and(|value| model_ids_equivalent(&model_id_from_option_value(value), requested))
+        .map(model_id_from_option_value)
+    else {
+        return false;
+    };
+    if current == requested {
+        return true;
+    }
+    model_ids_equivalent(&current, requested)
+        && !collect_select_values(option.get("options").unwrap_or(&Value::Null))
+            .iter()
+            .any(|value| model_id_from_option_value(value) == requested)
 }
 
-/// Pick the advertised select value for `requested`.
+/// Pick the advertised select value for `requested`, the exact id first.
 ///
-/// Live `dsh --profile acp` (0.1.5-rc.1) keys choices by
-/// `JSON.stringify([provider, model])`, grouped under `options`. Bare API ids
-/// such as `deepseek-flash` are not in that map. `deepseek-v4-flash` is the
-/// catalog alias DeepSeek still serves for V4.1 Flash.
+/// Live `dsh --profile acp` (0.1.5-rc.1 to 0.3.0-rc.2) keys choices by
+/// `JSON.stringify([provider, model])`, grouped under `options`, so a bare API
+/// id such as `deepseek-flash` is never a value by itself. `deepseek-v4-flash`
+/// is the alias DeepSeek still serves for V4.1 Flash.
 fn match_advertised_model(option: &Value, requested: &str) -> Option<String> {
     let mut best: Option<(u8, u8, String)> = None;
     for value in collect_select_values(option.get("options").unwrap_or(&Value::Null)) {
@@ -1111,8 +1126,8 @@ fn rel_under(root: &Path, path: &Path) -> Option<PathBuf> {
 }
 
 /// Prompt hint listing sibling folders relative to the session root (the ACP
-/// session/new cwd and dsh's sandbox write root). dsh's working_directory tool
-/// can move the live cwd, so the hint never calls the root "cwd".
+/// session/new cwd and dsh's sandbox write root). It stays fixed for the whole
+/// session: dsh removed its `working_directory` tool in 0.2.2-rc.3.
 fn workspace_folders_hint(
     workspace_root: &Path,
     additional_roots: &[PathBuf],
@@ -1139,7 +1154,7 @@ fn workspace_folders_hint(
     hint.push_str("</workspace_folders>\n");
     if paths_eq(session_cwd, workspace_root) {
         hint.push_str(
-            "Read freely from any folder above. File writes are confined to session_root. dsh reports your current working directory separately; it can change, session_root does not.",
+            "Read freely from any folder above. File writes are confined to session_root. Relative paths resolve against session_root.",
         );
     } else {
         let primary_rel = rel_under(session_cwd, workspace_root)
@@ -1153,9 +1168,8 @@ fn workspace_folders_hint(
             });
         hint.push_str(&format!(
             "session_root is {}, the folder enclosing every folder above, and file writes are confined to it. \
-             The *_rel paths are relative to session_root (for example `{primary_rel}/src/lib.rs`). \
-             dsh reports your current working directory separately and it can change, \
-             so prefer absolute paths or paths under session_root.",
+             The *_rel paths are relative to session_root (for example `{primary_rel}/src/lib.rs`), \
+             which is also where your file and shell tools start.",
             session_cwd.display()
         ));
     }
@@ -1503,7 +1517,7 @@ async fn handle_incoming(
                 tool_calls,
                 tool_surface,
                 auto_approve,
-                workspace_root,
+                session_cwd,
                 agent_label,
             ) {
                 PermissionPlan::Allow => true,
@@ -2289,6 +2303,22 @@ mod tests {
         assert!(!option_already_selects_model(&option, "deepseek-flash"));
     }
 
+    /// The session default is the retired alias while the real id is offered:
+    /// the alias counts as selected only for a request that names it, or when
+    /// nothing better is offered.
+    #[test]
+    fn flash_alias_counts_as_selected_only_without_the_exact_id() {
+        let alias = r#"["deepseek-official","deepseek-v4-flash"]"#;
+        let mut option = grouped_dsh_model_option();
+        option["currentValue"] = json!(alias);
+        assert!(!option_already_selects_model(&option, "deepseek-flash"));
+        assert!(option_already_selects_model(&option, "deepseek-v4-flash"));
+        assert!(!option_already_selects_model(&option, "deepseek-v4-pro"));
+
+        option["options"][0]["options"] = json!([{ "value": alias, "name": "deepseek-v4-flash" }]);
+        assert!(option_already_selects_model(&option, "deepseek-flash"));
+    }
+
     #[test]
     fn find_model_config_option_accepts_config_id() {
         let new = json!({
@@ -2424,6 +2454,9 @@ mod tests {
         assert!(hint.contains("session_root:"), "{hint}");
         assert!(hint.contains("relative to session_root"), "{hint}");
         assert!(!hint.contains("\ncwd: "), "{hint}");
+        // dsh removed its `working_directory` tool (0.2.2-rc.3): nothing moves
+        // the session's directory any more.
+        assert!(!hint.contains("can change"), "{hint}");
         assert_eq!(*texts.last().unwrap(), "now");
     }
 }

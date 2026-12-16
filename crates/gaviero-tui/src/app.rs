@@ -233,6 +233,9 @@ pub struct App {
     /// Current find-bar match in preview-only mode: `(rendered line, char
     /// offset)` into `preview_lines`. `None` until the first jump.
     pub preview_find_current: Option<(usize, usize)>,
+    /// Where the links followed in a preview were followed from, the last one
+    /// at the end. `Alt+,` goes back along it.
+    pub link_trail: Vec<editing::LinkOrigin>,
     /// Mouse text selection in the rendered preview (drag to select; release
     /// or Ctrl+C copies). Indexes `preview_lines`.
     pub preview_selection: Option<crate::panels::chat_markdown::PreviewSelection>,
@@ -602,6 +605,7 @@ impl App {
             preview_headings: Vec::new(),
             preview_hover_href: None,
             preview_find_current: None,
+            link_trail: Vec::new(),
             preview_selection: None,
             last_mouse: None,
             needs_immediate_render: false,
