@@ -25,6 +25,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::models::{AgentStatus, SwarmResult};
+use crate::harness::{HarnessStamp, resolve_model_spec};
 use crate::types::ModelTier;
 
 /// Records kept on the machine; older finished ones go when a run starts.
@@ -72,6 +73,10 @@ pub struct LiveAgent {
     pub detail: String,
     pub tier: Option<ModelTier>,
     pub backend: Option<String>,
+    /// The concrete model `backend` stands for. Machine-local only, like
+    /// [`LiveRun::harness`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_resolved: Option<String>,
     /// Unix milliseconds the current pass started; None before it ran.
     pub started_at_ms: Option<i64>,
     /// Run time, frozen once the agent finished.
@@ -97,6 +102,7 @@ impl LiveAgent {
             detail,
             tier: None,
             backend: None,
+            model_resolved: None,
             started_at_ms,
             elapsed_ms: None,
             branch: None,
@@ -194,6 +200,9 @@ pub struct LiveRun {
     /// host Overview's card key. Machine-local only, like `root`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<PathBuf>,
+    /// Which gaviero runs it. Machine-local only, like `root`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<HarnessStamp>,
 }
 
 /// One change to a run, from the pipeline's observers.
@@ -268,12 +277,14 @@ impl LiveRun {
                 .map(|p| {
                     let mut agent = LiveAgent::new(p.id, AgentStatus::Pending, "queued".into());
                     agent.tier = Some(p.tier);
+                    agent.model_resolved = p.model.as_deref().map(resolve_model_spec);
                     agent.backend = p.model;
                     agent
                 })
                 .collect(),
             root: None,
             workspace: None,
+            harness: None,
         }
     }
 
@@ -288,6 +299,7 @@ impl LiveRun {
             LiveUpdate::Dispatch { id, tier, backend } => {
                 if let Some(agent) = self.agents.iter_mut().find(|a| a.id == id) {
                     agent.tier = Some(tier);
+                    agent.model_resolved = Some(resolve_model_spec(&backend));
                     agent.backend = Some(backend);
                 }
             }
@@ -1120,6 +1132,58 @@ mod tests {
         old.as_object_mut().unwrap().remove("workspace");
         let parsed: LiveRun = serde_json::from_value(old).unwrap();
         assert!(parsed.root.is_none() && parsed.workspace.is_none());
+    }
+
+    #[test]
+    fn the_phone_bodies_leave_the_stamp_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CliRunStore::new(dir.path());
+        let mut run = sample_run("r1");
+        run.harness = Some(HarnessStamp {
+            build: "f7ae50a2".into(),
+            editor_prompt: "0123456789ab".into(),
+            instructions: Some("ba9876543210".into()),
+        });
+        run.apply(LiveUpdate::Dispatch {
+            id: "a".into(),
+            tier: ModelTier::Expensive,
+            backend: "claude:opus".into(),
+        });
+        store.save(&run, &[]).unwrap();
+
+        let back = store.load("r1").unwrap();
+        assert_eq!(back.harness, run.harness);
+        // The dispatched model replaces the planned one.
+        let resolved: Vec<_> = back.agents.iter().map(|a| a.model_resolved.clone()).collect();
+        assert_eq!(
+            resolved,
+            vec![
+                Some(resolve_model_spec("claude:opus")),
+                Some(resolve_model_spec("claude:haiku")),
+            ]
+        );
+
+        for body in [
+            store.list_json("desk").to_string(),
+            store.detail_json("r1", None, None).unwrap().to_string(),
+        ] {
+            assert!(!body.contains("harness"), "{body}");
+            assert!(!body.contains("model_resolved"), "{body}");
+            assert!(!body.contains("f7ae50a2"), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_record_without_the_stamp_still_loads() {
+        let mut old = serde_json::to_value(sample_run("r1")).unwrap();
+        assert!(old.get("harness").is_none(), "an empty stamp is not written");
+        for agent in old["agents"].as_array_mut().unwrap() {
+            assert!(agent.as_object_mut().unwrap().remove("model_resolved").is_some());
+        }
+        let parsed: LiveRun = serde_json::from_value(old).unwrap();
+        assert_eq!(parsed.harness, None);
+        assert_eq!(parsed.agents.len(), 2);
+        assert!(parsed.agents.iter().all(|a| a.model_resolved.is_none()));
     }
 
     #[test]

@@ -7,6 +7,7 @@ pub mod diff_engine;
 pub mod egress;
 pub mod git;
 pub mod git_conflict;
+pub mod harness;
 pub mod history;
 pub mod indent;
 pub mod instance_status;

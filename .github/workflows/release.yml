@@ -110,6 +110,8 @@ jobs:
       # gaviero-cli (agent hooks) and gaviero-mcp-shim (MCP bridge) next to
       # its own executable.
       - name: Build
+        env:
+          GAVIERO_BUILD: ${{ github.sha }}
         run: cargo build --release --locked --target ${{ matrix.target }} -p gaviero-tui -p gaviero-cli -p gaviero-mcp-shim
 
       - name: Package

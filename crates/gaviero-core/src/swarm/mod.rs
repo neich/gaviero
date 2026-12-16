@@ -7,6 +7,7 @@ pub mod context_bundle;
 pub mod coordinator;
 pub mod execution_state;
 pub mod live_run;
+pub(crate) mod loop_attempts;
 pub(crate) mod loop_gate;
 pub mod loop_resume;
 pub mod merge;

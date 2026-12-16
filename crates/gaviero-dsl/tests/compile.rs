@@ -1077,6 +1077,56 @@ fn plan_refinement_three_provider_roster() {
 }
 
 #[test]
+fn example_fix_loop() {
+    use gaviero_core::swarm::plan::LoopUntilCondition;
+
+    let plan = compile_example_plan("fix_loop.gaviero");
+    let units = plan.work_units_ordered().expect("toposort");
+
+    // The judge is compiled into loop_judge_units, not the main DAG.
+    assert_eq!(units.len(), 1);
+    let fixer = &units[0];
+    assert_eq!(fixer.id, "fixer");
+    assert_eq!(fixer.model.as_deref(), Some("claude:opus"));
+    assert_eq!(fixer.produces, vec!["fix-loop/attempt-{{ITER}}.md"]);
+    // Both are left for the runtime, which fills them per pass.
+    assert!(fixer.coordinator_instructions.contains("{{ATTEMPTS}}"));
+    assert!(fixer.coordinator_instructions.contains("{{GATE_FEEDBACK}}"));
+
+    // The test command runs in the workspace folder, so the fixer must too.
+    assert_eq!(plan.max_parallel, Some(1));
+
+    assert_eq!(plan.loop_configs.len(), 1);
+    let lc = &plan.loop_configs[0];
+    assert_eq!(lc.agent_ids, vec!["fixer"]);
+    assert_eq!(lc.max_iterations, 5);
+    let LoopUntilCondition::All(conditions) = &lc.until else {
+        panic!("expected a composed condition, got {:?}", lc.until);
+    };
+    assert!(
+        matches!(
+            conditions.as_slice(),
+            [LoopUntilCondition::Command(cmd), LoopUntilCondition::Agent(judge)]
+                if cmd == "cargo test --quiet" && judge == "fix_judge"
+        ),
+        "got {conditions:?}"
+    );
+
+    assert_eq!(plan.loop_judge_units.len(), 1);
+    let judge = &plan.loop_judge_units[0];
+    assert_eq!(judge.id, "fix_judge");
+    assert_eq!(judge.model.as_deref(), Some("claude:sonnet"));
+
+    // The SWARM form asks for the script's own vars only, not for the
+    // placeholders the runtime fills in.
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fix_loop.gaviero");
+    let inspection = gaviero_dsl::inspect_file(&script).expect("inspect");
+    let vars: Vec<&str> = inspection.vars.iter().map(|v| v.name.as_str()).collect();
+    assert_eq!(vars, vec!["OUT_DIR", "TEST_CMD"]);
+    assert!(inspection.requires_prompt);
+}
+
+#[test]
 fn template_phased_plan() {
     let plan = compile_example_plan("phased_plan.gaviero");
     let units = plan.work_units_ordered().expect("toposort");

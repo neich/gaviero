@@ -44,6 +44,8 @@ fn start(title: &str, prompt: &str) -> HistoryKind {
         input_tokens_est: None,
         estimator: None,
         after_reset: false,
+        model_resolved: None,
+        harness: None,
     })
 }
 

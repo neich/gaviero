@@ -211,6 +211,9 @@ pub trait AcpObserver: Send + Sync {
     /// it instead of a static per-provider guess for the context indicator.
     fn on_context_window(&self, _tokens: u64) {}
 
+    /// The provider named the model it runs this session on.
+    fn on_model_reported(&self, _model: &str) {}
+
     /// The provider compacted the session's context — on `/compact`
     /// (`trigger` = `manual`) or by itself near the limit (`auto`). Token
     /// counts are the provider's own, when it reports them.

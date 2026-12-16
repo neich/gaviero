@@ -1,0 +1,102 @@
+// description: Fix code until a test command and a judge both accept it
+//
+// Shape:
+//   loop {
+//     fixer                      — changes the code, writes a short attempt note
+//     until command TEST_CMD     — your tests (cheap, runs first)
+//       and agent fix_judge      — reads the change, only when the tests pass
+//   }
+//
+// What the fixer is told on pass 2 and later:
+//
+//   {{GATE_FEEDBACK}}  the output of the test command, when that is what failed
+//   {{ATTEMPTS}}       every earlier pass of this loop that did not pass, with
+//                      what stopped it: the test command or the judge's reason
+//
+// {{ATTEMPTS}} is opt-in: only a prompt that contains it gets the list. It
+// reads `(none)` on the first pass and is kept for the run only.
+//
+// Why max_parallel 1: the test command runs in the workspace folder. With
+// max_parallel > 1 each agent works in its own git worktree, and the tests
+// would never see the change.
+//
+// Why the fixer writes a note: the judge only runs when every agent of the
+// loop delivered its files for the pass, so the note is declared in `produces`.
+//
+//   gaviero-cli --script fix_loop.gaviero --prompt "the parser drops the last line" \
+//     --var TEST_CMD="cargo test --quiet -p my-parser"
+
+vars {
+    OUT_DIR  "fix-loop"
+    TEST_CMD "cargo test --quiet"
+}
+
+agent fixer {
+    description "Fix: {{PROMPT}} (attempt {{ITER}})"
+    tier high
+    scope {
+        owned     ["src/" "crates/" "tests/" "{{OUT_DIR}}/attempt-*.md"]
+        read_only ["."]
+    }
+    produces ["{{OUT_DIR}}/attempt-{{ITER}}.md"]
+    prompt #"
+        Fix this problem in the code of this repository:
+
+        {{PROMPT}}
+
+        This is attempt {{ITER}}. Your change is checked by `{{TEST_CMD}}` and
+        then by a reviewer. Never weaken, skip or delete a test to make it pass.
+
+        Earlier attempts in this loop that were not accepted:
+
+        {{ATTEMPTS}}
+
+        {{GATE_FEEDBACK}}
+
+        Read the current code first: the changes of earlier attempts are still
+        in it. Do not repeat a fix that was already refused for the same reason.
+
+        When you are done, write {{OUT_DIR}}/attempt-{{ITER}}.md with at most 15
+        lines: the cause you found, the files you changed, and which earlier
+        objection this attempt answers.
+    "#
+    max_retries 1
+}
+
+agent fix_judge {
+    description "Judge attempt {{ITER}}"
+    tier medium
+    scope {
+        read_only ["." "{{OUT_DIR}}/"]
+    }
+    prompt #"
+        Decide whether this problem is really fixed:
+
+        {{PROMPT}}
+
+        The tests (`{{TEST_CMD}}`) pass. Read {{OUT_DIR}}/attempt-{{ITER}}.md,
+        then the files it names.
+
+        {{ITER_EVIDENCE}}
+
+        PASS when the cause is fixed and no test was weakened to get there.
+        Otherwise FAIL, and say in `reason` what is wrong and where, so that the
+        next attempt can act on it without asking you.
+
+        ```json
+        {"verdict": "pass" | "fail", "reason": "<one or two sentences>"}
+        ```
+    "#
+}
+
+workflow fix_loop {
+    steps [
+        loop {
+            agents         [fixer]
+            max_iterations 5
+            judge_timeout  300
+            until command "{{TEST_CMD}}" and agent fix_judge
+        }
+    ]
+    max_parallel 1
+}

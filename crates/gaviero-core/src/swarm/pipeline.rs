@@ -15,6 +15,7 @@ use super::bus::AgentBus;
 use super::context_bundle::build_bundle;
 use super::coordinator::{Coordinator, CoordinatorConfig};
 use super::execution_state::{ExecutionState, NodeStatus};
+use super::loop_attempts::{ATTEMPTS_PLACEHOLDER, LoopAttempt, NO_ATTEMPTS, render_attempts};
 use super::loop_gate::{
     GATE_FEEDBACK_PLACEHOLDER, GATE_OUTPUT_CAP, GateFailure, ProbeDedup, VERIFY_DEDUP_KEY,
     evaluate_deterministic_gate, merge_command_output, run_command_probe, truncate_gate_output,
@@ -1101,7 +1102,7 @@ pub async fn execute(
                 if let Some(op) = runtime_for_map.get(unit_id.as_str()) {
                     let pass = loop_agent_first_iter
                         .get(unit_id.as_str())
-                        .map(|&is| (is, None));
+                        .map(|&is| (is, None, ""));
                     exec_state.set_status(unit_id, NodeStatus::Running);
                     let (manifest, clones) = run_runtime_for_step(
                         unit,
@@ -1493,7 +1494,7 @@ pub async fn execute(
                 };
                 let pass = loop_agent_first_iter
                     .get(unit_id.as_str())
-                    .map(|&is| (is, None));
+                    .map(|&is| (is, None, ""));
                 exec_state.set_status(unit_id, NodeStatus::Running);
                 let (manifest, clones) = run_runtime_for_step(
                     template,
@@ -1543,6 +1544,10 @@ pub async fn execute(
         // Skips a deterministic gate whose answer cannot have changed.
         // Lives across iterations; only the loop owns it.
         let mut probe_dedup = ProbeDedup::default();
+        // Earlier passes of this loop that did not pass, and the same list
+        // as text for `{{ATTEMPTS}}`.
+        let mut attempts: Vec<LoopAttempt> = Vec::new();
+        let mut attempts_text = String::new();
         // Consecutive passes in which no loop agent delivered anything.
         let mut silent_streak: u32 = 0;
 
@@ -1887,6 +1892,7 @@ pub async fn execute(
                         before: &loop_output_baseline,
                         after: &delivery_after,
                     },
+                    attempts: &attempts_text,
                     limits: &limits,
                 };
                 evaluate_loop_condition(&loop_config.until, current_iter_abs, &mut loop_ctx).await?
@@ -1958,6 +1964,19 @@ pub async fn execute(
                     }
                     consecutive_pass = 0;
                     observer.on_loop_verdict(false, 0, stability_target);
+
+                    // Explore never judges a pass, so it has none that failed.
+                    if loop_config.consensus_mode != crate::swarm::plan::ConsensusMode::Explore {
+                        attempts.push(match last_gate_failure.as_ref() {
+                            Some(failure) => LoopAttempt::from_gate(current_iter_abs, failure),
+                            None => LoopAttempt::from_judge(
+                                current_iter_abs,
+                                &report.reason,
+                                judge_blocker_lines(&report),
+                            ),
+                        });
+                        attempts_text = render_attempts(&attempts);
+                    }
 
                     // Deterministic counterpart to `stability`: the same
                     // blocking disagreement, reported N times running, is a
@@ -2067,6 +2086,7 @@ pub async fn execute(
                         unit_template,
                         iter_abs,
                         last_gate_failure.as_ref(),
+                        &attempts_text,
                     );
                     invalidate_stale_sources(&memory, &unit, &config.workspace_root).await;
 
@@ -2251,7 +2271,7 @@ pub async fn execute(
                     let (manifest, clones) = run_runtime_for_step(
                         template,
                         op,
-                        Some((iter_abs, last_gate_failure.as_ref())),
+                        Some((iter_abs, last_gate_failure.as_ref(), &attempts_text)),
                         &plan.tier_bindings,
                         &dyn_ctx,
                         &mut exec_state,
@@ -2299,7 +2319,7 @@ pub async fn execute(
                         let (manifest, clones) = run_runtime_for_step(
                             unit_template,
                             op,
-                            Some((iter_abs, last_gate_failure.as_ref())),
+                            Some((iter_abs, last_gate_failure.as_ref(), &attempts_text)),
                             &plan.tier_bindings,
                             &dyn_ctx,
                             &mut exec_state,
@@ -2325,6 +2345,7 @@ pub async fn execute(
                         unit_template,
                         iter_abs,
                         last_gate_failure.as_ref(),
+                        &attempts_text,
                     );
                     let unit = &iter_unit;
 
@@ -2451,6 +2472,7 @@ pub async fn execute(
                         before: &loop_output_baseline,
                         after: &delivery_after,
                     },
+                    attempts: &attempts_text,
                     limits: &limits,
                 };
                 evaluate_loop_condition(&loop_config.until, final_iter_abs, &mut loop_ctx).await?
@@ -3087,6 +3109,9 @@ struct LoopConditionContext<'a> {
     /// Inputs for the delivery gate, consulted only if a judge is about
     /// to be dispatched.
     delivery: DeliveryInputs<'a>,
+    /// The passes before the one being judged that did not pass, for a
+    /// judge prompt that contains `{{ATTEMPTS}}`. Empty when there is none.
+    attempts: &'a str,
     /// Run limits: a spent budget dispatches no judge.
     limits: &'a RunLimits,
 }
@@ -3176,6 +3201,42 @@ impl JudgeReport {
     }
 }
 
+/// A report's blockers as one line each, for the `{{ATTEMPTS}}` list. Empty
+/// fields leave no trace, and a blocker with no field set gives no line.
+fn judge_blocker_lines(report: &JudgeReport) -> Vec<String> {
+    report
+        .blockers
+        .iter()
+        .filter_map(|b| {
+            let who = joined_set_fields([&b.agent, &b.criterion], " / ");
+            let head = joined_set_fields([&who, &b.position], ": ");
+            let mut parts = Vec::new();
+            if !head.is_empty() {
+                parts.push(head);
+            }
+            for (label, text) in [
+                ("conflicts with", &b.conflicts_with),
+                ("still needed:", &b.evidence_gap),
+            ] {
+                if !text.trim().is_empty() {
+                    parts.push(format!("{label} {}", text.trim()));
+                }
+            }
+            (!parts.is_empty()).then(|| parts.join("; "))
+        })
+        .collect()
+}
+
+/// The fields that hold text, joined with `separator`.
+fn joined_set_fields(fields: [&str; 2], separator: &str) -> String {
+    fields
+        .into_iter()
+        .map(str::trim)
+        .filter(|field| !field.is_empty())
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
 /// Lowercase, collapse whitespace, drop punctuation — so "avenue A vs B."
 /// and "avenue a vs b" fingerprint identically.
 fn normalize_for_fingerprint(s: &str) -> String {
@@ -3230,25 +3291,33 @@ fn report_deterministic_gate(
 /// Clone `unit` and substitute `{{ITER}}` / `{{PREV_ITER}}` with `iter_abs`
 /// and `iter_abs - 1` respectively. Called for every loop-agent dispatch.
 fn apply_iter_vars(unit: &WorkUnit, iter_abs: u32) -> WorkUnit {
-    apply_iter_vars_full(unit, iter_abs, "", None)
+    apply_iter_vars_full(unit, iter_abs, "", None, "")
 }
 
-/// `apply_iter_vars` plus the previous iteration's gate failure, for
-/// loop-body agents dispatched after a deterministic condition failed.
+/// `apply_iter_vars` plus what the loop learned from its earlier passes: the
+/// previous iteration's gate failure, for loop-body agents dispatched after
+/// a deterministic condition failed, and the `{{ATTEMPTS}}` list.
 fn apply_iter_vars_with_gate_feedback(
     unit: &WorkUnit,
     iter_abs: u32,
     gate: Option<&GateFailure>,
+    attempts: &str,
 ) -> WorkUnit {
-    apply_iter_vars_full(unit, iter_abs, "", gate)
+    apply_iter_vars_full(unit, iter_abs, "", gate, attempts)
 }
 
 /// Clone `unit` and substitute `{{ITER}}`, `{{PREV_ITER}}`, and
 /// `{{ITER_EVIDENCE}}` in `coordinator_instructions`. Evidence is intended
 /// for judge agents — it summarises the previous iteration's manifests and
 /// modified files so the judge can decide on facts instead of hallucinating.
-fn apply_iter_vars_with_evidence(unit: &WorkUnit, iter_abs: u32, evidence: &str) -> WorkUnit {
-    apply_iter_vars_full(unit, iter_abs, evidence, None)
+/// `attempts` lists the passes before the one being judged.
+fn apply_iter_vars_with_evidence(
+    unit: &WorkUnit,
+    iter_abs: u32,
+    evidence: &str,
+    attempts: &str,
+) -> WorkUnit {
+    apply_iter_vars_full(unit, iter_abs, evidence, None, attempts)
 }
 
 /// Substitute every iteration variable in one pass.
@@ -3260,20 +3329,30 @@ fn apply_iter_vars_with_evidence(unit: &WorkUnit, iter_abs: u32, evidence: &str)
 /// to expect it. With no failure to report the placeholder collapses to
 /// nothing, so a template that always references it stays clean on a
 /// passing iteration.
+///
+/// `{{ATTEMPTS}}` is opt-in: it is never appended. It is replaced after the
+/// other placeholders, so a judge's reason that quotes one stays as written.
 fn apply_iter_vars_full(
     unit: &WorkUnit,
     iter_abs: u32,
     evidence: &str,
     gate: Option<&GateFailure>,
+    attempts: &str,
 ) -> WorkUnit {
     let prev = iter_abs.saturating_sub(1);
     let iter_str = iter_abs.to_string();
     let prev_str = prev.to_string();
     let feedback = gate.map(|g| g.render()).unwrap_or_default();
+    let attempts = if attempts.is_empty() {
+        NO_ATTEMPTS
+    } else {
+        attempts
+    };
     let sub = |s: &str| {
         s.replace("{{ITER}}", &iter_str)
             .replace("{{PREV_ITER}}", &prev_str)
             .replace(GATE_FEEDBACK_PLACEHOLDER, &feedback)
+            .replace(ATTEMPTS_PLACEHOLDER, attempts)
     };
 
     let author_placed_feedback = unit.description.contains(GATE_FEEDBACK_PLACEHOLDER)
@@ -3286,7 +3365,8 @@ fn apply_iter_vars_full(
         .replace("{{ITER}}", &iter_str)
         .replace("{{PREV_ITER}}", &prev_str)
         .replace("{{ITER_EVIDENCE}}", evidence)
-        .replace(GATE_FEEDBACK_PLACEHOLDER, &feedback);
+        .replace(GATE_FEEDBACK_PLACEHOLDER, &feedback)
+        .replace(ATTEMPTS_PLACEHOLDER, attempts);
 
     if let Some(gate) = gate
         && !author_placed_feedback
@@ -4506,16 +4586,18 @@ fn barrier_manifest(unit_id: &str, clone_ids: &[String], exec_state: &ExecutionS
 /// Run one `for … in json` step: read the list, clone the template per item,
 /// dispatch the clones, and return the barrier manifest (not yet recorded).
 ///
-/// `pass` is `Some((iter_abs, gate_feedback))` inside a loop: the list path
-/// and every clone get that pass's `{{ITER}}` / `{{PREV_ITER}}`, and nothing
-/// is skipped for resume (loops resume per pass, from their artefacts).
+/// `pass` is `Some((iter_abs, gate_feedback, attempts))` inside a loop: the
+/// list path and every clone get that pass's `{{ITER}}` / `{{PREV_ITER}}`,
+/// every clone's prompt also the gate feedback and the `{{ATTEMPTS}}` list
+/// (empty on the first pass), and nothing is skipped for resume (loops resume
+/// per pass, from their artefacts).
 /// Returns the clones (with `{{ITER}}` still unsubstituted) alongside, for the
 /// loop's delivery checks.
 #[allow(clippy::too_many_arguments)]
 async fn run_runtime_for_step<F>(
     template: &WorkUnit,
     op: &crate::swarm::plan::RuntimeForOp,
-    pass: Option<(u32, Option<&GateFailure>)>,
+    pass: Option<(u32, Option<&GateFailure>, &str)>,
     tier_bindings: &std::collections::HashMap<String, crate::swarm::plan::TierBinding>,
     ctx: &DynamicCtx<'_>,
     exec_state: &mut ExecutionState,
@@ -4526,7 +4608,7 @@ where
     F: Fn(&str) -> Box<dyn AcpObserver>,
 {
     let source = match pass {
-        Some((iter_abs, _)) => op
+        Some((iter_abs, _, _)) => op
             .source
             .replace("{{ITER}}", &iter_abs.to_string())
             .replace("{{PREV_ITER}}", &iter_abs.saturating_sub(1).to_string()),
@@ -4542,9 +4624,9 @@ where
     );
     let clone_ids: Vec<String> = clones.iter().map(|c| c.id.clone()).collect();
     let dispatched: Vec<WorkUnit> = match pass {
-        Some((iter_abs, gate)) => clones
+        Some((iter_abs, gate, attempts)) => clones
             .iter()
-            .map(|c| apply_iter_vars_with_gate_feedback(c, iter_abs, gate))
+            .map(|c| apply_iter_vars_with_gate_feedback(c, iter_abs, gate, attempts))
             .collect(),
         None => clones.clone(),
     };
@@ -5641,7 +5723,7 @@ mod tests {
         let mut unit = test_unit(ModelTier::Cheap, PrivacyLevel::Public, None);
         unit.coordinator_instructions =
             "iter {{ITER}} prev {{PREV_ITER}} ev:\n{{ITER_EVIDENCE}}".into();
-        let out = apply_iter_vars_with_evidence(&unit, 5, "EVIDENCE_HERE");
+        let out = apply_iter_vars_with_evidence(&unit, 5, "EVIDENCE_HERE", "");
         assert!(out.coordinator_instructions.contains("iter 5 prev 4"));
         assert!(out.coordinator_instructions.contains("EVIDENCE_HERE"));
         assert!(!out.coordinator_instructions.contains("{{ITER_EVIDENCE}}"));
@@ -5667,7 +5749,7 @@ mod tests {
             "Fix iteration {{ITER}}.\n\nGate said:\n{{GATE_FEEDBACK}}".into();
         let failure = gate_failure("cargo test", "assertion failed at line 12");
 
-        let out = apply_iter_vars_with_gate_feedback(&unit, 3, Some(&failure));
+        let out = apply_iter_vars_with_gate_feedback(&unit, 3, Some(&failure), "");
 
         assert!(out.coordinator_instructions.contains("Fix iteration 3."));
         assert!(
@@ -5691,7 +5773,7 @@ mod tests {
         unit.coordinator_instructions = "Keep going.".into();
         let failure = gate_failure("cargo test", "assertion failed at line 12");
 
-        let out = apply_iter_vars_with_gate_feedback(&unit, 2, Some(&failure));
+        let out = apply_iter_vars_with_gate_feedback(&unit, 2, Some(&failure), "");
 
         assert!(out.coordinator_instructions.starts_with("Keep going."));
         assert!(
@@ -5709,7 +5791,7 @@ mod tests {
         let mut unit = test_unit(ModelTier::Cheap, PrivacyLevel::Public, None);
         unit.coordinator_instructions = "Body.\n{{GATE_FEEDBACK}}".into();
 
-        let out = apply_iter_vars_with_gate_feedback(&unit, 2, None);
+        let out = apply_iter_vars_with_gate_feedback(&unit, 2, None, "");
 
         assert!(
             !out.coordinator_instructions
@@ -5728,9 +5810,121 @@ mod tests {
         unit.produces = vec!["out/report-v{{ITER}}.md".into()];
         let failure = gate_failure("cargo test", "boom");
 
-        let out = apply_iter_vars_with_gate_feedback(&unit, 4, Some(&failure));
+        let out = apply_iter_vars_with_gate_feedback(&unit, 4, Some(&failure), "");
 
         assert_eq!(out.produces, vec!["out/report-v4.md".to_string()]);
+    }
+
+    // ── `{{ATTEMPTS}}`: earlier passes that did not pass ─────────────
+    //
+    // What the list says is tested in `swarm::loop_attempts`; these cover
+    // where it goes.
+
+    #[test]
+    fn attempts_placeholder_is_replaced_where_the_author_put_it() {
+        let mut unit = test_unit(ModelTier::Cheap, PrivacyLevel::Public, None);
+        unit.description = "Pass {{ITER}}: {{ATTEMPTS}}".into();
+        unit.coordinator_instructions = "Before:\n{{ATTEMPTS}}\nNow fix it.".into();
+        unit.produces = vec!["out/{{ATTEMPTS}}-{{ITER}}.md".into()];
+        unit.produces_json = vec!["out/{{ATTEMPTS}}-{{ITER}}.json".into()];
+
+        let out = apply_iter_vars_with_gate_feedback(&unit, 2, None, "- Iteration 1 no");
+        assert_eq!(out.description, "Pass 2: - Iteration 1 no");
+        assert_eq!(
+            out.coordinator_instructions,
+            "Before:\n- Iteration 1 no\nNow fix it."
+        );
+        // The output contract is a list of paths, never a place for prose.
+        assert_eq!(out.produces, vec!["out/{{ATTEMPTS}}-2.md".to_string()]);
+        assert_eq!(out.produces_json, vec!["out/{{ATTEMPTS}}-2.json".to_string()]);
+
+        // A judge's prompt gets the list the same way.
+        let judge = apply_iter_vars_with_evidence(&unit, 2, "", "- Iteration 1 no");
+        assert_eq!(judge.coordinator_instructions, out.coordinator_instructions);
+    }
+
+    #[test]
+    fn attempts_placeholder_reads_none_on_the_first_pass() {
+        let mut unit = test_unit(ModelTier::Cheap, PrivacyLevel::Public, None);
+        unit.coordinator_instructions = "Earlier: {{ATTEMPTS}}".into();
+
+        let out = apply_iter_vars(&unit, 1);
+
+        assert_eq!(out.coordinator_instructions, "Earlier: (none)");
+    }
+
+    #[test]
+    fn a_prompt_without_the_attempts_placeholder_is_unchanged() {
+        let mut unit = test_unit(ModelTier::Cheap, PrivacyLevel::Public, None);
+        unit.description = "Pass {{ITER}}".into();
+        unit.coordinator_instructions = "Keep going.".into();
+        let failure = gate_failure("cargo test", "boom");
+
+        for gate in [None, Some(&failure)] {
+            let with = apply_iter_vars_with_gate_feedback(&unit, 2, gate, "- Iteration 1 no");
+            let without = apply_iter_vars_with_gate_feedback(&unit, 2, gate, "");
+
+            assert_eq!(with.description, "Pass 2");
+            assert_eq!(
+                with.coordinator_instructions,
+                without.coordinator_instructions
+            );
+            assert!(!with.coordinator_instructions.contains("Iteration 1"));
+        }
+    }
+
+    #[test]
+    fn text_inside_an_attempt_is_not_expanded() {
+        let mut unit = test_unit(ModelTier::Cheap, PrivacyLevel::Public, None);
+        unit.coordinator_instructions = "Pass {{ITER}}.\n{{ATTEMPTS}}".into();
+        let reason = "the path still says {{ITER}} and {{GATE_FEEDBACK}}";
+        let attempts = render_attempts(&[LoopAttempt::from_judge(1, reason, Vec::new())]);
+
+        let out = apply_iter_vars_with_gate_feedback(&unit, 2, None, &attempts);
+
+        assert!(out.coordinator_instructions.starts_with("Pass 2.\n"));
+        assert!(out.coordinator_instructions.ends_with(reason));
+    }
+
+    #[test]
+    fn judge_blocker_lines_skip_empty_fields() {
+        let report = JudgeReport {
+            reason: "split".into(),
+            blockers: vec![
+                JudgeBlocker {
+                    agent: "alpha".into(),
+                    position: "keep the cache".into(),
+                    conflicts_with: "beta".into(),
+                    criterion: "risks".into(),
+                    evidence_gap: "a benchmark".into(),
+                },
+                JudgeBlocker {
+                    agent: "beta".into(),
+                    evidence_gap: "a benchmark".into(),
+                    ..Default::default()
+                },
+                JudgeBlocker {
+                    criterion: "framing".into(),
+                    position: "too narrow".into(),
+                    ..Default::default()
+                },
+                JudgeBlocker {
+                    conflicts_with: "alpha".into(),
+                    ..Default::default()
+                },
+                JudgeBlocker::default(),
+            ],
+        };
+
+        assert_eq!(
+            judge_blocker_lines(&report),
+            vec![
+                "alpha / risks: keep the cache; conflicts with beta; still needed: a benchmark",
+                "beta; still needed: a benchmark",
+                "framing: too narrow",
+                "conflicts with alpha",
+            ]
+        );
     }
 
     // ── H0 / PR-2: verification checks report like command probes ────
@@ -6931,7 +7125,8 @@ async fn evaluate_agent_condition(
     } else {
         String::new()
     };
-    let unit = apply_iter_vars_with_evidence(unit_template, current_iter_abs, &evidence);
+    let unit =
+        apply_iter_vars_with_evidence(unit_template, current_iter_abs, &evidence, ctx.attempts);
     invalidate_stale_sources(ctx.memory, &unit, &ctx.config.workspace_root).await;
 
     let effective_read_ns = effective_read_namespaces(&unit, ctx.config, ctx.memory);

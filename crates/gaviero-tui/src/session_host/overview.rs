@@ -2584,6 +2584,8 @@ mod tests {
             input_tokens_est: None,
             estimator: None,
             after_reset: true,
+            model_resolved: None,
+            harness: None,
         });
         let text = record(0, at_ms - 1_000, start) + &record(1, at_ms, HistoryKind::TurnEnd(end));
         let path = dir.path().join(".gaviero").join("history").join("turns.ndjson");

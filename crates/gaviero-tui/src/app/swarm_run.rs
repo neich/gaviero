@@ -21,6 +21,7 @@ use crate::panels::swarm_dashboard::{
 use crate::widgets::prompt_input::{self, AutocompleteMode};
 use crate::widgets::render_utils::strip_ansi;
 use crate::widgets::text_input::TextInput;
+use gaviero_core::harness::HarnessStamp;
 use gaviero_core::script_profiles::ProfileCatalog;
 use gaviero_core::scripts::{ScriptCatalog, is_repo_scoped};
 use gaviero_core::swarm::execution_state::{ExecutionState, NodeStatus};
@@ -435,7 +436,7 @@ fn prepare_and_start(app: &mut App) -> Result<(), String> {
 
     let history = history_for(app, &prepared.root);
     history.prune(KEEP_RUNS.saturating_sub(1));
-    let record = SwarmRunRecord::new(
+    let mut record = SwarmRunRecord::new(
         RunHistory::new_run_id(),
         script.path.clone(),
         prepared.label.clone(),
@@ -443,6 +444,7 @@ fn prepare_and_start(app: &mut App) -> Result<(), String> {
         prepared.plan.hash(),
         inputs,
     );
+    record.harness = Some(HarnessStamp::collect(crate::BUILD, &prepared.root, &[]));
     start_run(app, prepared, RunRecordState::new(history, record), None);
     Ok(())
 }
@@ -896,6 +898,7 @@ fn continue_run(app: &mut App) {
         return;
     }
     record.resumes += 1;
+    record.harness = Some(HarnessStamp::collect(crate::BUILD, &prepared.root, &[]));
     let script_path = record.script_path.clone();
     start_run(app, prepared, RunRecordState::new(history, record), Some(checkpoint));
     app.swarm_dashboard.last_script = Some(script_path);
@@ -3100,6 +3103,15 @@ workflow run {
         assert_eq!(record.agents.len(), 1);
         assert_eq!(record.agents[0].id, "writer");
         assert_eq!(record.agents[0].status, AgentStatus::Completed);
+        assert_eq!(
+            record.harness,
+            Some(HarnessStamp::collect(crate::BUILD, &root, &[]))
+        );
+        assert_eq!(
+            record.agents[0].model_resolved, record.agents[0].backend,
+            "only Claude has aliases to resolve"
+        );
+        assert!(record.agents[0].model_resolved.is_some());
         let output = load_activity(&RunHistory::for_folder(&root), &record.id, "writer");
         assert!(!output.is_empty(), "the agent's output was saved");
         assert!(
@@ -3220,7 +3232,10 @@ workflow run {
         assert!(app.swarm_dashboard.can_continue());
         assert_eq!(records(&root)[0].outcome, RunOutcome::CompletedWithFailures);
 
-        // Later, from History.
+        // Later, from History. The record was written by an older gaviero.
+        let mut older = records(&root).remove(0);
+        older.harness = None;
+        RunHistory::for_folder(&root).save(&older).unwrap();
         let (mut app, mut rx) = app_with_source(&root, &url, TWO_STEP_SCRIPT);
         open_panel(&mut app);
         handle_action(&mut app, Action::Tab);
@@ -3252,6 +3267,7 @@ workflow run {
         assert_eq!(saved.len(), 1, "continuing keeps the same record");
         assert_eq!(saved[0].outcome, RunOutcome::Completed);
         assert_eq!(saved[0].resumes, 1);
+        assert!(saved[0].harness.is_some(), "the newest pass stamps the record");
         assert!(!app.swarm_dashboard.can_continue());
     }
 

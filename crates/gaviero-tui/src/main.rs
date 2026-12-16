@@ -33,6 +33,9 @@ use event::EventLoop;
 const CHAT_STREAM_RENDER_INTERVAL: Duration = Duration::from_millis(100);
 const CHAT_SPINNER_RENDER_INTERVAL: Duration = Duration::from_millis(500);
 
+/// Set by scripts/deploy.sh and the release workflow; None in a plain cargo build.
+pub(crate) const BUILD: Option<&str> = option_env!("GAVIERO_BUILD");
+
 #[derive(Parser)]
 #[command(
     name = "gaviero",

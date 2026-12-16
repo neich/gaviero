@@ -984,6 +984,7 @@ impl ClaudeSession {
                                 }
                                 StreamEvent::SystemInit { session_id, model } => {
                                     if !model.is_empty() {
+                                        self.observer.on_model_reported(&model);
                                         session_model = model;
                                     }
                                     // Claude woke the parent to read finished
