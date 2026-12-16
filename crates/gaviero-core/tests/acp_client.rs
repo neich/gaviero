@@ -430,6 +430,39 @@ async fn session_set_config_option_uses_advertised_opaque_model_value() {
     Box::new(session).close().await;
 }
 
+/// dsh starts an ACP session on the retired `deepseek-v4-flash`, which it
+/// treats as text-only. Asking for `deepseek-flash` must leave that alias.
+#[tokio::test]
+async fn flash_leaves_the_retired_alias_dsh_starts_on() {
+    let dir = workspace();
+    let paths = Arc::new(Mutex::new(Vec::new()));
+    let mut args = construction(
+        dir.path(),
+        Box::new(NoopAcp),
+        Box::new(RecWrite { paths }),
+        true,
+    );
+    args.model = "dsh:deepseek-flash".into();
+    let mut session = AcpClientSession::new_with_scope(args, FileScope::default())
+        .with_extra(extra("model_catalog_alias"));
+    let events = drain(&mut session, true).await;
+    let report = events
+        .iter()
+        .find_map(|event| match event {
+            UnifiedStreamEvent::TextDelta(text) => {
+                serde_json::from_str::<serde_json::Value>(text).ok()
+            }
+            _ => None,
+        })
+        .expect("fake catalog report");
+    assert_eq!(
+        report["model"]["value"],
+        r#"["deepseek-official","deepseek-flash"]"#,
+        "{report}"
+    );
+    Box::new(session).close().await;
+}
+
 async fn drain_turn(session: &mut AcpClientSession, turn: Turn) -> Vec<UnifiedStreamEvent> {
     let mut stream = session.send_turn(turn).await.expect("send_turn");
     let mut out = Vec::new();

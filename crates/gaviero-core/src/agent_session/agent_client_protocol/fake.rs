@@ -338,6 +338,7 @@ where
                 if scenario == "inspect"
                     || scenario == "mcp_client_failure"
                     || scenario == "model_catalog"
+                    || scenario == "model_catalog_alias"
                     || scenario == "thinking_only"
                     || scenario == "reasoning_default_off"
                     || scenario == "thinking_disabled"
@@ -387,6 +388,34 @@ fn config_options_for(scenario: &str) -> Value {
                     {
                         "value": "[\"deepseek-official\",\"deepseek-v4-flash\"]",
                         "name": "DeepSeek-V4-Flash"
+                    },
+                    {
+                        "value": "[\"deepseek-official\",\"deepseek-v4-pro\"]",
+                        "name": "DeepSeek-V4-Pro"
+                    }
+                ]
+            }]
+        }]),
+        // dsh 0.3.0-rc.2 on `session/new`: the `acp` bundle still starts on the
+        // retired `deepseek-v4-flash`, which is off the catalog and therefore
+        // prepended to it, beside the real `deepseek-flash` entry.
+        "model_catalog_alias" => json!([{
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "[\"deepseek-official\",\"deepseek-v4-flash\"]",
+            "options": [{
+                "group": "deepseek-official",
+                "name": "DeepSeek API",
+                "options": [
+                    {
+                        "value": "[\"deepseek-official\",\"deepseek-v4-flash\"]",
+                        "name": "deepseek-v4-flash"
+                    },
+                    {
+                        "value": "[\"deepseek-official\",\"deepseek-flash\"]",
+                        "name": "DeepSeek-V4.1-Flash"
                     },
                     {
                         "value": "[\"deepseek-official\",\"deepseek-v4-pro\"]",
