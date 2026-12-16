@@ -11,6 +11,10 @@
 //!
 //! So this drives a two-iteration loop against a mock Ollama server and
 //! asserts on the prompt the agent actually received on iteration 2.
+//!
+//! The same holds for `{{ATTEMPTS}}`, the list of earlier passes that did not
+//! pass: the tests at the end read it back from the prompts of the loop's
+//! agent and of its judge.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -22,7 +26,7 @@ use gaviero_core::swarm::models::WorkUnit;
 use gaviero_core::swarm::pipeline::{SwarmConfig, execute};
 use gaviero_core::swarm::plan::{CompiledPlan, ExecutionMode, LoopConfig, LoopUntilCondition};
 use gaviero_core::types::{FileScope, ModelTier, PrivacyLevel};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// The probe every test in this file gates on. It fails, and says so on
@@ -598,4 +602,157 @@ async fn a_passing_command_lets_the_judge_run() {
             );
         }
     }
+}
+
+/// What the judge says in every refusal, so the request log shows where a
+/// judge's reason ended up.
+const REASON_MARKER: &str = "JUDGE-REASON-MARKER";
+
+/// A loop body that delivers its file on every pass.
+fn delivering_writer(instructions: &str) -> WorkUnit {
+    let mut unit = loop_unit("writer", &["out/**"]);
+    unit.produces = vec!["out/report.md".into()];
+    unit.coordinator_instructions = instructions.to_string();
+    unit
+}
+
+/// Run a three-pass loop and return the prompts of its body and of its
+/// judge, in order. The mock judge refuses every pass with the same reason.
+async fn loop_prompts(
+    writer_instructions: &str,
+    judge_instructions: &str,
+    loop_config: LoopConfig,
+) -> (Vec<String>, Vec<String>) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let workspace = tmp.path();
+    std::fs::create_dir_all(workspace.join("out")).unwrap();
+
+    let server = MockServer::start().await;
+    let verdict = format!(r#"{{"verdict":"fail","reason":"{REASON_MARKER} missing bounds check"}}"#);
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .and(body_string_contains(JUDGE_MARKER))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(ndjson_turn_text(&verdict))
+                .insert_header("content-type", "application/x-ndjson"),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(ndjson_turn("draft"))
+                .insert_header("content-type", "application/x-ndjson"),
+        )
+        .mount(&server)
+        .await;
+
+    let mut judge = judge_unit("reviewer");
+    judge.coordinator_instructions = judge_instructions.to_string();
+    let mut plan = CompiledPlan::from_work_units(
+        vec![delivering_writer(writer_instructions)],
+        Some(1),
+    );
+    plan.execution_mode = ExecutionMode::Document;
+    plan.loop_judge_units = vec![judge];
+    plan.loop_configs = vec![loop_config];
+
+    let observer = RecordingObserver::default();
+    let make_obs = |_id: &str| -> Box<dyn AcpObserver> { Box::new(NoopAcpObserver) };
+    execute(
+        &plan,
+        &config_for(workspace, &server.uri()),
+        None,
+        None,
+        &observer,
+        make_obs,
+    )
+    .await
+    .expect("execute");
+
+    let prompts = prompts_seen(&server).await;
+    let with = |marker: &str| -> Vec<String> {
+        prompts.iter().filter(|p| p.contains(marker)).cloned().collect()
+    };
+    (with(BODY_MARKER), with(JUDGE_MARKER))
+}
+
+/// A loop only the judge decides. `irreconcilable_after` is off: the mock
+/// judge repeats itself, which would otherwise stop the loop.
+fn judged_loop(max_iterations: u32) -> LoopConfig {
+    LoopConfig {
+        until: LoopUntilCondition::Agent("reviewer".to_string()),
+        irreconcilable_after: 0,
+        ..command_loop("writer", "exit 0", max_iterations)
+    }
+}
+
+#[tokio::test]
+async fn a_judge_rejection_reaches_the_next_pass_that_asks_for_it() {
+    let (body, _) = loop_prompts(
+        &format!("{BODY_MARKER} earlier passes: {{{{ATTEMPTS}}}}"),
+        &format!("{JUDGE_MARKER} render a verdict"),
+        judged_loop(3),
+    )
+    .await;
+
+    assert_eq!(body.len(), 3, "one body prompt per pass");
+    assert!(body[0].contains("(none)"), "nothing failed before pass 1");
+    assert!(!body[0].contains(REASON_MARKER));
+    assert!(body[1].contains("Iteration 1 did not pass"));
+    assert!(body[1].contains(REASON_MARKER));
+    assert!(body[2].contains("Iteration 1 did not pass"));
+    assert!(body[2].contains("Iteration 2 did not pass"));
+}
+
+#[tokio::test]
+async fn a_prompt_without_the_placeholder_gets_no_attempt_list() {
+    let (body, _) = loop_prompts(
+        &format!("{BODY_MARKER} do the work"),
+        &format!("{JUDGE_MARKER} render a verdict"),
+        judged_loop(3),
+    )
+    .await;
+
+    assert_eq!(body.len(), 3, "one body prompt per pass");
+    for prompt in &body {
+        assert!(!prompt.contains("did not pass"));
+        assert!(!prompt.contains(REASON_MARKER));
+    }
+}
+
+#[tokio::test]
+async fn gate_failures_are_listed_too() {
+    let (body, judge) = loop_prompts(
+        &format!("{BODY_MARKER} earlier passes: {{{{ATTEMPTS}}}}"),
+        &format!("{JUDGE_MARKER} render a verdict"),
+        command_loop("writer", FAILING_PROBE, 3),
+    )
+    .await;
+
+    assert!(judge.is_empty(), "this loop has no judge condition");
+    let last = body.last().expect("the body ran");
+    assert!(last.contains("Iteration 1 did not pass"));
+    assert!(last.contains("Iteration 2 did not pass"));
+    // The list does not replace the feedback of the gate that just failed.
+    assert!(last.contains("Previous gate failure"));
+}
+
+#[tokio::test]
+async fn a_judge_that_asks_for_the_list_gets_the_earlier_passes() {
+    let (_, judge) = loop_prompts(
+        &format!("{BODY_MARKER} do the work"),
+        &format!("{JUDGE_MARKER} refused before: {{{{ATTEMPTS}}}}"),
+        judged_loop(3),
+    )
+    .await;
+
+    assert!(judge.len() >= 2, "the judge ran on several passes");
+    assert!(judge[0].contains("(none)"), "pass 1 has nothing before it");
+    assert!(judge[1].contains("Iteration 1 did not pass"));
+    // The pass being judged is not in its own list.
+    assert!(!judge[1].contains("Iteration 2 did not pass"));
 }

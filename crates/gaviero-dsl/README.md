@@ -68,7 +68,7 @@ workflow refactor_auth {
 
 ### Shipped examples
 
-Twelve workflow scripts and four model profiles live in `examples/`:
+Thirteen workflow scripts and four model profiles live in `examples/`:
 
 | File | Demonstrates |
 |---|---|
@@ -76,6 +76,7 @@ Twelve workflow scripts and four model profiles live in `examples/`:
 | `generic_consensus.gaviero` | N-reviewer consensus via roster expansion |
 | `phased_plan.gaviero` | Dynamic phase extraction |
 | `codebase_review.gaviero` | Per-module review loop (findings only) |
+| `fix_loop.gaviero` | Fix code until a test command and a judge both accept it; `{{ATTEMPTS}}` shows the fixer every earlier failed pass |
 | `update_docs.gaviero` | Parallel doc rewrite; swap models with `--profile` |
 | `security_audit_memory.gaviero` | `memory {}` overrides, `read_ns`, staleness |
 | `tiered_review.gaviero` | The three ways a tier is chosen: agent `tier`, workflow `tiers { }`, item `tier` |
@@ -412,6 +413,25 @@ workflow w {
   error; the phase reads `run budget exhausted: …`). Spend is known only when a
   dispatch returns, so agents already running in parallel can carry the total
   past `usd`.
+
+### Loop placeholders
+
+Inside a `loop`, the runtime fills these in the prompts of the loop's agents and
+of its judge, once per pass. Outside a loop they are left as they are.
+
+| Placeholder | Becomes |
+|---|---|
+| `{{ITER}}` / `{{PREV_ITER}}` | The number of this pass and of the one before. |
+| `{{ITER_EVIDENCE}}` | Judge prompts: what the loop's agents did in this pass. |
+| `{{GATE_FEEDBACK}}` | The output of the deterministic condition that failed the previous pass. Appended as a section when the prompt does not place it. |
+| `{{ATTEMPTS}}` | Every earlier pass of this loop that did not pass, and what stopped it: the gate or the judge's reason. `(none)` when there is none. |
+
+`{{ATTEMPTS}}` is opt-in: only a prompt that contains it gets the list. The
+newest entry is shown in full, older ones take one line each, and at most 10 are
+listed. In the judge's prompt it lists the passes before the one being judged.
+The list is kept for one run only — a resumed run starts with an empty one — and
+is not filled with `consensus_mode explore`, where no pass is judged. See
+`examples/fix_loop.gaviero`.
 
 ### Composed exit conditions (`until … and …`)
 

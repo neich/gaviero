@@ -9,7 +9,7 @@ cargo test -p gaviero-dsl
 cargo clippy -p gaviero-dsl
 ```
 
-Examples: **12** workflows + **4** model profiles (`default`, `claude`, `codex`, `mixed`) under [`examples/`](examples/).
+Examples: **13** workflows + **4** model profiles (`default`, `claude`, `codex`, `mixed`) under [`examples/`](examples/).
 
 ## Architecture
 

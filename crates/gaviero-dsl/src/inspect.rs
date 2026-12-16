@@ -21,6 +21,7 @@ const RESERVED_PLACEHOLDERS: &[&str] = &[
     "REVIEWER_ID",
     "ITER_EVIDENCE",
     "GATE_FEEDBACK",
+    "ATTEMPTS",
     "SUMMARY",
     "DESCRIPTION",
     "FILES",
