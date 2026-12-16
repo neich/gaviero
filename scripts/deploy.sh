@@ -50,6 +50,10 @@ cd "$repo"
 if [[ $no_build -eq 0 ]]; then
     bin_args=()
     for b in "${bins[@]}"; do bin_args+=(--bin "$b"); done
+    # Recorded with every chat turn and swarm run (HISTORY). Empty outside a
+    # git checkout: such a build calls itself `dev`.
+    GAVIERO_BUILD="$(git describe --always --dirty --abbrev=8 --exclude '*' 2>/dev/null || true)"
+    export GAVIERO_BUILD
     cargo build --release "${bin_args[@]}"
 fi
 # Honour .cargo/config.toml's target-dir instead of assuming ./target.

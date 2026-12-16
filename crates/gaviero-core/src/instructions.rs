@@ -123,19 +123,7 @@ impl ProjectInstructions {
         global: Option<&Path>,
     ) -> Option<Self> {
         let roots = roots(primary, additional);
-        let mut seen: Vec<PathBuf> = Vec::new();
-        let mut out = Self::default();
-
-        // Broadest first: the user-wide baseline, then each root's workspace
-        // and repository layers from its outermost directory down.
-        if let Some(file) = global {
-            out.push_inline(file, &mut seen, false);
-        }
-        for root in &roots {
-            for dir in project_dirs(root) {
-                out.push_inline(&dir.join(INSTRUCTIONS_FILE), &mut seen, true);
-            }
-        }
+        let (mut out, mut seen) = Self::inline_layers(&roots, global);
 
         for root in &roots {
             for file in nested_files(root) {
@@ -153,6 +141,23 @@ impl ProjectInstructions {
         }
 
         (!out.inline.is_empty() || !out.nested.is_empty()).then_some(out)
+    }
+
+    /// The inlined files only, plus the canonical paths already taken.
+    /// Broadest first: the user-wide baseline, then each root's workspace and
+    /// repository layers from its outermost directory down. Walks no tree.
+    fn inline_layers(roots: &[PathBuf], global: Option<&Path>) -> (Self, Vec<PathBuf>) {
+        let mut seen: Vec<PathBuf> = Vec::new();
+        let mut out = Self::default();
+        if let Some(file) = global {
+            out.push_inline(file, &mut seen, false);
+        }
+        for root in roots {
+            for dir in project_dirs(root) {
+                out.push_inline(&dir.join(INSTRUCTIONS_FILE), &mut seen, true);
+            }
+        }
+        (out, seen)
     }
 
     fn push_inline(&mut self, file: &Path, seen: &mut Vec<PathBuf>, project: bool) {
@@ -239,6 +244,25 @@ impl ProjectInstructions {
         out.push_str("</project_instructions>");
         out
     }
+}
+
+/// Digest of the GAVIERO.md text gaviero puts into the system prompt: the
+/// user-wide file and each root's own files, in that order. Contents only, no
+/// paths. Files below a root are left out: they are only named in the prompt,
+/// and finding them walks the tree. None when no file is in scope.
+pub fn injected_digest(primary: &Path, additional: &[PathBuf]) -> Option<String> {
+    injected_digest_with_global(primary, additional, global_file().as_deref())
+}
+
+/// [`injected_digest`] with an explicit user-wide file, for tests.
+fn injected_digest_with_global(
+    primary: &Path,
+    additional: &[PathBuf],
+    global: Option<&Path>,
+) -> Option<String> {
+    let (found, _) = ProjectInstructions::inline_layers(&roots(primary, additional), global);
+    (!found.inline.is_empty())
+        .then(|| crate::harness::short_digest(found.inline.iter().map(|(_, body)| body.as_str())))
 }
 
 /// Whether a project- or workspace-level `GAVIERO.md` is in scope, i.e.
@@ -651,6 +675,50 @@ mod tests {
         let bodies: Vec<&str> = found.inline.iter().map(|(_, b)| b.as_str()).collect();
         assert_eq!(bodies, ["GLOBAL", "REPO"]);
         assert!(found.replaces_native);
+    }
+
+    #[test]
+    fn the_injected_digest_follows_the_content_not_the_path() {
+        let digest = |dir: &tempfile::TempDir| injected_digest_with_global(dir.path(), &[], None);
+        let a = repo();
+        let b = repo();
+        write(&a.path().join(INSTRUCTIONS_FILE), "Use tabs.");
+        write(&b.path().join(INSTRUCTIONS_FILE), "Use tabs.");
+        assert!(digest(&a).is_some());
+        assert_eq!(digest(&a), digest(&b));
+
+        write(&b.path().join(INSTRUCTIONS_FILE), "Use spaces.");
+        assert_ne!(digest(&a), digest(&b));
+
+        // Every injected file counts, the user-wide one included.
+        let global = tempfile::tempdir().unwrap();
+        let global_file = global.path().join(INSTRUCTIONS_FILE);
+        write(&global_file, "GLOBAL");
+        let with_global = injected_digest_with_global(a.path(), &[], Some(&global_file));
+        assert_ne!(with_global, digest(&a));
+        let with_second_root =
+            injected_digest_with_global(a.path(), &[b.path().to_path_buf()], None);
+        assert_ne!(with_second_root, digest(&a));
+    }
+
+    #[test]
+    fn no_instructions_give_no_digest() {
+        let dir = repo();
+        write(&dir.path().join("CLAUDE.md"), "claude");
+        assert_eq!(injected_digest_with_global(dir.path(), &[], None), None);
+    }
+
+    #[test]
+    fn a_nested_file_does_not_change_the_digest() {
+        let dir = repo();
+        let nested = dir.path().join("crates/a").join(INSTRUCTIONS_FILE);
+        write(&nested, "A");
+        assert_eq!(injected_digest_with_global(dir.path(), &[], None), None);
+
+        write(&dir.path().join(INSTRUCTIONS_FILE), "ROOT");
+        let before = injected_digest_with_global(dir.path(), &[], None);
+        write(&nested, "B");
+        assert_eq!(injected_digest_with_global(dir.path(), &[], None), before);
     }
 
     #[test]
