@@ -1744,6 +1744,29 @@ fn totals_lines(
     }
     out.push(Line::from(""));
 
+    out.push(heading("Model and harness".into()));
+    if s.model_resolved.is_none() && s.harness.is_none() {
+        out.push(muted("not recorded (turn from an older build)".into()));
+    } else {
+        if let Some(model) = &s.model {
+            out.push(Line::from(format!("requested           {model}")));
+        }
+        if let Some(model) = &s.model_resolved {
+            out.push(Line::from(format!("sent as             {model}")));
+        }
+        out.push(match &s.model_reported {
+            Some(model) => Line::from(format!("provider reported   {model}")),
+            None => muted(format!("provider reported   nothing ({provider})")),
+        });
+        if let Some(harness) = &s.harness {
+            out.push(Line::from(format!(
+                "harness             {}",
+                harness.describe()
+            )));
+        }
+    }
+    out.push(Line::from(""));
+
     out.push(heading("Outcome".into()));
     match find_end(turn) {
         Some(end) => {
@@ -1793,6 +1816,8 @@ mod tests {
             input_tokens_est: None,
             estimator: None,
             after_reset: false,
+            model_resolved: None,
+            harness: None,
         }
     }
 
@@ -2294,6 +2319,63 @@ mod tests {
         assert!(totals.contains("1,204"));
         assert!(text(HistorySection::Mcp).contains("No MCP calls"));
         assert!(text(HistorySection::Prompt).contains("explain the token estimator"));
+    }
+
+    #[test]
+    fn totals_show_model_and_harness() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("turns.ndjson");
+        let r = HistoryRecorder::with_path_and_cap(path.clone(), 1 << 20);
+        let stamped = || TurnStart {
+            model_resolved: Some("claude:claude-sonnet-5".into()),
+            harness: Some(gaviero_core::harness::HarnessStamp {
+                build: "f7ae50a2".into(),
+                editor_prompt: "0123456789ab".into(),
+                instructions: Some("ba9876543210".into()),
+            }),
+            ..start("which model", "models")
+        };
+        r.begin_turn("c1", "c1-1", stamped(), false);
+        r.note_model_reported("c1-1", "claude-sonnet-5");
+        r.end_turn("c1-1", TurnEnd::new(false, None, 0));
+        r.begin_turn("c1", "c1-2", stamped(), false);
+        r.end_turn("c1-2", TurnEnd::new(false, None, 0));
+        let mut state = HistoryPanelState::new();
+        state.apply_load(load_history(&path));
+
+        // Newest first: c1-2, whose provider named no model.
+        let silent = body_of(state.selected_turn().unwrap(), HistorySection::Totals);
+        assert!(
+            silent.contains("provider reported   nothing (claude)"),
+            "{silent}"
+        );
+
+        state.select_next(); // c1-1
+        let totals = body_of(state.selected_turn().unwrap(), HistorySection::Totals);
+        let at = |needle: &str| {
+            totals
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing {needle:?}: {totals}"))
+        };
+        assert!(at("Provider-reported (exact)") < at("Model and harness"));
+        assert!(at("Model and harness") < at("Outcome"));
+        at("requested           claude:sonnet\n");
+        at("sent as             claude:claude-sonnet-5\n");
+        at("provider reported   claude-sonnet-5\n");
+        at("harness             build f7ae50a2 · editor prompt 0123456789ab");
+        at("GAVIERO.md ba9876543210");
+        assert!(!totals.contains("not recorded"), "{totals}");
+    }
+
+    #[test]
+    fn an_older_turn_says_they_were_not_recorded() {
+        let (_dir, state) = loaded();
+        let totals = body_of(state.selected_turn().unwrap(), HistorySection::Totals);
+        assert!(
+            totals.contains("not recorded (turn from an older build)"),
+            "{totals}"
+        );
+        assert!(!totals.contains("sent as") && !totals.contains("provider reported "), "{totals}");
     }
 
     #[test]

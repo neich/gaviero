@@ -7,11 +7,15 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use clap::Parser;
 
+use gaviero_core::harness::HarnessStamp;
 use gaviero_core::observer::{AcpObserver, SwarmObserver};
 use gaviero_core::swarm::live_run::{CliRunStore, LiveRun, LiveRunHandle, LiveUpdate, PlannedAgent};
 use gaviero_core::script_profiles::ProfileCatalog;
 use gaviero_core::scripts::ScriptCatalog;
 use gaviero_core::swarm::models::{AgentStatus, SwarmResult, WorkUnit};
+
+/// Set by scripts/deploy.sh and the release workflow; None in a plain cargo build.
+const BUILD: Option<&str> = option_env!("GAVIERO_BUILD");
 
 impl std::fmt::Display for OutputFormat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2830,6 +2834,17 @@ fn render_history_turn_summary(turn: &gaviero_core::history::TurnRecords) -> Str
         s.conv_title.as_deref().unwrap_or("(untitled)"),
         s.conv_id.as_deref().unwrap_or("?"),
     );
+    // Left out for turns recorded before these fields existed.
+    if let Some(resolved) = &s.model_resolved {
+        let reported = match &s.model_reported {
+            Some(reported) => format!(" · reported {reported}"),
+            None => String::new(),
+        };
+        let _ = writeln!(out, "  model   {resolved}{reported}");
+    }
+    if let Some(harness) = &s.harness {
+        let _ = writeln!(out, "  harness {}", harness.describe());
+    }
     let _ = writeln!(
         out,
         "  prompt  {} B · ~{} tok · {}",
@@ -4447,6 +4462,7 @@ fn start_live_run(
         .flatten()
         .map(|found| found.workspace_file.unwrap_or(found.marker_root));
     run.root = Some(root);
+    run.harness = Some(HarnessStamp::collect(BUILD, run_root, &[]));
     Some(LiveRunHandle::start(store, run))
 }
 
@@ -4882,6 +4898,8 @@ mod tests {
                     input_tokens_est: None,
                     estimator: None,
                     after_reset: false,
+                    model_resolved: None,
+                    harness: None,
                 },
                 false,
             );

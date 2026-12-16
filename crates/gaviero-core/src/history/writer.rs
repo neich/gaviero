@@ -2,8 +2,8 @@
 //!
 //! One `HistoryRecorder` exists per application instance (plan invariant
 //! 4: *no dual writers*). It owns the file, the open-turn table, the
-//! per-turn latches (assistant output, bootstrap measurement, exact usage,
-//! announced tool calls), and the deferred `turn_end` slot; every capture
+//! per-turn latches (assistant output, bootstrap measurement, reported model,
+//! exact usage, announced tool calls), and the deferred `turn_end` slot; every capture
 //! point goes through it.
 //!
 //! Invariants this type has to keep (from the plan):
@@ -63,6 +63,8 @@ struct OpenTurn {
     pending_tools: VecDeque<(String, u32)>,
     assistant: AssistantOutput,
     bootstrap_tokens_est: Option<usize>,
+    /// The model the provider named for this turn.
+    model_reported: Option<String>,
 }
 
 impl OpenTurn {
@@ -75,6 +77,7 @@ impl OpenTurn {
             pending_tools: VecDeque::new(),
             assistant: AssistantOutput::default(),
             bootstrap_tokens_est: None,
+            model_reported: None,
         }
     }
 
@@ -308,6 +311,17 @@ impl HistoryRecorder {
         }
     }
 
+    /// Latch the model the provider says it runs the turn on, for the turn's
+    /// `turn_end`. The last one named wins; an empty name is ignored.
+    pub fn note_model_reported(&self, turn_id: &str, model: &str) {
+        if model.trim().is_empty() {
+            return;
+        }
+        if let Some(turn) = self.lock().open.get_mut(turn_id) {
+            turn.model_reported = Some(model.to_string());
+        }
+    }
+
     /// Latch the exact provider usage for a turn. If the turn's end was
     /// already deferred waiting for it, the `turn_end` line is written now,
     /// carrying the usage — this is what makes a usage-after-end order safe.
@@ -337,9 +351,9 @@ impl HistoryRecorder {
     /// Close a turn with its `turn_end` line. Returns false when the turn is
     /// not open (never begun, or already ended) and writes nothing.
     ///
-    /// Fills the assistant output, its estimate, and the bootstrap
-    /// measurement from what was latched, unless `end` already carries
-    /// them. Tool calls that started but never completed are written first,
+    /// Fills the assistant output, its estimate, the bootstrap measurement
+    /// and the reported model from what was latched, unless `end` already
+    /// carries them. Tool calls that started but never completed are written first,
     /// as `summary_only` records in their reserved slots.
     ///
     /// When the turn expects usage and none has arrived — and the turn was
@@ -363,6 +377,9 @@ impl HistoryRecorder {
             }
             if end.bootstrap_tokens_est.is_none() {
                 end.bootstrap_tokens_est = turn.bootstrap_tokens_est;
+            }
+            if end.model_reported.is_none() {
+                end.model_reported = turn.model_reported.take();
             }
             let orphans: Vec<(String, u32)> = turn.pending_tools.drain(..).collect();
             let seq = turn.last_seq + 1;
@@ -779,6 +796,8 @@ mod tests {
             input_tokens_est: None,
             estimator: None,
             after_reset: false,
+            model_resolved: None,
+            harness: None,
         }
     }
 
@@ -998,6 +1017,37 @@ mod tests {
         assert_eq!(ends[0].bootstrap_tokens_est, Some(11_240));
         assert_eq!(ends[0].proposal_count, 2);
         assert!(!ends[0].assistant_truncated);
+    }
+
+    #[test]
+    fn the_reported_model_lands_on_the_turn_end() {
+        let (_dir, r) = rec();
+        r.begin_turn("c1", "c1-1", start("a"), false);
+        r.note_model_reported("c1-1", "claude-opus-5");
+        r.note_model_reported("c1-1", "claude-opus-5-5");
+        r.note_model_reported("c1-1", "");
+        r.note_model_reported("no-such-turn", "other");
+        r.end_turn("c1-1", end());
+        r.begin_turn("c1", "c1-2", start("b"), false);
+        r.end_turn("c1-2", end());
+
+        let ends = turn_ends(&r);
+        assert_eq!(ends[0].model_reported.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(ends[1].model_reported, None, "each turn names its own");
+    }
+
+    #[test]
+    fn a_deferred_end_keeps_the_reported_model() {
+        let (_dir, r) = rec();
+        r.begin_turn("c1", "c1-1", start("a"), true);
+        r.note_model_reported("c1-1", "claude-opus-5-5");
+        assert!(r.end_turn("c1-1", end()));
+        assert!(turn_ends(&r).is_empty(), "waits for its usage");
+        r.note_usage("c1-1", usage(7));
+
+        let ends = turn_ends(&r);
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends[0].model_reported.as_deref(), Some("claude-opus-5-5"));
     }
 
     #[test]

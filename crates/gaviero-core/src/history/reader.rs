@@ -81,7 +81,14 @@ pub struct TurnSummary {
     pub attributed: bool,
     pub started_at: Option<String>,
     pub provider: Option<String>,
+    /// The model as requested (`turn_start.model`).
     pub model: Option<String>,
+    /// The concrete spec sent; `None` on turns from older builds.
+    pub model_resolved: Option<String>,
+    /// What the provider said it ran; `None` when it did not say.
+    pub model_reported: Option<String>,
+    /// The gaviero behind the turn; `None` on turns from older builds.
+    pub harness: Option<crate::harness::HarnessStamp>,
     pub prompt_preview: String,
     pub prompt_bytes: usize,
     pub tool_count: usize,
@@ -224,6 +231,9 @@ fn empty_summary(record: &HistoryRecord, turn_id: Option<String>, attributed: bo
         started_at: Some(record.ts.clone()),
         provider: None,
         model: None,
+        model_resolved: None,
+        model_reported: None,
+        harness: None,
         prompt_preview: String::new(),
         prompt_bytes: 0,
         tool_count: 0,
@@ -251,6 +261,8 @@ fn apply_to_summary(summary: &mut TurnSummary, record: &HistoryRecord) {
             summary.conv_title = s.conv_title.clone();
             summary.provider = Some(s.provider.clone());
             summary.model = Some(s.model.clone());
+            summary.model_resolved = s.model_resolved.clone();
+            summary.harness = s.harness.clone();
             summary.prompt_preview = preview(&s.prompt);
             summary.prompt_bytes = s.prompt_bytes;
             summary.in_tokens_est = s.input_tokens_est.unwrap_or(0);
@@ -283,6 +295,7 @@ fn apply_to_summary(summary: &mut TurnSummary, record: &HistoryRecord) {
             summary.out_tokens_est = e.output_tokens_est;
             summary.bootstrap_tokens_est = e.bootstrap_tokens_est;
             summary.exact_usage = e.usage;
+            summary.model_reported = e.model_reported.clone();
             summary.status = if e.cancelled {
                 TurnStatus::Cancelled
             } else if e.error.is_some() {
@@ -342,6 +355,8 @@ mod tests {
             input_tokens_est: Some(3),
             estimator: Some(Estimator::WordsX13),
             after_reset: false,
+            model_resolved: None,
+            harness: None,
         })
     }
 
@@ -399,6 +414,40 @@ mod tests {
         // Prompt in / assistant out; tool numbers stay in their own fields.
         assert_eq!(s.est_pair(), (3, 5));
         assert_eq!((s.tool_in_tokens_est, s.tool_out_tokens_est), (7, 11));
+    }
+
+    #[test]
+    fn the_summary_carries_model_and_harness() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("turns.ndjson");
+        let stamp = crate::harness::HarnessStamp {
+            build: "f7ae50a2".into(),
+            editor_prompt: "0123456789ab".into(),
+            instructions: None,
+        };
+        let HistoryKind::TurnStart(mut begin) = start() else {
+            unreachable!("start() is a turn start");
+        };
+        begin.model_resolved = Some("claude:claude-sonnet-5".into());
+        begin.harness = Some(stamp.clone());
+        let mut finish = TurnEnd::new(false, None, 0);
+        finish.model_reported = Some("claude-sonnet-5".into());
+        let body = [
+            line("c1", "c1-1", 0, HistoryKind::TurnStart(begin)),
+            line("c1", "c1-1", 1, HistoryKind::TurnEnd(finish)),
+            line("c1", "c1-2", 0, start()),
+        ]
+        .join("\n");
+        std::fs::write(&path, format!("{body}\n")).unwrap();
+
+        let turns = group_turns(read_records(&path, false).records);
+        let s = &turns[0].summary;
+        assert_eq!(s.model.as_deref(), Some("claude:sonnet"));
+        assert_eq!(s.model_resolved.as_deref(), Some("claude:claude-sonnet-5"));
+        assert_eq!(s.model_reported.as_deref(), Some("claude-sonnet-5"));
+        assert_eq!(s.harness.as_ref(), Some(&stamp));
+        let older = &turns[1].summary;
+        assert!(older.model_resolved.is_none() && older.harness.is_none());
     }
 
     #[test]
@@ -528,6 +577,8 @@ mod tests {
             input_tokens_est: None,
             estimator: None,
             after_reset: false,
+            model_resolved: None,
+            harness: None,
         };
         r.begin_turn("c1", "c1-1", start("first"), false);
         r.begin_turn("c1", "c1-2", start("second"), false);

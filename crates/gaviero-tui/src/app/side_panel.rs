@@ -2499,6 +2499,22 @@ pub(crate) fn dispatch_prompt_core(
         &runtime,
     );
 
+    // In workspace mode (multi-folder), every sibling folder is forwarded to
+    // the agent CLI as a `--add-dir`. The primary cwd is `root`; siblings are
+    // every other folder. Empty in single-folder mode.
+    let additional_roots: Vec<std::path::PathBuf> = {
+        let folders = app.workspace.folders();
+        if folders.len() <= 1 {
+            Vec::new()
+        } else {
+            folders
+                .iter()
+                .map(|f| f.path.clone())
+                .filter(|p| p != &root)
+                .collect()
+        }
+    };
+
     // History: this is the only place that holds the verbatim prompt before
     // the agent is spawned. Every later capture point for this turn runs
     // inside the turn's own task, in order — the provider's usage lands
@@ -2517,6 +2533,12 @@ pub(crate) fn dispatch_prompt_core(
             input_tokens_est: None,
             estimator: None,
             after_reset: app.chat_state.conversations[conv_idx].take_reset_mark(),
+            model_resolved: Some(gaviero_core::harness::resolve_model_spec(&model)),
+            harness: Some(gaviero_core::harness::HarnessStamp::collect(
+                crate::BUILD,
+                &root,
+                &additional_roots,
+            )),
         },
         false,
     );
@@ -2805,21 +2827,6 @@ pub(crate) fn dispatch_prompt_core(
         .bootstrap_tier_override
         .clone();
     let graph_services = app.graph_services.clone();
-    // In workspace mode (multi-folder), every sibling folder is forwarded to
-    // the agent CLI as a `--add-dir`. The primary cwd is `root`; siblings are
-    // every other folder. Empty in single-folder mode.
-    let additional_roots: Vec<std::path::PathBuf> = {
-        let folders = app.workspace.folders();
-        if folders.len() <= 1 {
-            Vec::new()
-        } else {
-            folders
-                .iter()
-                .map(|f| f.path.clone())
-                .filter(|p| p != &root)
-                .collect()
-        }
-    };
     // Planner scope root: focused folder (active buffer's folder) takes
     // precedence over the workspace-wide graph root, so first-turn graph
     // and memory blocks narrow to the folder the user is actually editing.

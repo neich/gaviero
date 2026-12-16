@@ -230,7 +230,12 @@ pub const SCHEMA_VERSION: u8 = 1;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TurnStart {
     pub provider: String,
+    /// The model as requested, e.g. `claude:opus`.
     pub model: String,
+    /// The concrete `provider:model` sent for it, e.g.
+    /// `claude:claude-opus-5-5`. Missing on lines from older builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_resolved: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conv_title: Option<String>,
     pub workspace_root: String,
@@ -250,6 +255,10 @@ pub struct TurnStart {
     /// trace of one in the log.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub after_reset: bool,
+    /// The gaviero build, editor prompt and GAVIERO.md files behind the
+    /// turn. Missing on lines from older builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<crate::harness::HarnessStamp>,
 }
 
 /// One tool call: arguments and result, or an explicit summary-only marker.
@@ -353,12 +362,17 @@ pub struct TurnEnd {
     /// `"provider"` when `usage` came from the provider, never a heuristic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_source: Option<String>,
+    /// The model the provider said it ran the turn on, as it wrote it.
+    /// Only Claude and Cursor say so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_reported: Option<String>,
 }
 
 impl TurnEnd {
     /// A turn end carrying only what the dispatching task knows. The
-    /// recorder fills the assistant output, its estimate, and the bootstrap
-    /// measurement from what it latched during the turn.
+    /// recorder fills the assistant output, its estimate, the bootstrap
+    /// measurement, and the reported model from what it latched during the
+    /// turn.
     pub fn new(cancelled: bool, error: Option<String>, proposal_count: usize) -> Self {
         Self {
             cancelled,
@@ -372,6 +386,7 @@ impl TurnEnd {
             bootstrap_tokens_est: None,
             usage: None,
             usage_source: None,
+            model_reported: None,
         }
     }
 
@@ -408,6 +423,8 @@ mod tests {
                 input_tokens_est: Some(3),
                 estimator: Some(Estimator::WordsX13),
                 after_reset: false,
+                model_resolved: None,
+                harness: None,
             }),
         };
         let line = serde_json::to_string(&rec).unwrap();
@@ -431,6 +448,8 @@ mod tests {
             input_tokens_est: None,
             estimator: None,
             after_reset: true,
+            model_resolved: None,
+            harness: None,
         };
         let rec = |start: TurnStart| HistoryRecord {
             v: SCHEMA_VERSION,
@@ -455,6 +474,34 @@ mod tests {
             panic!("not a turn start");
         };
         assert!(!parsed.after_reset);
+    }
+
+    #[test]
+    fn a_line_without_the_harness_fields_still_parses() {
+        let old_start = r#"{"v":1,"ts":"2026-12-16T10:00:00.000Z","conv_id":"c","turn_id":"c-1",
+            "seq":0,"kind":"turn_start","provider":"claude","model":"claude:opus",
+            "conv_title":"t","workspace_root":"/w","prompt":"p","prompt_bytes":1,
+            "prompt_truncated":false,"input_tokens_est":2,"estimator":"words_x13"}"#;
+        let rec: HistoryRecord = serde_json::from_str(old_start).unwrap();
+        let HistoryKind::TurnStart(start) = &rec.payload else {
+            panic!("not a turn start");
+        };
+        assert_eq!(start.model, "claude:opus");
+        assert_eq!((&start.model_resolved, &start.harness), (&None, &None));
+        let again = serde_json::to_string(&rec).unwrap();
+        assert!(!again.contains("model_resolved") && !again.contains("harness"), "{again}");
+
+        let old_end = r#"{"v":1,"ts":"2026-12-16T10:00:09.000Z","conv_id":"c","turn_id":"c-1",
+            "seq":1,"kind":"turn_end","cancelled":false,"proposal_count":0,"assistant_bytes":2,
+            "assistant_truncated":false,"assistant_excerpt":"ok","output_tokens_est":2,
+            "estimator":"words_x13","usage":{"input_tokens":5,"cache_creation_input_tokens":0,
+            "cache_read_input_tokens":0,"output_tokens":1},"usage_source":"provider"}"#;
+        let rec: HistoryRecord = serde_json::from_str(old_end).unwrap();
+        let HistoryKind::TurnEnd(end) = &rec.payload else {
+            panic!("not a turn end");
+        };
+        assert_eq!(end.model_reported, None);
+        assert!(!serde_json::to_string(&rec).unwrap().contains("model_reported"));
     }
 
     #[test]
@@ -523,6 +570,7 @@ mod tests {
             bootstrap_tokens_est: None,
             usage: None,
             usage_source: None,
+            model_reported: None,
         };
         let end = end.with_usage(Some(ProviderUsage::default()));
         assert_eq!(end.usage_source.as_deref(), Some("provider"));

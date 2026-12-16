@@ -131,6 +131,10 @@ impl AcpObserver for TuiAcpObserver {
         });
     }
 
+    fn on_model_reported(&self, model: &str) {
+        self.history.note_model_reported(&self.turn_id, model);
+    }
+
     fn on_context_compacted(
         &self,
         trigger: &str,
@@ -373,6 +377,8 @@ mod tests {
             input_tokens_est: None,
             estimator: None,
             after_reset: false,
+            model_resolved: None,
+            harness: None,
         }
     }
 
@@ -515,6 +521,29 @@ mod tests {
             }
         );
         assert_eq!(turns[0].summary.out_tokens_est, 1);
+    }
+
+    #[test]
+    fn the_reported_model_is_written_with_the_turn() {
+        let (_dir, history) = recorder();
+        history.begin_turn("c1", "c1-1", start(), false);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let observer = TuiAcpObserver {
+            tx,
+            conv_id: "c1".into(),
+            turn_id: "c1-1".into(),
+            history: history.clone(),
+            claims: None,
+        };
+        observer.on_model_reported("claude-opus-5-5");
+        history.end_turn("c1-1", gaviero_core::history::TurnEnd::new(false, None, 0));
+
+        let turn = gaviero_core::history::read_turn(history.path(), "c1-1", false)
+            .expect("the turn was recorded");
+        assert_eq!(
+            turn.summary.model_reported.as_deref(),
+            Some("claude-opus-5-5")
+        );
     }
 
     // ── dsh's MCP ask-user channel ───────────────────────────────────

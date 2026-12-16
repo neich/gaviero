@@ -278,6 +278,9 @@ fn a_run_is_published_for_the_phone() {
     assert_eq!(run["phase"], "completed", "{run}");
     assert_eq!(run["agents"][0]["id"], "writer", "{run}");
     assert_eq!(run["agents"][0]["status"], "completed", "{run}");
+    // Which gaviero ran it.
+    assert!(run["harness"]["build"].is_string(), "{run}");
+    assert!(run["agents"][0]["model_resolved"].is_string(), "{run}");
     let output = std::fs::read_to_string(records[0].join("agents/writer.json")).unwrap();
     assert!(output.contains("Running"), "{output}");
 }

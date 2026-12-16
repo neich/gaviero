@@ -28,6 +28,8 @@ fn start(prompt: &str) -> TurnStart {
         input_tokens_est: None,
         estimator: None,
         after_reset: false,
+        model_resolved: None,
+        harness: None,
     }
 }
 
@@ -108,6 +110,40 @@ fn summary_lists_turns_with_labelled_numbers() {
     // exact prefix = 5 + 340 + 12,000
     assert!(out.contains("exact 12,345 in / 1,204 out"), "{out}");
     assert!(out.contains("~ = estimate"), "{out}");
+}
+
+#[test]
+fn summary_shows_the_model_sent_and_the_harness() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let r = HistoryRecorder::for_workspace(tmp.path());
+    let mut begin = start("which model is this");
+    begin.model = "claude:opus".into();
+    begin.model_resolved = Some("claude:claude-opus-5-5".into());
+    begin.harness = Some(gaviero_core::harness::HarnessStamp {
+        build: "f7ae50a2-dirty".into(),
+        editor_prompt: "0123456789ab".into(),
+        instructions: None,
+    });
+    r.begin_turn("c1", "c1-100", begin, false);
+    r.note_model_reported("c1-100", "claude-opus-5-5");
+    r.end_turn("c1-100", TurnEnd::new(false, None, 0));
+
+    let out = stdout_of(&run(tmp.path(), &[]));
+    assert!(
+        out.contains("  model   claude:claude-opus-5-5 · reported claude-opus-5-5\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "  harness build f7ae50a2-dirty · editor prompt 0123456789ab · no GAVIERO.md\n"
+        ),
+        "{out}"
+    );
+
+    // A turn from an older build renders as before.
+    let older = fixture();
+    let out = stdout_of(&run(older.path(), &[]));
+    assert!(!out.contains("  model   ") && !out.contains("  harness "), "{out}");
 }
 
 #[test]

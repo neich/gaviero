@@ -670,7 +670,11 @@ impl CursorSession {
         result_seen: &mut bool,
     ) -> bool {
         match event {
-            CursorEvent::SystemInit { session_id, .. } => {
+            CursorEvent::SystemInit { session_id, model } => {
+                // Passed on as it is: Cursor may give a display name (`Auto`).
+                if !model.is_empty() {
+                    self.observer.on_model_reported(&model);
+                }
                 if !session_id.is_empty() {
                     self.observer.on_cursor_session_started(&session_id);
                     *session_id_captured = Some(session_id);
@@ -889,23 +893,10 @@ impl AgentSession for CursorSession {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn completed_write_tool_reports_files_written() {
-        use crate::observer::test_support::FilesWrittenRecorder;
+    /// Feed raw Cursor stream lines to a session that reports to `observer`.
+    async fn dispatch_lines(observer: Box<dyn AcpObserver>, root: &Path, lines: &[&str]) {
         use crate::swarm::backend::cursor::parse_cursor_event;
-        use crate::write_claims::FileWrite;
 
-        struct Fwd(Arc<FilesWrittenRecorder>);
-        impl AcpObserver for Fwd {
-            fn on_stream_chunk(&self, _: &str) {}
-            fn on_tool_call_started(&self, _: &str) {}
-            fn on_streaming_status(&self, _: &str) {}
-            fn on_message_complete(&self, _: &str, _: &str) {}
-            fn on_proposal_deferred(&self, _: &Path, _: Option<&str>, _: &str) {}
-            fn on_files_written(&self, writes: &[FileWrite]) {
-                self.0.on_files_written(writes);
-            }
-        }
         struct NoGate;
         impl crate::observer::WriteGateObserver for NoGate {
             fn on_proposal_created(&self, _: &crate::types::WriteProposal) {}
@@ -913,17 +904,15 @@ mod tests {
             fn on_proposal_finalized(&self, _: &str) {}
         }
 
-        let dir = tempfile::tempdir().unwrap();
-        let recorder = Arc::new(FilesWrittenRecorder::default());
         let mut session = CursorSession::new(SessionConstruction {
             write_gate: Arc::new(Mutex::new(WriteGatePipeline::new(
                 crate::write_gate::WriteMode::Interactive,
                 Box::new(NoGate),
             ))),
-            observer: Box::new(Fwd(recorder.clone())),
+            observer,
             model: "cursor:auto".into(),
             ollama_base_url: None,
-            workspace_root: dir.path().to_path_buf(),
+            workspace_root: root.to_path_buf(),
             additional_roots: vec![],
             agent_id: "t".into(),
             conv_id: None,
@@ -948,12 +937,7 @@ mod tests {
         let mut session_id = None;
         let mut pending_bg = Vec::new();
         let mut result_seen = false;
-        for line in [
-            r#"{"type":"tool_call","subtype":"started","call_id":"c1","tool_call":{"writeToolCall":{"args":{"path":"w.txt","fileText":"hi"}}}}"#,
-            r#"{"type":"tool_call","subtype":"started","call_id":"c2","tool_call":{"readToolCall":{"args":{"path":"r.txt"}}}}"#,
-            r#"{"type":"tool_call","subtype":"completed","call_id":"c2","tool_call":{"readToolCall":{"result":{}}}}"#,
-            r#"{"type":"tool_call","subtype":"completed","call_id":"c1","tool_call":{"writeToolCall":{"result":{}}}}"#,
-        ] {
+        for line in lines {
             let event = parse_cursor_event(line).unwrap();
             session
                 .dispatch_event(
@@ -970,10 +954,72 @@ mod tests {
                 )
                 .await;
         }
+    }
+
+    #[tokio::test]
+    async fn completed_write_tool_reports_files_written() {
+        use crate::observer::test_support::FilesWrittenRecorder;
+        use crate::write_claims::FileWrite;
+
+        struct Fwd(Arc<FilesWrittenRecorder>);
+        impl AcpObserver for Fwd {
+            fn on_stream_chunk(&self, _: &str) {}
+            fn on_tool_call_started(&self, _: &str) {}
+            fn on_streaming_status(&self, _: &str) {}
+            fn on_message_complete(&self, _: &str, _: &str) {}
+            fn on_proposal_deferred(&self, _: &Path, _: Option<&str>, _: &str) {}
+            fn on_files_written(&self, writes: &[FileWrite]) {
+                self.0.on_files_written(writes);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Arc::new(FilesWrittenRecorder::default());
+        dispatch_lines(
+            Box::new(Fwd(recorder.clone())),
+            dir.path(),
+            &[
+                r#"{"type":"tool_call","subtype":"started","call_id":"c1","tool_call":{"writeToolCall":{"args":{"path":"w.txt","fileText":"hi"}}}}"#,
+                r#"{"type":"tool_call","subtype":"started","call_id":"c2","tool_call":{"readToolCall":{"args":{"path":"r.txt"}}}}"#,
+                r#"{"type":"tool_call","subtype":"completed","call_id":"c2","tool_call":{"readToolCall":{"result":{}}}}"#,
+                r#"{"type":"tool_call","subtype":"completed","call_id":"c1","tool_call":{"writeToolCall":{"result":{}}}}"#,
+            ],
+        )
+        .await;
         assert_eq!(
             recorder.writes(),
             vec![FileWrite::unknown(dir.path().join("w.txt"))]
         );
+    }
+
+    #[tokio::test]
+    async fn the_init_event_reports_its_model() {
+        #[derive(Clone, Default)]
+        struct Models(Arc<std::sync::Mutex<Vec<String>>>);
+        impl AcpObserver for Models {
+            fn on_stream_chunk(&self, _: &str) {}
+            fn on_tool_call_started(&self, _: &str) {}
+            fn on_streaming_status(&self, _: &str) {}
+            fn on_message_complete(&self, _: &str, _: &str) {}
+            fn on_proposal_deferred(&self, _: &Path, _: Option<&str>, _: &str) {}
+            fn on_model_reported(&self, model: &str) {
+                self.0.lock().unwrap().push(model.to_string());
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let models = Models::default();
+        dispatch_lines(
+            Box::new(models.clone()),
+            dir.path(),
+            &[
+                r#"{"type":"system","subtype":"init","session_id":"s1","model":"Auto"}"#,
+                // An init without a model reports nothing.
+                r#"{"type":"system","subtype":"init","session_id":"s1"}"#,
+            ],
+        )
+        .await;
+        assert_eq!(*models.0.lock().unwrap(), ["Auto"]);
     }
 
     #[test]
