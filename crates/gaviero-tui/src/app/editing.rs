@@ -4555,7 +4555,7 @@ mod tests {
 
     fn press_link_back(app: &mut App) {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Char(','), KeyModifiers::ALT)));
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::ALT)));
         render_app(app);
     }
 
