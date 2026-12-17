@@ -15,6 +15,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::acp::protocol::StreamEvent;
 use crate::acp::session::{AcpSession, AgentOptions};
 use crate::acp::turn::{BG_WAKE_GRACE, TurnCompletion, TurnProgress};
+use crate::agent_guard::write_rail::WriteRail;
 use crate::write_claims::FileWrite;
 
 use super::shared::request_prompt;
@@ -82,6 +83,13 @@ impl AgentBackend for ClaudeCodeBackend {
                 &request.workspace_root,
                 &request.additional_roots,
             ),
+            // Nobody answers a question during a run.
+            write_rail: WriteRail::resolve(
+                &request.workspace_root,
+                &request.additional_roots,
+                false,
+            )
+            .map(Box::new),
             ..AgentOptions::default()
         };
 

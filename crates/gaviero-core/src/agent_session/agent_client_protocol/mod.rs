@@ -46,6 +46,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::acp::client::propose_write;
 use crate::acp::session::AgentOptions;
+use crate::agent_guard::write_rail::WriteRail;
 use crate::agent_session::reconcile::{DirectWrite, read_text_capped, reconcile_direct_writes};
 use crate::context_planner::compaction::CompactionPolicy;
 use crate::context_planner::types::McpCapabilities;
@@ -71,7 +72,7 @@ use dsh::{DshLaunchSpec, mcp_servers_for_session, registers_gaviero};
 /// call stays pending and the turn ends), the MCP tool does.
 const AGY_ASK_STEERING: &str = "To ask the user a question, call the MCP tool \
      `mcp_gaviero_ask_user_question`; never use the built-in `ask_question` tool.";
-use permission::{PermissionPlan, ToolCallLog, plan_permission};
+use permission::{PermissionPlan, ToolCallLog, plan_outside_write, plan_permission};
 use rpc::{IncomingRequest, JsonRpcChild, JsonRpcHandle};
 
 pub struct AcpClientSession {
@@ -381,7 +382,13 @@ impl AcpClientSession {
             }
         }
         let spec = AgyLaunchSpec::from_workspace_root(&self.workspace_root, &self.extra);
-        let cmd = spec.build_command(&self.workspace_root, &self.options.session_read_folders)?;
+        // agy's hooks cannot ask, so a write elsewhere is refused.
+        let writes = WriteRail::resolve(&self.workspace_root, &self.additional_roots, false);
+        let cmd = spec.build_command(
+            &self.workspace_root,
+            &self.options.session_read_folders,
+            writes,
+        )?;
         let rpc = JsonRpcChild::spawn(cmd).await.with_context(|| {
             format!(
                 "spawning agy ACP agent `{}` (install the Antigravity CLI and sign in with `agy`, or set providers.agy.command)",
@@ -1381,6 +1388,7 @@ async fn handle_incoming(
     file_scope: &FileScope,
     auto_approve: bool,
     tool_surface: &AgentToolSurface,
+    writes: Option<&WriteRail>,
     tool_calls: &ToolCallLog,
     gate_written: &mut HashSet<PathBuf>,
     agent_label: &str,
@@ -1452,6 +1460,12 @@ async fn handle_incoming(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let abs = resolve_acp_path(session_cwd, workspace_root, raw);
+            if let Some(reason) = writes.and_then(|w| w.path_refusal(&abs, session_cwd)) {
+                let _ = handle
+                    .respond_error(req.id, -32000, format!("write refused: {reason}"))
+                    .await;
+                return;
+            }
             let rel = rel_to_workspace(workspace_root, &abs);
             let enforcer = ScopeEnforcer::new(file_scope.clone());
             if let Err(e) = enforcer.check_write(&rel) {
@@ -1512,14 +1526,20 @@ async fn handle_incoming(
             // Shell escalations follow the workspace tool policy, like Codex
             // command approvals; only what the policy leaves open reaches the
             // user (see `permission.rs`).
-            let allowed = match plan_permission(
-                &req.params,
-                tool_calls,
-                tool_surface,
-                auto_approve,
-                session_cwd,
-                agent_label,
-            ) {
+            let outside = writes.and_then(|writes| {
+                plan_outside_write(&req.params, tool_calls, tool_surface, writes, session_cwd)
+            });
+            let plan = outside.unwrap_or_else(|| {
+                plan_permission(
+                    &req.params,
+                    tool_calls,
+                    tool_surface,
+                    auto_approve,
+                    session_cwd,
+                    agent_label,
+                )
+            });
+            let allowed = match plan {
                 PermissionPlan::Allow => true,
                 PermissionPlan::Reject => {
                     tracing::debug!(params = %req.params, "dsh: permission rejected by tool policy");
@@ -1871,6 +1891,8 @@ impl AgentSession for AcpClientSession {
         let agent_id = self.agent_id.clone();
         let conv_id = self.conv_id.clone();
         let tool_surface = AgentToolSurface::from_agent_options(&self.options, &self.workspace_root);
+        let writes =
+            WriteRail::resolve(&self.workspace_root, &self.additional_roots, !auto_approve);
         let agent_label = self.agent.label();
         // Swarm: the reconcile leaves out files other writers provably wrote.
         let claims = self.options.claims.clone();
@@ -1921,6 +1943,7 @@ impl AgentSession for AcpClientSession {
                             &file_scope,
                             auto_approve,
                             &tool_surface,
+                            writes.as_ref(),
                             &tool_calls,
                             &mut live.gate_written,
                             agent_label,
@@ -1958,6 +1981,7 @@ impl AgentSession for AcpClientSession {
                     &file_scope,
                     auto_approve,
                     &tool_surface,
+                    writes.as_ref(),
                     &tool_calls,
                     &mut live.gate_written,
                     agent_label,

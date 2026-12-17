@@ -118,14 +118,14 @@ pub fn codex_thread_config(
         }
     }
     let read_only = super::read_only_folders(&policy, workspace_root, additional_roots);
-    // Scratch folders get the same sandbox access as the workspace roots
-    // under `:read-only`: readable; shell writes still ask, and file changes
-    // there are accepted by the session's allowed roots.
+    // Unlike the workspace, whose changes go through file-change approvals,
+    // the scratch folders are open to every sandboxed command.
     let scratch = super::scratch_folders(&policy, workspace_root, additional_roots);
-    for folder in read_only.iter().chain(scratch.iter()) {
+    let access = read_only.iter().map(|folder| (folder, "read"));
+    for (folder, access) in access.chain(scratch.iter().map(|folder| (folder, "write"))) {
         filesystem
             .entry(folder.to_string_lossy().replace('\\', "/"))
-            .or_insert(json!("read"));
+            .or_insert(json!(access));
     }
     // The settings file's own `.gaviero` outside the workspace folders: the
     // `:workspace_roots` floor globs do not reach it, so its existing state
@@ -151,6 +151,32 @@ pub fn codex_thread_config(
         config["windows"] = json!({ "sandbox": "mxc" });
     }
     config
+}
+
+/// The two `--config` values that make a sandboxed `codex exec` read-only
+/// except in `scratch`. They replace `--sandbox read-only`, which has no form
+/// with a writable folder; `--add-dir` grants nothing under either.
+///
+/// Probed on codex-cli 0.178.0 (2026-12-17) with a command that writes to the
+/// workspace, a scratch folder and two other folders: only the scratch folder
+/// could be written, also when the user's own config sets `sandbox_mode`.
+pub fn codex_exec_scratch_overrides(scratch: &[PathBuf]) -> [String; 2] {
+    let folders: Vec<String> = scratch
+        .iter()
+        .map(|folder| {
+            // A JSON string is also a TOML one.
+            let key = json!(folder.to_string_lossy().replace('\\', "/"));
+            format!("{key}=\"write\"")
+        })
+        .collect();
+    [
+        format!("default_permissions=\"{CODEX_PROFILE}\""),
+        format!(
+            "permissions.{CODEX_PROFILE}={{extends=\":read-only\",network={{enabled=false}},\
+             filesystem={{{}}}}}",
+            folders.join(",")
+        ),
+    ]
 }
 
 #[cfg(test)]
@@ -240,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_thread_config_grants_read_on_scratch_folders() {
+    fn codex_thread_config_grants_write_on_scratch_folders() {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
         let scratch = dir.path().join("scratch");
@@ -254,7 +280,23 @@ mod tests {
         let v = codex_thread_config(&ws, &[], &[], false);
         let fs = v["permissions"]["gaviero"]["filesystem"].as_object().unwrap();
         let key = scratch.to_string_lossy().replace('\\', "/");
-        assert_eq!(fs[key.as_str()], "read");
+        assert_eq!(fs[key.as_str()], "write");
+    }
+
+    #[test]
+    fn exec_overrides_are_toml_and_open_only_the_scratch_folders() {
+        let scratch = [PathBuf::from("/home/a.b/it's \"s\""), PathBuf::from("/scratch")];
+        let [profile, permissions] = codex_exec_scratch_overrides(&scratch);
+        assert_eq!(profile, r#"default_permissions="gaviero""#);
+        let parsed: toml::Value = toml::from_str(&permissions).unwrap();
+        let profile = &parsed["permissions"]["gaviero"];
+        assert_eq!(profile["extends"].as_str(), Some(":read-only"));
+        assert_eq!(profile["network"]["enabled"].as_bool(), Some(false));
+        let filesystem = profile["filesystem"].as_table().unwrap();
+        assert_eq!(filesystem.len(), 2);
+        for folder in scratch {
+            assert_eq!(filesystem[folder.to_str().unwrap()].as_str(), Some("write"));
+        }
     }
 
     #[test]

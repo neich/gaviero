@@ -1,12 +1,13 @@
 //! `Bash` tool — run a shell command confined to the workspace root (Unit 12).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::process::Command;
 
 use super::{Tool, ToolCtx, ToolOutcome};
+use crate::agent_guard::write_rail::{self, WriteRail};
 use crate::agent_session::tool_agent::policy::command_reads;
 
 pub struct BashTool;
@@ -48,32 +49,51 @@ impl Tool for BashTool {
             None => return ToolOutcome::error("Bash tool is not configured (missing observer)"),
         };
 
-        // The read rail applies to shell reads too: `cat .env` must not get
-        // around the Read tool's refusal just because `cat` is allowlisted.
-        let reads = {
+        // The read and write rails apply to the shell too: `cat .env` must not
+        // get around the Read tool's refusal just because `cat` is
+        // allowlisted, nor `cp a /tmp` around the Write tool's.
+        let checked = {
             let command = command.to_string();
             let root = ctx.workspace_root.clone();
+            let additional_roots = ctx.additional_roots.clone();
             let sensitive = ctx.sensitive.clone();
-            // It may list folders on disk.
-            tokio::task::spawn_blocking(move || command_reads(&command, &root, &sensitive, &root))
-                .await
+            let ask = !ctx.auto_approve;
+            // They may list folders on disk.
+            tokio::task::spawn_blocking(move || {
+                let reads = command_reads(&command, &root, &sensitive, &root);
+                let writes = WriteRail::from_policy(&sensitive, &root, &additional_roots, ask);
+                let outside = writes.as_ref().and_then(|w| w.command_refusal(&command, &root));
+                let temp_env = writes.map(|w| w.temp_env()).unwrap_or_default();
+                (reads, outside, temp_env)
+            })
+            .await
         };
-        let reads = match reads {
-            Ok(reads) => reads,
+        let (reads, outside, temp_env) = match checked {
+            Ok(checked) => checked,
             Err(e) => return ToolOutcome::error(format!("Blocked: could not check it: {e}")),
         };
         if let Some(reason) = reads.refusal {
             return ToolOutcome::error(format!("Blocked: {reason}"));
         }
 
+        let mut approved = ctx.auto_approve;
+        if let Some(reason) = outside
+            && ctx.policy.deny_reason(command).is_none()
+        {
+            if ctx.auto_approve {
+                return ToolOutcome::error(format!("Blocked: {reason}"));
+            }
+            let input = json!({ "command": command });
+            if let Err(e) = write_rail::ask_user(observer, &reason, command, &input).await {
+                return ToolOutcome::error(e);
+            }
+            // The question named the whole command.
+            approved = true;
+        }
+
         if let Err(e) = ctx
             .policy
-            .gate_bash_with(
-                command,
-                ctx.auto_approve,
-                reads.unclear.is_none(),
-                observer,
-            )
+            .gate_bash_with(command, approved, reads.unclear.is_none(), observer)
             .await
         {
             return ToolOutcome::error(e);
@@ -82,6 +102,7 @@ impl Tool for BashTool {
         match run_command(
             command,
             &ctx.workspace_root,
+            &temp_env,
             ctx.policy.timeout,
             ctx.policy.output_cap,
         )
@@ -93,7 +114,8 @@ impl Tool for BashTool {
     }
 }
 
-/// Execute `command` via `bash -c` with `cwd` confined to `workspace_root`.
+/// Execute `command` via `bash -c` with `cwd` confined to `workspace_root`
+/// and `temp_env` ([`WriteRail::temp_env`]) in its environment.
 ///
 /// The tool's LLM-facing contract is POSIX semantics — on Windows this
 /// means Git Bash, and its absence is a hard error rather than a
@@ -101,12 +123,14 @@ impl Tool for BashTool {
 pub(crate) async fn run_command(
     command: &str,
     workspace_root: &Path,
+    temp_env: &[(&'static str, PathBuf)],
     timeout: Duration,
     output_cap: usize,
 ) -> Result<String, String> {
     let mut cmd = build_bash_command(command)?;
     let child = cmd
         .current_dir(workspace_root)
+        .envs(temp_env.iter().map(|(name, folder)| (name, folder)))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
@@ -266,6 +290,56 @@ mod tests {
             assert!(out.is_error, "{command}: {}", out.content);
             assert!(out.content.contains("Blocked: "), "{}", out.content);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn writes_outside_the_workspace_ask_or_are_blocked() {
+        let dir = tempdir().unwrap();
+        let (ws, scratch) = write_rail::tests::rail_layout(dir.path());
+        let run = async |command: &str, auto_approve: bool, allow: bool| {
+            let observer = Arc::new(ScriptingObserver {
+                allow,
+                prompted: std::sync::Mutex::new(vec![]),
+            });
+            let mut ctx = bash_ctx(&ws, auto_approve);
+            ctx.observer = Some(observer.clone());
+            ctx.policy.approved_tools = vec!["Bash".into()];
+            ctx.sensitive = crate::scope_enforcer::SensitivePolicy::resolve(&ws);
+            let out = BashTool.run(json!({ "command": command }), &ctx).await;
+            let prompted = observer.prompted.lock().unwrap().clone();
+            (out, prompted)
+        };
+        let outside = dir.path().join("other/a");
+
+        // `/autoapprove` answers no questions, so the agent is sent elsewhere.
+        let (out, prompted) = run("touch ../other/a", true, true).await;
+        assert!(out.is_error && out.content.contains("Blocked: "), "{}", out.content);
+        assert!(out.content.contains(&scratch.display().to_string()), "{}", out.content);
+        assert!(prompted.is_empty() && !outside.exists());
+
+        let (out, prompted) = run("touch ../other/a", false, false).await;
+        assert!(out.is_error && out.content.contains("did not allow"), "{}", out.content);
+        assert_eq!(prompted.len(), 1);
+        assert!(prompted[0].starts_with(write_rail::OUTSIDE_WRITE_TOOL_NAME), "{prompted:?}");
+        assert!(!outside.exists());
+
+        // Allowed: one question, although the shell itself would ask too.
+        let (out, prompted) = run("touch ../other/a", false, true).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(prompted.len(), 1);
+        assert!(outside.exists());
+
+        // The denylist still wins, without a question.
+        let (out, prompted) = run("sudo touch ../other/b", false, true).await;
+        assert!(out.is_error && prompted.is_empty(), "{}", out.content);
+
+        // Scratch is free, and temporary files land there.
+        let command = format!("touch {}/a && mktemp", scratch.display());
+        let (out, prompted) = run(&command, false, false).await;
+        assert!(!out.is_error && prompted.is_empty(), "{}", out.content);
+        let temp = scratch.join("tmp").display().to_string();
+        assert!(out.content.contains(&temp), "{}", out.content);
     }
 
     #[tokio::test]

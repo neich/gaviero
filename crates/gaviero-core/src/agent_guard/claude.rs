@@ -176,6 +176,24 @@ pub fn claude_session_settings(
     root
 }
 
+/// Add the hook that checks where edits and shell commands write
+/// ([`super::write_rail`]) to a [`claude_session_settings`] document. Claude
+/// has no rule for this: `Edit(...)` rules cannot name "everywhere else", and
+/// none of them covers Bash.
+pub fn with_write_hook(mut settings: Value, cli_binary: &str) -> Value {
+    settings["hooks"]["PreToolUse"] = json!([{
+        "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
+        "hooks": [{
+            "type": "command",
+            "command": cli_binary,
+            "args": ["--hook", "claude:pre-tool-use"],
+            "timeout": 30,
+            "onFailure": "block",
+        }],
+    }]);
+    settings
+}
+
 /// `agent.permissions.read.blockOutsideWorkspace` from the settings
 /// governing `root` ([`crate::workspace::LayeredSettings`]), like
 /// [`SensitivePolicy::resolve`]. Default `true`, and `true` whenever a

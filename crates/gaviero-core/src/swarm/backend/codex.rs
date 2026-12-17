@@ -53,6 +53,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::acp::protocol::find_next_file_block;
+use crate::agent_guard::write_rail::WriteRail;
 
 use super::shared::{build_enriched_prompt, default_editor_system_prompt};
 use super::{
@@ -123,6 +124,7 @@ impl AgentBackend for CodexBackend {
 
         let combined_prompt = format!("{system_prompt}\n\n{user_prompt}");
 
+        let writes = WriteRail::resolve(&request.workspace_root, &request.additional_roots, false);
         let mut cmd = crate::util::spawn::agent_command("codex");
         for arg in codex_exec_args(
             &self.model,
@@ -130,9 +132,11 @@ impl AgentBackend for CodexBackend {
             &request.extra,
             &request.additional_roots,
             &request.workspace_root,
+            writes.as_ref().map(WriteRail::scratch).unwrap_or_default(),
         ) {
             cmd.arg(arg);
         }
+        cmd.envs(writes.iter().flat_map(WriteRail::temp_env));
 
         // The prompt always goes through stdin (codex exec reads it there
         // when no positional argument is supplied). On argv it would be
@@ -289,6 +293,7 @@ fn codex_exec_args(
     extra: &[(String, String)],
     additional_roots: &[std::path::PathBuf],
     workspace_root: &std::path::Path,
+    scratch: &[std::path::PathBuf],
 ) -> Vec<String> {
     let mut args = vec![
         "exec".to_string(),
@@ -306,7 +311,8 @@ fn codex_exec_args(
     //
     // * **No MCP**: keep the locked-down defaults — `--sandbox read-only`
     //   plus `--config approval_policy=never` so shell tools and writes
-    //   never escape the worktree.
+    //   never escape the worktree. With scratch folders, a permission
+    //   profile takes the place of the flag: read-only except in those.
     //
     // * **Any MCP (stdio or remote)**: switch to
     //   `--dangerously-bypass-approvals-and-sandbox`. Probed against
@@ -341,8 +347,15 @@ fn codex_exec_args(
     } else {
         args.push("--config".to_string());
         args.push("approval_policy=never".to_string());
-        args.push("--sandbox".to_string());
-        args.push("read-only".to_string());
+        if scratch.is_empty() {
+            args.push("--sandbox".to_string());
+            args.push("read-only".to_string());
+        } else {
+            for pair in crate::agent_guard::codex::codex_exec_scratch_overrides(scratch) {
+                args.push("--config".to_string());
+                args.push(pair);
+            }
+        }
     }
 
     // Workspace-mode multi-folder: each sibling folder is added as a writable
@@ -835,7 +848,7 @@ mod tests {
 
     #[test]
     fn test_codex_exec_args_force_read_only_review_channel() {
-        let args = codex_exec_args("gpt-5.5", Some("high"), &[], &[], std::path::Path::new(""));
+        let args = codex_exec_args("gpt-5.5", Some("high"), &[], &[], std::path::Path::new(""), &[]);
         assert!(
             args.windows(2)
                 .any(|w| w == ["--config", "approval_policy=never"])
@@ -845,12 +858,25 @@ mod tests {
     }
 
     #[test]
+    fn test_codex_exec_args_open_the_scratch_folders_only() {
+        let scratch = [std::path::PathBuf::from("/scratch")];
+        let root = std::path::Path::new("");
+        let args = codex_exec_args("gpt-5.5", None, &[], &[], root, &scratch);
+        // Codex takes one or the other: the flag would undo the profile.
+        assert!(!args.iter().any(|a| a == "--sandbox"), "{args:?}");
+        for pair in crate::agent_guard::codex::codex_exec_scratch_overrides(&scratch) {
+            let expected = ["--config", pair.as_str()];
+            assert!(args.windows(2).any(|w| w == expected), "{pair} in {args:?}");
+        }
+    }
+
+    #[test]
     fn test_codex_exec_args_emits_add_dir_for_each_additional_root() {
         let extras = [
             std::path::PathBuf::from("/tmp/sibling-a"),
             std::path::PathBuf::from("/tmp/sibling-b"),
         ];
-        let args = codex_exec_args("gpt-5.5", None, &[], &extras, std::path::Path::new(""));
+        let args = codex_exec_args("gpt-5.5", None, &[], &extras, std::path::Path::new(""), &[]);
         let count = args.windows(2).filter(|w| w[0] == "--add-dir").count();
         assert_eq!(count, 2, "one --add-dir per additional root");
         assert!(
@@ -866,7 +892,7 @@ mod tests {
     #[test]
     fn test_codex_exec_args_skips_empty_additional_root() {
         let extras = [std::path::PathBuf::new()];
-        let args = codex_exec_args("gpt-5.5", None, &[], &extras, std::path::Path::new(""));
+        let args = codex_exec_args("gpt-5.5", None, &[], &extras, std::path::Path::new(""), &[]);
         assert!(!args.iter().any(|a| a == "--add-dir"));
     }
 
@@ -887,7 +913,7 @@ url = "https://example/mcp/"
 "#,
         )
         .unwrap();
-        let args = codex_exec_args("gpt-5.5", None, &[], &[], dir.path());
+        let args = codex_exec_args("gpt-5.5", None, &[], &[], dir.path(), &[]);
         // Each server table is replayed as `--config mcp_servers.X.Y=value` pairs.
         assert!(
             args.windows(2).any(|w| w[0] == "--config"
@@ -924,7 +950,7 @@ url = "https://example/mcp/"
              [projects.\"/wt\"]\ntrust_level = \"trusted\"\n",
         )
         .unwrap();
-        let args = codex_exec_args("gpt-5.5", None, &[], &[], dir.path());
+        let args = codex_exec_args("gpt-5.5", None, &[], &[], dir.path(), &[]);
         assert!(
             args.iter()
                 .any(|a| a == "--dangerously-bypass-approvals-and-sandbox"),
@@ -958,7 +984,7 @@ url = "https://example/mcp/"
              [projects.\"/wt\"]\ntrust_level = \"trusted\"\n",
         )
         .unwrap();
-        let args = codex_exec_args("gpt-5.5", None, &[], &[], dir.path());
+        let args = codex_exec_args("gpt-5.5", None, &[], &[], dir.path(), &[]);
         assert!(
             args.iter()
                 .any(|a| a == "--dangerously-bypass-approvals-and-sandbox"),
@@ -984,7 +1010,7 @@ url = "https://example/mcp/"
              [projects.\"/wt\"]\ntrust_level = \"untrusted\"\n",
         )
         .unwrap();
-        let args = codex_exec_args("gpt-5.5", None, &[], &[], dir.path());
+        let args = codex_exec_args("gpt-5.5", None, &[], &[], dir.path(), &[]);
         assert!(
             !args
                 .iter()
@@ -1002,7 +1028,7 @@ url = "https://example/mcp/"
     #[test]
     fn test_codex_exec_args_skips_mcp_overrides_when_config_missing() {
         let dir = tempfile::tempdir().unwrap();
-        let args = codex_exec_args("gpt-5.5", None, &[], &[], dir.path());
+        let args = codex_exec_args("gpt-5.5", None, &[], &[], dir.path(), &[]);
         // Only disables (user-level servers, if any) — nothing is declared.
         assert!(
             !args
@@ -1143,6 +1169,7 @@ url = "https://example/mcp/"
             &[],
             &[],
             std::path::Path::new(""),
+            &[],
         );
         assert!(
             args.windows(2)
@@ -1175,7 +1202,7 @@ url = "https://example/mcp/"
     fn test_codex_exec_args_request_json_event_stream() {
         // The observability contract depends on this flag: without it stdout
         // carries only the final message and all progress goes to stderr.
-        let args = codex_exec_args("gpt-5.5", None, &[], &[], std::path::Path::new(""));
+        let args = codex_exec_args("gpt-5.5", None, &[], &[], std::path::Path::new(""), &[]);
         assert!(
             args.iter().any(|a| a == "--json"),
             "missing --json in {args:?}"

@@ -287,7 +287,7 @@ impl CursorSession {
             cmd.arg(arg);
         }
         // Sets `HOOK_POLICY_ENV` too, resolved for the same root as the hooks.
-        set_cursor_process(&mut cmd, &self.workspace_root)?;
+        set_cursor_process(&mut cmd, &self.workspace_root, &self.additional_roots)?;
         cmd.arg(&argv_prompt)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

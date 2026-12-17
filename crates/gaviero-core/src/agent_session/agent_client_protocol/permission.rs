@@ -17,14 +17,19 @@
 //! denylist — so an operator who approved Bash for Claude and Codex is not
 //! prompted for dsh either. Everything else still asks, with a description
 //! that names the tool, every file an edit touches, and the sandbox request.
+//!
+//! Before all that comes [`plan_outside_write`]: a call that names a file
+//! outside the workspace and the scratch folders is never approved by a
+//! setting, only by the user.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
 use super::edits::edit_paths;
 use crate::acp::client::format_tool_summary;
+use crate::agent_guard::write_rail::{OUTSIDE_WRITE_TOOL_NAME, WriteRail};
 use crate::agent_session::tool_surface::{AgentToolSurface, CommandDecision};
 
 /// What the host does with one permission request.
@@ -120,6 +125,112 @@ fn approved_mcp_tool(name: &str, approved: &[String]) -> bool {
     })
 }
 
+/// The tool call a permission request is about. ACP lets the request carry it
+/// inline; dsh sends only its id, so each field falls back to the recorded
+/// `tool_call` update.
+struct RequestedCall<'a> {
+    /// agy names the tool (`run_command`, `mcp_<server>_<tool>`) and puts the
+    /// command text in `title`; dsh only sends a `title`. `""` when unknown.
+    name: &'a str,
+    kind: &'a Value,
+    locations: &'a Value,
+    raw_input: &'a Value,
+}
+
+impl<'a> RequestedCall<'a> {
+    fn new(params: &'a Value, log: &'a ToolCallLog) -> Self {
+        let inline = params.get("toolCall").unwrap_or(&Value::Null);
+        let recorded = inline
+            .get("toolCallId")
+            .and_then(|v| v.as_str())
+            .and_then(|id| log.get(id))
+            .unwrap_or(&Value::Null);
+        let field = |key: &str| {
+            inline
+                .get(key)
+                .filter(|v| !v.is_null())
+                .or_else(|| recorded.get(key))
+        };
+        Self {
+            name: field("name")
+                .or_else(|| field("title"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+            kind: field("kind").unwrap_or(&Value::Null),
+            locations: field("locations").unwrap_or(&Value::Null),
+            raw_input: field("rawInput").unwrap_or(&Value::Null),
+        }
+    }
+
+    /// The command text, when this is a call of a shell tool.
+    fn shell_command(&self) -> Option<&'a str> {
+        if !is_shell_tool(self.name) {
+            return None;
+        }
+        let command = self.raw_input.get("command");
+        command
+            .or_else(|| self.raw_input.get("CommandLine"))
+            .and_then(|v| v.as_str())
+    }
+
+    /// The folder a shell command runs in: `workdir` (dsh) or `Cwd` (agy),
+    /// else `session_cwd`.
+    fn shell_cwd(&self, session_cwd: &Path) -> PathBuf {
+        let own = self.raw_input.get("workdir");
+        own.or_else(|| self.raw_input.get("Cwd"))
+            .and_then(|v| v.as_str())
+            .map_or_else(|| session_cwd.to_path_buf(), |dir| session_cwd.join(dir))
+    }
+
+    /// Every file an edit tool call names ([`edit_paths`]).
+    fn edit_paths(&self) -> Vec<String> {
+        edit_paths(&json!({
+            "title": self.name,
+            "kind": self.kind,
+            "locations": self.locations,
+            "rawInput": self.raw_input,
+        }))
+    }
+}
+
+/// The decision for a request to write outside the workspace and the scratch
+/// folders, or `None` when the call names no such write: [`plan_permission`]
+/// decides then. Comes first, since an approved `Bash` or auto-approve must
+/// not let a command out of the folders an agent may write in: the user is
+/// asked, or, when nobody can answer, it is rejected. ACP has no field for a
+/// reason; the system prompt names the scratch folders.
+pub(super) fn plan_outside_write(
+    params: &Value,
+    log: &ToolCallLog,
+    surface: &AgentToolSurface,
+    writes: &WriteRail,
+    session_cwd: &Path,
+) -> Option<PermissionPlan> {
+    let call = RequestedCall::new(params, log);
+    let command = call.shell_command();
+    let (reason, subject, input) = if let Some(command) = command {
+        let reason = writes.command_refusal(command, &call.shell_cwd(session_cwd))?;
+        (reason, command.to_string(), json!({ "command": command }))
+    } else {
+        let reason = call
+            .edit_paths()
+            .iter()
+            .find_map(|path| writes.path_refusal(Path::new(path), session_cwd))?;
+        let files = edited_files(&call, session_cwd).join(", ");
+        (reason, format!("{}: {files}", call.name), call.raw_input.clone())
+    };
+    let denied = command.is_some_and(|c| surface.decide_command(c) == CommandDecision::Deny);
+    if denied || !writes.ask {
+        tracing::info!(target: "agent_guard", %reason, "write outside the workspace rejected");
+        return Some(PermissionPlan::Reject);
+    }
+    Some(PermissionPlan::Ask {
+        tool_name: OUTSIDE_WRITE_TOOL_NAME.to_string(),
+        description: format!("{reason}\n{}", with_sandbox_request(&subject, call.raw_input)),
+        input,
+    })
+}
+
 /// Decide one `session/request_permission`. `session_cwd` is the folder the
 /// agent resolves relative paths against, which in a multi-folder workspace may
 /// enclose the primary folder. `agent_label` (`dsh`, `agy`) names the agent
@@ -135,27 +246,9 @@ pub(super) fn plan_permission(
     if auto_approve {
         return PermissionPlan::Allow;
     }
-    // ACP lets the request carry the tool call inline; dsh sends only its id,
-    // so fall back to the recorded `tool_call` update for each field.
-    let inline = params.get("toolCall").unwrap_or(&Value::Null);
-    let recorded = inline
-        .get("toolCallId")
-        .and_then(|v| v.as_str())
-        .and_then(|id| log.get(id))
-        .unwrap_or(&Value::Null);
-    let field = |key: &str| {
-        inline
-            .get(key)
-            .filter(|v| !v.is_null())
-            .or_else(|| recorded.get(key))
-    };
-    // agy names the tool (`run_command`, `mcp_<server>_<tool>`) and puts the
-    // command text in `title`; dsh only sends a `title`.
-    let name = field("name")
-        .or_else(|| field("title"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let raw_input = field("rawInput").cloned().unwrap_or(Value::Null);
+    let call = RequestedCall::new(params, log);
+    let name = call.name;
+    let raw_input = call.raw_input.clone();
 
     // The ask-user tool *is* the question channel: gaviero's MCP
     // `ask_user_question` parks the overlay itself, so approving the call would
@@ -176,12 +269,7 @@ pub(super) fn plan_permission(
         return PermissionPlan::Allow;
     }
 
-    if is_shell_tool(name)
-        && let Some(command) = raw_input
-            .get("command")
-            .or_else(|| raw_input.get("CommandLine"))
-            .and_then(|v| v.as_str())
-    {
+    if let Some(command) = call.shell_command() {
         return match surface.decide_command(command) {
             CommandDecision::Allow => PermissionPlan::Allow,
             CommandDecision::Deny => PermissionPlan::Reject,
@@ -200,15 +288,7 @@ pub(super) fn plan_permission(
             .map(str::to_string)
             .unwrap_or_else(|| format!("{agent_label} asks to run a tool call"))
     } else {
-        let files = edited_files(
-            &json!({
-                "title": name,
-                "kind": field("kind"),
-                "locations": field("locations"),
-                "rawInput": raw_input,
-            }),
-            session_cwd,
-        );
+        let files = edited_files(&call, session_cwd);
         let summary = if files.is_empty() {
             format_tool_summary(name, &raw_input, session_cwd)
         } else {
@@ -226,9 +306,9 @@ pub(super) fn plan_permission(
 /// Every file an edit tool call names, for the approval prompt: none is left
 /// out, since the user approves them all at once. Paths inside `session_cwd`
 /// are shown relative to it, as the agent's own relative paths are.
-fn edited_files(call: &Value, session_cwd: &Path) -> Vec<String> {
+fn edited_files(call: &RequestedCall<'_>, session_cwd: &Path) -> Vec<String> {
     let mut files: Vec<String> = Vec::new();
-    for raw in edit_paths(call) {
+    for raw in call.edit_paths() {
         let path = Path::new(&raw);
         let shown = path
             .strip_prefix(session_cwd)
@@ -653,6 +733,50 @@ mod tests {
                 assert_eq!(description, "agy asks to run a tool call");
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_write_elsewhere_is_never_approved_by_a_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ws, scratch) = crate::agent_guard::write_rail::tests::rail_layout(dir.path());
+        let plan = |title: &str, raw_input: Value, ask: bool| {
+            let log = log_with("c1", title, raw_input);
+            let writes = WriteRail::resolve(&ws, &[] as &[PathBuf], ask).unwrap();
+            let surface = surface(&["Bash", "Write"], &[], &["sudo"]);
+            plan_outside_write(&request("c1"), &log, &surface, &writes, &ws)
+        };
+        let patch = "*** Begin Patch\n*** Add File: a\n+x\n*** Add File: ../other/a\n+x\n*** End Patch";
+        for (tool, input, names) in [
+            ("bash", escalation("touch ../other/a"), "touch ../other/a"),
+            ("bash", json!({ "command": "touch a", "workdir": "../other" }), "touch a"),
+            ("run_command", json!({ "CommandLine": "touch /nowhere/a" }), "touch /nowhere/a"),
+            ("write", json!({ "file_path": "../other/a" }), "write: ../other/a"),
+            ("apply_patch", json!({ "input": patch }), "apply_patch: a, ../other/a"),
+        ] {
+            match plan(tool, input.clone(), true) {
+                Some(PermissionPlan::Ask { tool_name, description, .. }) => {
+                    assert_eq!(tool_name, OUTSIDE_WRITE_TOOL_NAME);
+                    let (reason, call) = description.split_once('\n').unwrap();
+                    assert!(reason.contains("outside the workspace"), "{reason}");
+                    assert!(call.starts_with(names), "{call}");
+                }
+                other => panic!("{tool}: {other:?}"),
+            }
+            // Auto-approve and swarm agents: nobody to ask.
+            assert_eq!(plan(tool, input, false), Some(PermissionPlan::Reject), "{tool}");
+        }
+        let denied = json!({ "command": "sudo touch /nowhere/a" });
+        assert_eq!(plan("bash", denied, true), Some(PermissionPlan::Reject));
+
+        let in_scratch = format!("touch {}/a", scratch.display());
+        for (tool, input) in [
+            ("bash", json!({ "command": "cargo test > out.txt" })),
+            ("bash", json!({ "command": in_scratch })),
+            ("write", json!({ "file_path": scratch.join("a") })),
+            ("web_fetch", json!({ "url": "https://x.test/a" })),
+        ] {
+            assert_eq!(plan(tool, input, false), None, "{tool}");
         }
     }
 

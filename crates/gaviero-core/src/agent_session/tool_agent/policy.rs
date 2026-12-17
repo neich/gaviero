@@ -400,7 +400,7 @@ fn words_and_targets(segment: &Segment) -> impl Iterator<Item = &Word> {
 }
 
 /// The name a word of the form `NAME=…` (or `NAME+=…`) sets.
-fn assigned_name(text: &str) -> Option<&str> {
+pub(super) fn assigned_name(text: &str) -> Option<&str> {
     let (name, _) = text.split_once('=')?;
     let name = name.strip_suffix('+').unwrap_or(name);
     shell_words::is_name(name).then_some(name)
@@ -434,7 +434,7 @@ fn assigned_names(scan: &Scan) -> Vec<String> {
 }
 
 /// `for NAME in a b` as `NAME` and the words after `in`.
-fn loop_values(segment: &Segment) -> Option<(String, &[Word])> {
+pub(super) fn loop_values(segment: &Segment) -> Option<(String, &[Word])> {
     let words = &segment.words;
     let at = words.windows(3).position(|w| {
         w[0].text().as_deref() == Some("for") && w[2].text().as_deref() == Some("in")
@@ -444,7 +444,7 @@ fn loop_values(segment: &Segment) -> Option<(String, &[Word])> {
 }
 
 /// A redirect that can write to a file.
-fn writes_a_file(redirect: &Redirect) -> bool {
+pub(super) fn writes_a_file(redirect: &Redirect) -> bool {
     if !matches!(
         redirect.op.as_str(),
         ">" | ">>" | ">|" | "<>" | "&>" | "&>>" | ">&"
@@ -466,7 +466,7 @@ fn writes_a_file(redirect: &Redirect) -> bool {
 }
 
 /// The last part of a program's path: `/usr/bin/find` is `find`.
-fn program_name(word: &str) -> &str {
+pub(super) fn program_name(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 

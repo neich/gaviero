@@ -33,6 +33,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::acp::protocol::is_subagent_tool_name;
 use crate::agent_guard::hook_policy::{HOOK_POLICY_ENV, HookPolicy};
+use crate::agent_guard::write_rail::WriteRail;
 use crate::write_claims::FileWrite;
 
 use super::shared::{build_enriched_prompt, default_editor_system_prompt};
@@ -97,12 +98,18 @@ pub(crate) fn prepare_cursor_prompt(
 /// [`HOOK_POLICY_ENV`] holds the settings as they are now, so that an edit
 /// during the turn does not change what `.cursor/hooks.json` lets through.
 /// Not checked against a real Cursor CLI: whether it passes its environment on
-/// to hook commands. If it does not, the hook reads the settings from disk.
+/// to hook commands. If it does not, the hook reads the settings from disk and
+/// checks no writes. `additional_roots` are the other workspace folders;
+/// Cursor's hooks can only allow or refuse a write elsewhere, not ask.
 pub(crate) fn set_cursor_process(
     cmd: &mut tokio::process::Command,
     workspace_root: &Path,
+    additional_roots: &[PathBuf],
 ) -> Result<()> {
+    let writes = WriteRail::resolve(workspace_root, additional_roots, false);
+    cmd.envs(writes.iter().flat_map(WriteRail::temp_env));
     let policy = HookPolicy::resolve(workspace_root)
+        .with_writes(writes)
         .to_env()
         .context("hook policy for cursor")?;
     cmd.current_dir(workspace_root)
@@ -186,7 +193,7 @@ impl AgentBackend for CursorBackend {
         }
         cmd.arg(&argv_prompt);
 
-        set_cursor_process(&mut cmd, &request.workspace_root)?;
+        set_cursor_process(&mut cmd, &request.workspace_root, &request.additional_roots)?;
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -887,7 +894,7 @@ mod tests {
     fn the_process_runs_in_the_workspace_with_its_hook_rules() {
         let dir = tempfile::tempdir().unwrap();
         let mut cmd = tokio::process::Command::new("agent");
-        set_cursor_process(&mut cmd, dir.path()).unwrap();
+        set_cursor_process(&mut cmd, dir.path(), &[]).unwrap();
         let cmd = cmd.as_std();
         assert_eq!(cmd.get_current_dir(), Some(dir.path()));
         let env: HashMap<_, _> = cmd.get_envs().collect();
@@ -895,6 +902,22 @@ mod tests {
         let policy = HookPolicy::from_env(value.to_str().unwrap()).unwrap();
         assert_eq!(policy.root, dir.path());
         assert_eq!(env[std::ffi::OsStr::new("NO_COLOR")].unwrap(), "1");
+    }
+
+    #[test]
+    fn the_process_gets_the_write_rail_and_its_temporary_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ws, scratch) = crate::agent_guard::write_rail::tests::rail_layout(dir.path());
+        let mut cmd = tokio::process::Command::new("agent");
+        set_cursor_process(&mut cmd, &ws, &[dir.path().join("lib")]).unwrap();
+        let env: HashMap<_, _> = cmd.as_std().get_envs().collect();
+        let value = |name: &str| env[std::ffi::OsStr::new(name)].unwrap();
+        assert_eq!(value("TMPDIR"), scratch.join("tmp").as_os_str());
+        let policy = HookPolicy::from_env(value(HOOK_POLICY_ENV).to_str().unwrap()).unwrap();
+        let rail = policy.writes.unwrap();
+        assert!(!rail.ask);
+        assert_eq!(rail.path_refusal(&dir.path().join("lib/a"), &ws), None);
+        assert!(rail.path_refusal(&dir.path().join("other/a"), &ws).is_some());
     }
 
     #[test]

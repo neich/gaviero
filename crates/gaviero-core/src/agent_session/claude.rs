@@ -38,6 +38,7 @@ use crate::acp::protocol::{
 use crate::acp::session::{AcpSession, AgentOptions};
 use crate::acp::turn::{BG_WAKE_GRACE, TurnCompletion, TurnProgress};
 use crate::agent_guard::claude::ReadCheckAnswer;
+use crate::agent_guard::write_rail::{self, WriteRail};
 use crate::agent_session::tool_agent::policy::ToolPolicy;
 use crate::context_planner::{ContinuityHandle, ContinuityMode, ProviderProfile};
 use crate::observer::AcpObserver;
@@ -440,6 +441,13 @@ impl ClaudeSession {
                 host_capture: self.host_capture,
                 skip_native_instructions,
                 session_read_folders: self.session_read_folders.clone(),
+                // Workspace folders only, never the attachment parents below.
+                write_rail: WriteRail::resolve(
+                    &self.workspace_root,
+                    &self.additional_roots,
+                    !self.auto_approve,
+                )
+                .map(Box::new),
                 ..AgentOptions::default()
             }
         };
@@ -905,6 +913,38 @@ impl ClaudeSession {
                                     input,
                                     reason,
                                 } => {
+                                    // gaviero's own hook asks about a write
+                                    // outside the workspace.
+                                    if let Some(why) =
+                                        reason.message.as_deref().filter(|m| write_rail::is_reason(m))
+                                    {
+                                        let subject = ["command", "file_path", "notebook_path"]
+                                            .into_iter()
+                                            .find_map(|key| input.get(key)?.as_str())
+                                            .unwrap_or(&description);
+                                        let decision = match write_rail::ask_user(
+                                            self.observer.as_ref(),
+                                            why,
+                                            subject,
+                                            &input,
+                                        )
+                                        .await
+                                        {
+                                            Ok(()) => crate::observer::PermissionDecision::allow(),
+                                            Err(answer) => {
+                                                crate::observer::PermissionDecision::deny_with_message(
+                                                    answer,
+                                                )
+                                            }
+                                        };
+                                        session.respond_permission_decision(
+                                            &decision,
+                                            &request_id,
+                                            &input,
+                                        );
+                                        idle_count = 0;
+                                        continue;
+                                    }
                                     // Claude's outside-read block asks about
                                     // commands it cannot resolve; gaviero
                                     // answers when every path is inside.

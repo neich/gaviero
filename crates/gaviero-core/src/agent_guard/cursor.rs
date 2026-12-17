@@ -6,6 +6,10 @@
 //! `{"permission":"deny"}` answer blocks the call, while a `.cursor/cli.json`
 //! `Read(...)` deny did not stop either the read tool or `cat`. Hooks are the
 //! only read barrier Cursor honours.
+//!
+//! `preToolUse` checks where an edit goes ([`super::write_rail`]); shell
+//! commands are checked by `beforeShellExecution`. It follows Cursor's hook
+//! documentation and has not been run against the CLI.
 
 use std::path::{Path, PathBuf};
 
@@ -25,9 +29,10 @@ fn hook_command(cli_binary: &str, event: &str) -> String {
     }
 }
 
-/// Merge gaviero's `beforeReadFile` / `beforeShellExecution` entries into
-/// `<root>/.cursor/hooks.json`, replacing any older gaviero entry and
-/// keeping every other key and entry. Returns the path when the file changed.
+/// Merge gaviero's `beforeReadFile`, `beforeShellExecution` and `preToolUse`
+/// entries into `<root>/.cursor/hooks.json`, replacing any older gaviero entry
+/// and keeping every other key and entry. Returns the path when the file
+/// changed.
 pub fn ensure_cursor_hooks(workspace_root: &Path, cli_binary: &str) -> anyhow::Result<Option<PathBuf>> {
     let path = workspace_root.join(".cursor").join("hooks.json");
     let mut doc: Value = std::fs::read_to_string(&path)
@@ -42,9 +47,10 @@ pub fn ensure_cursor_hooks(workspace_root: &Path, cli_binary: &str) -> anyhow::R
         *hooks = json!({});
     }
     let hooks = hooks.as_object_mut().expect("object");
-    for (event_key, event_arg) in [
-        ("beforeReadFile", "before-read-file"),
-        ("beforeShellExecution", "before-shell-execution"),
+    for (event_key, event_arg, matcher) in [
+        ("beforeReadFile", "before-read-file", None),
+        ("beforeShellExecution", "before-shell-execution", None),
+        ("preToolUse", "pre-tool-use", Some("Write|Delete")),
     ] {
         let list = hooks.entry(event_key).or_insert_with(|| json!([]));
         if !list.is_array() {
@@ -57,7 +63,11 @@ pub fn ensure_cursor_hooks(workspace_root: &Path, cli_binary: &str) -> anyhow::R
                 .and_then(Value::as_str)
                 .is_some_and(|c| c.contains(GAVIERO_HOOK_MARKER))
         });
-        list.push(json!({ "command": hook_command(cli_binary, event_arg) }));
+        let mut entry = json!({ "command": hook_command(cli_binary, event_arg) });
+        if let Some(matcher) = matcher {
+            entry["matcher"] = json!(matcher);
+        }
+        list.push(entry);
     }
     let body = serde_json::to_string_pretty(&doc)?;
     if std::fs::read_to_string(&path).ok().as_deref() == Some(body.as_str()) {
@@ -79,7 +89,7 @@ mod tests {
     }
 
     #[test]
-    fn ensure_cursor_hooks_writes_both_events() {
+    fn ensure_cursor_hooks_writes_every_event() {
         let dir = tempfile::tempdir().unwrap();
         let path = ensure_cursor_hooks(dir.path(), "C:/bin/gaviero-cli.exe")
             .unwrap()
@@ -94,6 +104,14 @@ mod tests {
             v["hooks"]["beforeShellExecution"][0]["command"],
             "C:/bin/gaviero-cli.exe --hook cursor:before-shell-execution"
         );
+        assert_eq!(
+            v["hooks"]["preToolUse"][0],
+            json!({
+                "command": "C:/bin/gaviero-cli.exe --hook cursor:pre-tool-use",
+                "matcher": "Write|Delete",
+            })
+        );
+        assert!(v["hooks"]["beforeReadFile"][0].get("matcher").is_none());
     }
 
     #[test]

@@ -17,6 +17,12 @@
 //! and reads `{"decision": "allow" | "deny", "reason"}` from stdout; a `deny`
 //! blocks the call whatever other hooks answer.
 //!
+//! Two events only look at where a call writes ([`WriteRail`]): Claude's
+//! `PreToolUse`, which can also answer `ask`, and Cursor's `preToolUse`,
+//! which can only refuse. Verified live on 2026-12-17 (Claude Code 2.1.347):
+//! an `ask` reaches gaviero as a `can_use_tool` request even for a tool the
+//! allow list approves, and blocks the call in a session that cannot ask.
+//!
 //! Malformed input never panics and never blocks: the hook passes and the
 //! audit row says why. Rules that are there but cannot be read do block
 //! ([`FrozenPolicy::Broken`]).
@@ -30,6 +36,7 @@ use crate::agent_session::tool_agent::policy::command_reads;
 use crate::scope_enforcer::SensitivePolicy;
 
 use super::hook_policy::{HOOK_POLICY_ENV, HookPolicy};
+use super::write_rail::WriteRail;
 
 /// Line substituted for a Bash output line that came from a protected file.
 pub const WITHHELD_LINE: &str = "[gaviero: line from protected file withheld]";
@@ -81,15 +88,18 @@ impl HookEvent {
 /// accepted.
 pub fn parse_hook_arg(arg: &str) -> anyhow::Result<(HookProvider, HookEvent)> {
     match arg {
+        "claude:pre-tool-use" => Ok((HookProvider::Claude, HookEvent::PreToolUse)),
         "claude:post-tool-use" => Ok((HookProvider::Claude, HookEvent::PostToolUse)),
         "cursor:before-read-file" => Ok((HookProvider::Cursor, HookEvent::BeforeReadFile)),
         "cursor:before-shell-execution" => {
             Ok((HookProvider::Cursor, HookEvent::BeforeShellExecution))
         }
+        "cursor:pre-tool-use" => Ok((HookProvider::Cursor, HookEvent::PreToolUse)),
         "agy:pre-tool-use" => Ok((HookProvider::Agy, HookEvent::PreToolUse)),
         other => anyhow::bail!(
-            "unknown hook {other:?}; expected claude:post-tool-use, \
-             cursor:before-read-file, cursor:before-shell-execution or agy:pre-tool-use"
+            "unknown hook {other:?}; expected claude:pre-tool-use, claude:post-tool-use, \
+             cursor:before-read-file, cursor:before-shell-execution, cursor:pre-tool-use \
+             or agy:pre-tool-use"
         ),
     }
 }
@@ -99,7 +109,7 @@ pub fn parse_hook_arg(arg: &str) -> anyhow::Result<(HookProvider, HookEvent)> {
 pub struct HookOutcome {
     /// Exactly what goes to stdout (may be empty: "no change").
     pub stdout: String,
-    /// One audit row for `.gaviero/egress/hooks.ndjson`.
+    /// One audit row for `.gaviero/egress/hooks.ndjson`, or `null` for none.
     pub audit: Value,
 }
 
@@ -199,7 +209,7 @@ pub fn handle_hook_at(
     });
     // Before anything else: an event without a root would pass.
     if let FrozenPolicy::Broken(why) = &frozen {
-        return refuse_without_policy(provider, input, why, audit);
+        return refuse_without_policy(provider, event, input, why, audit);
     }
     let Some(root) = root else {
         audit["reason"] = json!("unrecognized input");
@@ -222,6 +232,23 @@ pub fn handle_hook_at(
     match (provider, event) {
         (HookProvider::Claude, HookEvent::PostToolUse) => {
             claude_post_tool_use(input, &cwd, &root, policy, audit)
+        }
+        (HookProvider::Claude | HookProvider::Cursor, HookEvent::PreToolUse) => {
+            let checked = hook_policy
+                .writes
+                .as_ref()
+                .and_then(|rail| Some((rail.ask, outside_write(rail, input, &cwd)?)));
+            let Some((ask, (subject, reason))) = checked else {
+                return HookOutcome {
+                    stdout: pass_stdout(provider, event),
+                    audit: Value::Null,
+                };
+            };
+            audit["path_or_command"] = json!(subject);
+            if provider == HookProvider::Cursor {
+                return cursor_decision(Some(reason), audit);
+            }
+            claude_pre_tool_decision(if ask { "ask" } else { "deny" }, &reason, audit)
         }
         (HookProvider::Cursor, HookEvent::BeforeReadFile) => {
             let Some(file) = input.get("file_path").and_then(Value::as_str) else {
@@ -248,7 +275,11 @@ pub fn handle_hook_at(
             if let Some(unclear) = reads.unclear {
                 audit["reason"] = json!(not_checked(&unclear));
             }
-            cursor_decision(reads.refusal, audit)
+            let rail = hook_policy.writes.as_ref();
+            let refusal = reads
+                .refusal
+                .or_else(|| rail.and_then(|rail| rail.command_refusal(command, &cwd)));
+            cursor_decision(refusal, audit)
         }
         (HookProvider::Agy, HookEvent::PreToolUse) => {
             agy_pre_tool_use(input, &root, &hook_policy, audit)
@@ -270,9 +301,43 @@ fn same_folder(a: &Path, b: &Path) -> bool {
         || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
-/// Append `audit` to `<root>/.gaviero/egress/hooks.ndjson`. Best-effort.
+/// What a Claude or Cursor tool call writes outside the folders `rail` allows:
+/// the command or path, and why it may not.
+fn outside_write(rail: &WriteRail, input: &Value, cwd: &Path) -> Option<(String, String)> {
+    let args = input.get("tool_input")?;
+    let text = |key: &str| args.get(key).and_then(Value::as_str);
+    if let Some(command) = text("command") {
+        return Some((command.to_string(), rail.command_refusal(command, cwd)?));
+    }
+    // Claude, its notebooks, Cursor.
+    let path = ["file_path", "notebook_path", "path"].into_iter().find_map(text)?;
+    Some((path.to_string(), rail.path_refusal(Path::new(path), cwd)?))
+}
+
+/// Claude's answer before a call: `ask` the user, or `deny`.
+fn claude_pre_tool_decision(decision: &str, reason: &str, mut audit: Value) -> HookOutcome {
+    audit["decision"] = json!(decision);
+    audit["reason"] = json!(reason);
+    HookOutcome {
+        stdout: json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": decision,
+                "permissionDecisionReason": reason,
+            }
+        })
+        .to_string(),
+        audit,
+    }
+}
+
+/// Append `audit` to `<root>/.gaviero/egress/hooks.ndjson`, unless it is
+/// `null`. Best-effort.
 pub fn append_audit(root: &Path, audit: &Value) {
     use std::io::Write;
+    if audit.is_null() {
+        return;
+    }
     let dir = root.join(".gaviero").join("egress");
     if let Err(e) = std::fs::create_dir_all(&dir) {
         tracing::warn!(error = %e, "hook audit: cannot create {}", dir.display());
@@ -307,11 +372,12 @@ fn pass_stdout(provider: HookProvider, _event: HookEvent) -> String {
     }
 }
 
-/// The answer when the fixed rules are there and cannot be read. agy and
-/// Cursor ask before the call, so it is refused; Claude asks after a command
-/// ran, so its output is withheld.
+/// The answer when the fixed rules are there and cannot be read. A call that
+/// has not run yet is refused; the output of one that has (Claude's
+/// `PostToolUse`) is withheld.
 fn refuse_without_policy(
     provider: HookProvider,
+    event: HookEvent,
     input: &Value,
     why: &str,
     mut audit: Value,
@@ -327,6 +393,9 @@ fn refuse_without_policy(
                 audit["tool"] = tool.clone();
             }
             agy_denied(reason, audit)
+        }
+        HookProvider::Claude if event == HookEvent::PreToolUse => {
+            claude_pre_tool_decision("deny", &reason, audit)
         }
         HookProvider::Claude => {
             audit["reason"] = json!(reason);
@@ -541,10 +610,13 @@ pub(crate) fn agy_decide(
             } else if inside_any(&path, &read_only) {
                 Some(format!("{} is in a read-only folder", path.display()))
             } else if !inside_any(&path, &roots) && !inside_any(&path, &scratch) {
-                Some(format!(
-                    "{} is outside the workspace; writes there would bypass turn review",
-                    path.display()
-                ))
+                let rail = policy.writes.as_ref();
+                Some(rail.and_then(|rail| rail.path_refusal(&path, &cwd)).unwrap_or_else(|| {
+                    format!(
+                        "{} is outside the workspace; writes there would bypass turn review",
+                        path.display()
+                    )
+                }))
             } else {
                 None
             };
@@ -566,7 +638,10 @@ pub(crate) fn agy_decide(
             } else {
                 let reads = command_reads(command, &command_cwd, sensitive, root);
                 verdict.note = reads.unclear.as_deref().map(not_checked);
-                reads.refusal
+                let rail = policy.writes.as_ref();
+                reads
+                    .refusal
+                    .or_else(|| rail.and_then(|rail| rail.command_refusal(command, &command_cwd)))
             };
         }
         mcp if mcp.starts_with("mcp_") => {
@@ -1245,6 +1320,83 @@ mod tests {
         }
     }
 
+    /// Every hook's answer to a call that writes outside the workspace and
+    /// the scratch folders, and to the same call inside them.
+    #[test]
+    fn writes_outside_the_workspace_are_stopped_by_every_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ws, scratch) = crate::agent_guard::write_rail::tests::rail_layout(dir.path());
+        let root = path_str(&ws);
+        let place = path_str(&scratch);
+        let run = |provider: HookProvider, event: HookEvent, ask: bool, mut input: Value| {
+            input["cwd"] = json!(root);
+            input["workspace_roots"] = json!([root]);
+            let rail = WriteRail::resolve(&ws, &[] as &[PathBuf], ask);
+            let policy = HookPolicy::resolve(&ws).with_writes(rail);
+            let frozen = FrozenPolicy::Ready(Box::new(policy));
+            handle_hook_at(provider, event, &input, Some(ws.clone()), frozen)
+        };
+
+        for (tool, outside, inside) in [
+            ("Write", json!({ "file_path": "/nowhere/a" }), json!({ "file_path": "a" })),
+            (
+                "NotebookEdit",
+                json!({ "notebook_path": "../other/a.ipynb" }),
+                json!({ "notebook_path": format!("{place}/a.ipynb") }),
+            ),
+            (
+                "Bash",
+                json!({ "command": "cd ../other && touch a" }),
+                json!({ "command": format!("cd {place} && touch a") }),
+            ),
+        ] {
+            for (ask, decision) in [(true, "ask"), (false, "deny")] {
+                let call = |args: &Value| json!({ "tool_name": tool, "tool_input": args });
+                let out = run(HookProvider::Claude, HookEvent::PreToolUse, ask, call(&outside));
+                let v: Value = serde_json::from_str(&out.stdout).unwrap();
+                let answer = &v["hookSpecificOutput"];
+                assert_eq!(answer["hookEventName"], "PreToolUse");
+                assert_eq!(answer["permissionDecision"], decision, "{tool}");
+                let reason = answer["permissionDecisionReason"].as_str().unwrap();
+                assert!(reason.contains(&place), "{reason}");
+                assert_eq!(out.audit["decision"], decision);
+
+                let out = run(HookProvider::Claude, HookEvent::PreToolUse, ask, call(&inside));
+                assert_eq!((out.stdout.as_str(), out.audit), ("", Value::Null), "{tool}");
+            }
+        }
+
+        let cursor = |event: HookEvent, input: Value| {
+            let out = run(HookProvider::Cursor, event, false, input);
+            let v: Value = serde_json::from_str(&out.stdout).unwrap();
+            v["permission"].as_str().unwrap().to_string()
+        };
+        for (path, answer) in [("../other/a", "deny"), ("a", "allow")] {
+            let input = json!({ "tool_name": "Write", "tool_input": { "file_path": path } });
+            assert_eq!(cursor(HookEvent::PreToolUse, input), answer, "{path}");
+            let input = json!({ "command": format!("touch {path}") });
+            assert_eq!(cursor(HookEvent::BeforeShellExecution, input), answer, "{path}");
+        }
+
+        // agy offers no shell unless it is listed.
+        let settings = json!({"agent": {
+            "availableTools": ["Write", "Bash"],
+            "permissions": {"scratchFolders": [place]},
+        }});
+        std::fs::write(ws.join(".gaviero/settings.json"), settings.to_string()).unwrap();
+        let agy = |tool: &str, args: Value| {
+            let input = agy_input(&ws, tool, args);
+            let out = run(HookProvider::Agy, HookEvent::PreToolUse, false, input);
+            let v: Value = serde_json::from_str(&out.stdout).unwrap();
+            assert_eq!(v["decision"] == "deny", v["reason"].to_string().contains(&place), "{v}");
+            v["decision"] == "deny"
+        };
+        assert!(agy("run_command", json!({ "CommandLine": "touch ../other/a" })));
+        assert!(!agy("run_command", json!({ "CommandLine": format!("touch {place}/a") })));
+        assert!(agy("write_file", json!({ "Path": path_str(&dir.path().join("other/a")) })));
+        assert!(!agy("write_file", json!({ "Path": format!("{place}/a") })));
+    }
+
     #[test]
     fn a_broken_frozen_policy_fails_closed() {
         let dir = agy_ws(&json!({"agent": {"availableTools": ["Read", "Write", "Bash"]}}));
@@ -1292,6 +1444,11 @@ mod tests {
             assert_eq!(v["permission"], "deny", "{event:?}");
             assert!(v["agent_message"].as_str().unwrap().contains("same build"), "{v}");
         }
+
+        let input = json!({ "tool_name": "Write", "tool_input": { "file_path": "a" }, "cwd": root });
+        let out = decide(HookProvider::Claude, HookEvent::PreToolUse, &input);
+        let v: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny", "{v}");
 
         let input = bash_post(dir.path(), "README.md:hello");
         let out = decide(HookProvider::Claude, HookEvent::PostToolUse, &input);
