@@ -13,6 +13,7 @@ use tokio::process::Child;
 
 use super::protocol::{StreamEvent, parse_stream_line};
 use crate::agent_guard::hook_policy::{HOOK_POLICY_ENV, HookPolicy};
+use crate::agent_guard::write_rail::WriteRail;
 use crate::agent_session::tool_surface::AgentToolSurface;
 use crate::observer::{PromptEvent, PromptObserver};
 
@@ -122,6 +123,12 @@ pub struct AgentOptions {
     pub session_read_folders: Vec<PathBuf>,
     /// Swarm agent's write-claim writer: the dsh/agy git dirty-set reconcile skips paths another writer provably wrote. None in chat.
     pub claims: Option<crate::write_claims::ClaimHandle>,
+    /// Where the agent may write ([`crate::agent_guard::write_rail`]), built
+    /// by the caller: it knows which folders are workspace folders (the
+    /// `additional_roots` of [`AcpSession::spawn`] also hold the parents of
+    /// attached files) and whether the user can be asked. `None` falls back
+    /// to the working directory, with nobody to ask.
+    pub write_rail: Option<Box<WriteRail>>,
 }
 
 /// Edit tools approved without a prompt when the host reviews the turn's
@@ -155,6 +162,7 @@ impl std::fmt::Debug for AgentOptions {
             .field("skip_native_instructions", &self.skip_native_instructions)
             .field("session_read_folders", &self.session_read_folders)
             .field("claims", &self.claims)
+            .field("write_rail", &self.write_rail)
             .finish()
     }
 }
@@ -182,6 +190,7 @@ impl Default for AgentOptions {
             skip_native_instructions: false,
             session_read_folders: Vec::new(),
             claims: None,
+            write_rail: None,
         }
     }
 }
@@ -369,12 +378,25 @@ fn guard_folders(
     )
 }
 
-/// What the `PostToolUse` hook gets from gaviero through Claude's
-/// environment: where its rules and audit log are rooted (the hook's own `cwd`
-/// follows the Bash tool's `cd`), and the rules themselves, read from the
-/// settings now so that an edit during the turn does not change them.
-fn set_hook_env(cmd: &mut tokio::process::Command, cwd: &Path) -> Result<()> {
+/// What Claude's hooks get from gaviero through its environment: where their
+/// rules and audit log are rooted (the hook's own `cwd` follows the Bash
+/// tool's `cd`), and the rules themselves, read from the settings now so that
+/// an edit during the turn does not change them. With a write rail, Claude's
+/// own temporary files and those of the commands it runs go to the scratch
+/// folder.
+fn set_hook_env(
+    cmd: &mut tokio::process::Command,
+    cwd: &Path,
+    writes: Option<WriteRail>,
+) -> Result<()> {
+    for (name, folder) in writes.iter().flat_map(WriteRail::temp_env) {
+        if name == "TMPDIR" {
+            cmd.env("CLAUDE_CODE_TMPDIR", &folder);
+        }
+        cmd.env(name, folder);
+    }
     let policy = HookPolicy::resolve(cwd)
+        .with_writes(writes)
         .to_env()
         .context("hook policy for claude")?;
     cmd.env(crate::agent_guard::hook::HOOK_ROOT_ENV, cwd)
@@ -543,25 +565,38 @@ impl AcpSession {
         // `/add-dir` grants are read-only; `agent.permissions.scratchFolders`
         // are writable roots like the workspace siblings, so the
         // sensitive-file denies are anchored there too, but no `Edit` deny.
-        let (read_only_folders, scratch_folders) =
+        let (read_only_folders, mut scratch_folders) =
             guard_folders(cwd, additional_roots, &options.session_read_folders);
+        let write_rail = options
+            .write_rail
+            .as_deref()
+            .cloned()
+            .or_else(|| WriteRail::resolve(cwd, &[] as &[&Path], false))
+            .map(WriteRail::with_claude_memory);
+        // The rail's list leaves out the parents of attached files: a file
+        // attached from a scratch folder must not take that folder away.
+        if let Some(rail) = &write_rail {
+            scratch_folders = rail.scratch().to_vec();
+        }
         let read_only_refs: Vec<&Path> = read_only_folders.iter().map(PathBuf::as_path).collect();
         let writable_roots: Vec<&Path> = additional_roots
             .iter()
             .copied()
             .chain(scratch_folders.iter().map(PathBuf::as_path))
             .collect();
-        cmd.arg("--settings").arg(
-            crate::agent_guard::claude::claude_session_settings(
-                cwd,
-                &writable_roots,
-                &read_only_refs,
-                options.skip_native_instructions,
-                crate::agent_guard::claude::read_block_outside(cwd),
-                &crate::mcp::resolver::resolve_cli_binary(),
-            )
-            .to_string(),
+        let cli_binary = crate::mcp::resolver::resolve_cli_binary();
+        let mut settings = crate::agent_guard::claude::claude_session_settings(
+            cwd,
+            &writable_roots,
+            &read_only_refs,
+            options.skip_native_instructions,
+            crate::agent_guard::claude::read_block_outside(cwd),
+            &cli_binary,
         );
+        if write_rail.is_some() {
+            settings = crate::agent_guard::claude::with_write_hook(settings, &cli_binary);
+        }
+        cmd.arg("--settings").arg(settings.to_string());
 
         // Interactive chat always exposes AskUserQuestion so clarifying
         // questions ride the same can_use_tool control channel as tool
@@ -688,7 +723,7 @@ impl AcpSession {
         // CLIs that predate the flag (v2.1.211+); an argv flag would fail
         // spawn on older builds.
         cmd.env("CLAUDE_CODE_FORWARD_SUBAGENT_TEXT", "1");
-        set_hook_env(&mut cmd, cwd)?;
+        set_hook_env(&mut cmd, cwd, write_rail)?;
         // Record what actually leaves for the API: Claude writes each raw
         // request body under `.gaviero/egress/claude-bodies/` (inside the
         // read floor), and `egress::bodies` scans then deletes them after
@@ -964,12 +999,30 @@ mod tests {
         use crate::agent_guard::hook::HOOK_ROOT_ENV;
         let dir = tempfile::tempdir().unwrap();
         let mut cmd = tokio::process::Command::new("claude");
-        set_hook_env(&mut cmd, dir.path()).unwrap();
+        set_hook_env(&mut cmd, dir.path(), None).unwrap();
         let env: std::collections::BTreeMap<_, _> = cmd.as_std().get_envs().collect();
         let value = |key: &str| env[std::ffi::OsStr::new(key)].unwrap();
         assert_eq!(value(HOOK_ROOT_ENV), dir.path().as_os_str());
         let policy = HookPolicy::from_env(value(HOOK_POLICY_ENV).to_str().unwrap()).unwrap();
         assert_eq!(policy.root, dir.path());
+        assert_eq!(policy.writes, None);
+        assert!(!env.contains_key(std::ffi::OsStr::new("TMPDIR")));
+    }
+
+    #[test]
+    fn a_write_rail_moves_temporary_files_and_reaches_the_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ws, scratch) = crate::agent_guard::write_rail::tests::rail_layout(dir.path());
+        let rail = WriteRail::resolve(&ws, &[] as &[&Path], true);
+        let mut cmd = tokio::process::Command::new("claude");
+        set_hook_env(&mut cmd, &ws, rail.clone()).unwrap();
+        let env: std::collections::BTreeMap<_, _> = cmd.as_std().get_envs().collect();
+        let value = |key: &str| env[std::ffi::OsStr::new(key)].unwrap();
+        for name in ["TMPDIR", "TMP", "TEMP", "CLAUDE_CODE_TMPDIR"] {
+            assert_eq!(value(name), scratch.join("tmp").as_os_str(), "{name}");
+        }
+        let policy = HookPolicy::from_env(value(HOOK_POLICY_ENV).to_str().unwrap()).unwrap();
+        assert_eq!(policy.writes, rail);
     }
 
     #[test]
@@ -1247,10 +1300,11 @@ mod tests {
         // Sanity: AgentOptions is cloned per turn. The two new fields
         // (Option<Arc<dyn _>>, Option<String>) plus `agents_json` and
         // `exposed_tools` must not balloon it past a sensible budget.
-        // 320 B + 16 B for `claims: Option<ClaimHandle>` (an `Arc` + a bool).
+        // 320 B + 16 B for `claims: Option<ClaimHandle>` (an `Arc` + a bool)
+        // + 8 B for the boxed `write_rail`.
         assert!(
-            std::mem::size_of::<AgentOptions>() <= 336,
-            "AgentOptions = {} B (budget 336 B)",
+            std::mem::size_of::<AgentOptions>() <= 344,
+            "AgentOptions = {} B (budget 344 B)",
             std::mem::size_of::<AgentOptions>()
         );
     }

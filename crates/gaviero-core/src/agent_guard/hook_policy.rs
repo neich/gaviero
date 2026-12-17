@@ -16,6 +16,8 @@ use crate::agent_session::tool_surface::AgentToolSurface;
 use crate::scope_enforcer::SensitivePolicy;
 use crate::workspace::Workspace;
 
+use super::write_rail::WriteRail;
+
 /// Set by gaviero on every agent process whose hooks call `gaviero-cli`;
 /// never set by hand. Holds [`HookPolicy::to_env`].
 pub const HOOK_POLICY_ENV: &str = "GAVIERO_HOOK_POLICY";
@@ -42,6 +44,11 @@ pub struct HookPolicy {
     pub block_outside: bool,
     /// Names of the MCP servers gaviero registers for agy.
     pub mcp_servers: Vec<String>,
+    /// Where the agent may write ([`Self::with_writes`]). `None` checks no
+    /// write: no scratch folder is set, or gaviero did not start the agent.
+    /// Left out of the value then, so a build without this field reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writes: Option<WriteRail>,
 }
 
 /// Read before the rest, so a value from another build is reported as such
@@ -63,7 +70,16 @@ impl HookPolicy {
             available_tools: AgentToolSurface::resolve_available(available),
             block_outside: super::claude::read_block_outside(root),
             mcp_servers: agy_registered_servers(&ws, root),
+            writes: None,
         }
+    }
+
+    /// Check the agent's writes too. The rail comes from the caller because
+    /// only it knows the session's other workspace folders and whether anyone
+    /// can answer a question.
+    pub fn with_writes(mut self, writes: Option<WriteRail>) -> Self {
+        self.writes = writes;
+        self
     }
 
     /// The value of [`HOOK_POLICY_ENV`]. An error when it does not fit in one
@@ -236,6 +252,20 @@ mod tests {
         let error = policy.to_env().unwrap_err().to_string();
         assert!(error.contains(&size.to_string()), "{error}");
         assert!(error.contains("32000"), "{error}");
+    }
+
+    #[test]
+    fn the_write_rail_travels_with_the_value_and_may_be_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ws, _) = crate::agent_guard::write_rail::tests::rail_layout(dir.path());
+        let rail = WriteRail::resolve(&ws, &[] as &[PathBuf], true);
+        assert!(rail.is_some());
+        let value = HookPolicy::resolve(&ws).with_writes(rail.clone()).to_env().unwrap();
+        assert_eq!(HookPolicy::from_env(&value).unwrap().writes, rail);
+
+        let value = HookPolicy::resolve(&ws).to_env().unwrap();
+        assert!(!value.contains("writes"), "{value}");
+        assert_eq!(HookPolicy::from_env(&value).unwrap().writes, None);
     }
 
     #[test]

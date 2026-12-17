@@ -21,6 +21,7 @@ pub mod config;
 pub mod policy;
 mod replay;
 mod shell_words;
+pub(crate) mod shell_writes;
 mod snapshot;
 pub mod swarm;
 pub mod tools;

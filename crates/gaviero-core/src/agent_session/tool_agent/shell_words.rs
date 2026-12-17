@@ -24,6 +24,10 @@ pub(crate) struct Segment {
     /// What ended it: "", "&&", "||", ";", "|", "|&", "&", "\n", "(", ")".
     /// The inside of a substitution starts after "(" and ends with ")".
     pub end: &'static str,
+    /// How many parentheses and backticks are open around it.
+    pub depth: usize,
+    /// The bodies of its here-documents ([`scan_whole`] only).
+    pub here: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -103,6 +107,20 @@ pub(crate) fn scan(command: &str) -> Scan {
     scanner.out
 }
 
+/// Like [`scan`], with every command in one piece: what stands behind a
+/// substitution stays in the segment it was cut from, and the commands inside
+/// the substitution come before it, as the shell runs them. The text of a
+/// here-document is no command; it is in [`Segment::here`].
+pub(crate) fn scan_whole(command: &str) -> Scan {
+    let mut scanner = Scanner {
+        chars: command.chars().collect(),
+        whole: true,
+        ..Scanner::default()
+    };
+    scanner.run();
+    scanner.out
+}
+
 /// An open `(` or backtick.
 struct Open {
     /// What closes it: `)` or a backtick.
@@ -111,6 +129,25 @@ struct Open {
     substitution: bool,
     /// Whether it was opened inside double quotes.
     in_double: bool,
+    /// What was being read when a substitution started ([`scan_whole`]).
+    outer: Option<Outer>,
+}
+
+/// A command a substitution stands in, as far as it was read.
+struct Outer {
+    segment: Segment,
+    word: Option<Word>,
+    pending: Option<String>,
+}
+
+/// A here-document whose text starts on the next line.
+struct HereDocument {
+    /// Position of its command in [`Scan::segments`].
+    segment: usize,
+    /// The line that ends the text.
+    delimiter: String,
+    /// `<<-`: tabs before that line do not count.
+    skip_tabs: bool,
 }
 
 #[derive(Default)]
@@ -123,10 +160,49 @@ struct Scanner {
     /// A redirect operator waiting for its target.
     pending: Option<String>,
     segment: Segment,
+    /// Set by [`scan_whole`].
+    whole: bool,
+    /// Here-documents whose text has not started yet.
+    here: Vec<HereDocument>,
     out: Scan,
 }
 
 impl Scanner {
+    /// Go on with the command a closed substitution was cut from.
+    fn resume(&mut self, outer: Option<Outer>) {
+        if let Some(outer) = outer {
+            self.segment = outer.segment;
+            self.word = outer.word;
+            self.pending = outer.pending;
+        }
+    }
+
+    /// Step over the text of the here-documents that start on this line.
+    fn here_documents(&mut self) {
+        for document in std::mem::take(&mut self.here) {
+            let mut body = String::new();
+            while self.pos < self.chars.len() {
+                let rest = &self.chars[self.pos..];
+                let len = rest.iter().position(|c| *c == '\n').unwrap_or(rest.len());
+                let line: String = rest[..len].iter().collect();
+                self.pos = (self.pos + len + 1).min(self.chars.len());
+                let bare = if document.skip_tabs {
+                    line.trim_start_matches('\t')
+                } else {
+                    line.as_str()
+                };
+                if bare == document.delimiter {
+                    break;
+                }
+                body.push_str(&line);
+                body.push('\n');
+            }
+            if let Some(segment) = self.out.segments.get_mut(document.segment) {
+                segment.here.push(body);
+            }
+        }
+    }
+
     fn peek(&self, ahead: usize) -> Option<char> {
         self.chars.get(self.pos + ahead).copied()
     }
@@ -168,6 +244,23 @@ impl Scanner {
             return;
         }
         segment.end = end;
+        segment.depth = self.open.len();
+        if self.whole {
+            let at = self.out.segments.len();
+            let documents = segment.redirects.iter().filter_map(|redirect| {
+                let skip_tabs = match redirect.op.as_str() {
+                    "<<" => false,
+                    "<<-" => true,
+                    _ => return None,
+                };
+                Some(HereDocument {
+                    segment: at,
+                    delimiter: redirect.target.as_ref()?.text()?,
+                    skip_tabs,
+                })
+            });
+            self.here.extend(documents);
+        }
         self.out.segments.push(segment);
     }
 
@@ -186,7 +279,10 @@ impl Scanner {
                     self.pos += 1;
                     self.end_word();
                 }
-                '\n' => self.operator(1, "\n"),
+                '\n' => {
+                    self.operator(1, "\n");
+                    self.here_documents();
+                }
                 ';' => self.operator(1, ";"),
                 '|' => match self.peek(1) {
                     Some('|') => self.operator(2, "||"),
@@ -212,6 +308,7 @@ impl Scanner {
                         close: ')',
                         substitution: false,
                         in_double: false,
+                        outer: None,
                     });
                 }
                 ')' => {
@@ -221,6 +318,7 @@ impl Scanner {
                     {
                         self.in_double = open.in_double;
                         glued = open.substitution;
+                        self.resume(open.outer);
                     }
                 }
                 '`' => glued = self.backtick(),
@@ -251,6 +349,10 @@ impl Scanner {
             self.unclear("an unclosed parenthesis");
         }
         self.end_segment("");
+        while let Some(open) = self.open.pop() {
+            self.resume(open.outer);
+            self.end_segment("");
+        }
     }
 
     fn operator(&mut self, len: usize, end: &'static str) {
@@ -368,11 +470,21 @@ impl Scanner {
     fn substitution(&mut self, close: char) {
         self.unclear("command substitution");
         self.word().pieces.push(Piece::Unknown);
-        self.end_segment("(");
+        let outer = if self.whole {
+            Some(Outer {
+                segment: std::mem::take(&mut self.segment),
+                word: self.word.take(),
+                pending: self.pending.take(),
+            })
+        } else {
+            self.end_segment("(");
+            None
+        };
         self.open.push(Open {
             close,
             substitution: true,
             in_double: std::mem::take(&mut self.in_double),
+            outer,
         });
     }
 
@@ -384,7 +496,9 @@ impl Scanner {
             Some(at) => {
                 self.end_segment(")");
                 self.in_double = self.open[at].in_double;
+                let outer = self.open[at].outer.take();
                 self.open.truncate(at);
+                self.resume(outer);
                 true
             }
             None => {
@@ -1020,6 +1134,47 @@ mod tests {
             shape(r#"rg "a && b" 'c > d'"#),
             [row(&["rg", "a && b", "c > d"], &[], "")]
         );
+    }
+
+    /// Per segment of [`scan_whole`]: how many words, its first word, how
+    /// deep it stands, the files it is redirected to, its here-documents.
+    fn whole(command: &str) -> Vec<(usize, String, usize, usize, Vec<String>)> {
+        scan_whole(command)
+            .segments
+            .into_iter()
+            .map(|segment| {
+                let first = match segment.words.first().map(|word| word.pieces.as_slice()) {
+                    Some([Piece::Bare(text) | Piece::Quoted(text)]) => text.clone(),
+                    _ => String::new(),
+                };
+                let redirects = segment.redirects.len();
+                (segment.words.len(), first, segment.depth, redirects, segment.here)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_whole_scan_keeps_each_command_in_one_piece() {
+        let none = Vec::<String>::new;
+        // The inner command first, then all four words of the outer one.
+        assert_eq!(
+            whole("cp \"$(ls a)/b\" c d > e; f"),
+            [
+                (2, "ls".to_string(), 1, 0, none()),
+                (4, "cp".to_string(), 0, 1, none()),
+                (1, "f".to_string(), 0, 0, none()),
+            ]
+        );
+        // A here-document belongs to its command and is no command itself.
+        assert_eq!(
+            whole("cat > a <<'E' && b\ntouch c\nE\nd"),
+            [
+                (1, "cat".to_string(), 0, 2, vec!["touch c\n".to_string()]),
+                (1, "b".to_string(), 0, 0, none()),
+                (1, "d".to_string(), 0, 0, none()),
+            ]
+        );
+        assert_eq!(whole("(cd a; b)")[1], (1, "b".to_string(), 1, 0, none()));
     }
 
     #[test]

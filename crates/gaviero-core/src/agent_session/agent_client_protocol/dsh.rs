@@ -8,7 +8,9 @@ use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result, anyhow};
+use sha2::{Digest, Sha256};
 
+use crate::agent_guard::write_rail::WriteRail;
 use crate::agent_session::tool_agent::config::ApiClientConfig;
 use crate::context_planner::types::McpCapabilities;
 use crate::mcp::resolver::resolve_shim_binary;
@@ -244,12 +246,73 @@ impl DshLaunchSpec {
                 }
             }
         }
+        // The scratch folders: writable in dsh's sandbox, which otherwise
+        // allows the workspace only, with the temporary files in the first.
+        if let Some(rail) = WriteRail::resolve(workspace_root, additional_roots, false) {
+            let granted = if self.skip_api_key {
+                true
+            } else if let Some(dir) = acp_patch_dir() {
+                let body = sandbox_patch_body(rail.scratch());
+                patches.push(ensure_patch_file(&dir, &sandbox_patch_file(&body), &body)?);
+                true
+            } else {
+                tracing::warn!(
+                    "dsh: cannot locate ~/.gaviero; the scratch folders stay read-only for dsh"
+                );
+                false
+            };
+            // Without the grant a command could not write its temporary
+            // files. dsh's Windows sandbox ignores it.
+            if granted && !cfg!(windows) {
+                cmd.envs(rail.temp_env());
+            }
+        }
         let patch_refs: Vec<&Path> = patches.iter().map(|p| p.as_path()).collect();
         cmd.args(self.launch_args(&patch_refs));
         cmd.current_dir(workspace_root);
         cmd.env("NO_COLOR", "1");
         Ok(cmd)
     }
+}
+
+/// The dsh patch overlay that makes `scratch` writable in dsh's sandbox.
+///
+/// A patch replaces the whole `config` of the row it names, so the two values
+/// dsh's own profiles set there are repeated. dsh wants physical folders: a
+/// path with a link in it is not granted.
+pub fn sandbox_patch_body(scratch: &[std::path::PathBuf]) -> String {
+    let mut body = String::from(
+        "# Written by gaviero; regenerated on every dsh: launch. Do not edit.\n\
+         # agent.permissions.scratchFolders, writable for dsh's shell and edit tools.\n\
+         - id: sandbox-policy\n\
+         \x20 config:\n\
+         \x20   mode: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'\n\
+         \x20   workspaceRoot: !!js process.cwd()\n\
+         \x20   additionalWritableRoots:\n",
+    );
+    for folder in scratch {
+        let real = std::fs::canonicalize(folder)
+            .map(|real| crate::util::fs::simplify_path(&real))
+            .unwrap_or_else(|_| folder.clone());
+        body.push_str(&format!("      - {}\n", yaml_path(&real)));
+    }
+    body
+}
+
+/// The name of the file for `body`. It differs per list of folders, since
+/// every workspace's dsh reads its patches from one folder.
+fn sandbox_patch_file(body: &str) -> String {
+    let digest = format!("{:x}", Sha256::digest(body.as_bytes()));
+    format!("gaviero-sandbox-{}.patch.yml", &digest[..12])
+}
+
+/// `path` as a quoted YAML value, with `/` between its parts.
+fn yaml_path(path: &Path) -> String {
+    let slashy = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace('\'', "''");
+    format!("'{slashy}'")
 }
 
 /// `~/.gaviero/dsh/` — per-machine, so it ignores `GAVIERO_ROOT`.
@@ -332,11 +395,7 @@ pub fn skills_patch_body(dirs: &[std::path::PathBuf]) -> String {
     body.push_str("  config:\n");
     body.push_str("    customSkillDirs:\n");
     for dir in dirs {
-        let slashy = dir
-            .to_string_lossy()
-            .replace('\\', "/")
-            .replace('\'', "''");
-        body.push_str(&format!("      - '{slashy}'\n"));
+        body.push_str(&format!("      - {}\n", yaml_path(dir)));
     }
     body
 }
@@ -886,6 +945,37 @@ mod tests {
         let second = ensure_patch_file(dir.path(), DSH_SKILLS_PATCH_FILE, &body).unwrap();
         assert_eq!(first, second);
         assert_eq!(std::fs::read_to_string(&first).unwrap(), body);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sandbox_patch_grants_the_scratch_folders_and_keeps_the_mode() {
+        let dir = tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap().join("it's");
+        std::fs::create_dir(&real).unwrap();
+        let scratch = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &scratch).unwrap();
+        let body = sandbox_patch_body(&[scratch.clone(), "/gone".into()]);
+        let quoted = real.to_string_lossy().replace('\'', "''");
+        assert!(body.ends_with(&format!("      - '{quoted}'\n      - '/gone'\n")), "{body}");
+        assert!(body.contains("\n- id: sandbox-policy\n  config:\n    mode: !!js "), "{body}");
+        assert!(body.contains("\n    workspaceRoot: !!js process.cwd()\n"), "{body}");
+
+        let other = sandbox_patch_body(&[scratch]);
+        assert_ne!(sandbox_patch_file(&body), sandbox_patch_file(&other));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temporary_files_go_to_the_scratch_folder() {
+        let dir = tempdir().unwrap();
+        let (ws, scratch) = crate::agent_guard::write_rail::tests::rail_layout(dir.path());
+        let mut spec = DshLaunchSpec::from_workspace_root(&ws, &[]);
+        spec.skip_api_key = true;
+        let cmd = spec.build_command(&ws, &[]).unwrap();
+        let temp = cmd.as_std().get_envs().find(|(key, _)| *key == "TMPDIR");
+        let temp = temp.and_then(|(_, value)| value).expect("TMPDIR");
+        assert_eq!(Path::new(temp), scratch.join("tmp"));
     }
 
     #[test]

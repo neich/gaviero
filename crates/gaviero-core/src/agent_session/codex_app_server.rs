@@ -42,6 +42,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::acp::client::{propose_delete, propose_write};
+use crate::agent_guard::write_rail::{self, WriteRail};
 use crate::context_planner::{ContinuityHandle, ContinuityMode};
 use crate::observer::AcpObserver;
 use crate::swarm::backend::shared::{
@@ -342,6 +343,9 @@ struct ReviewContext {
     agent_id: String,
     conv_id: Option<String>,
     tool_surface: AgentToolSurface,
+    /// Where a command the sandbox is lifted for may write; `None` without a
+    /// scratch folder.
+    writes: Option<WriteRail>,
     /// `AgentOptions::host_capture`: approved edits stay on disk and the host
     /// reviews the turn's changes; the snapshot only serves the approval
     /// drift check, never a revert → re-propose.
@@ -450,9 +454,13 @@ impl CodexAppServerSession {
         let mut allowed_roots = vec![primary_root.clone()];
         // Workspace siblings plus `agent.permissions.scratchFolders`: file
         // changes are accepted in both.
-        let scratch =
-            crate::agent_guard::scratch_folders_for(&args.workspace_root, &args.additional_roots);
-        for root in args.additional_roots.iter().chain(scratch.iter()) {
+        let writes = WriteRail::resolve(
+            &args.workspace_root,
+            &args.additional_roots,
+            !args.options.auto_approve,
+        );
+        let scratch = writes.as_ref().map(WriteRail::scratch).unwrap_or_default();
+        for root in args.additional_roots.iter().chain(scratch) {
             let Some(root) = normalize_lexically(root) else {
                 continue;
             };
@@ -472,6 +480,7 @@ impl CodexAppServerSession {
             agent_id: args.agent_id,
             conv_id: args.conv_id,
             tool_surface,
+            writes,
             host_capture: args.options.host_capture,
         };
 
@@ -499,6 +508,7 @@ impl CodexAppServerSession {
             cmd.arg(arg);
         }
         cmd.current_dir(&self.workspace_root).env("NO_COLOR", "1");
+        cmd.envs(self.review.writes.iter().flat_map(WriteRail::temp_env));
         crate::mcp::apply_codex_http_token(&mut cmd, &self.workspace_root);
         cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -1120,7 +1130,23 @@ async fn command_execution_is_safe_to_approve(
         tracing::debug!("declining Codex command: missing command payload");
         return false;
     };
-    match review.tool_surface.decide_command(&command) {
+    let decision = review.tool_surface.decide_command(&command);
+    if decision != CommandDecision::Deny
+        && let Some(writes) = &review.writes
+        && let Some(reason) = outside_write(value, &command, writes, review)
+    {
+        return writes.ask
+            && is_ready_to_ask(value, &command, active_turn, review).await
+            && write_rail::ask_user(
+                review.observer.as_ref(),
+                &reason,
+                &command,
+                &serde_json::json!({ "command": command }),
+            )
+            .await
+            .is_ok();
+    }
+    match decision {
         CommandDecision::Deny => {
             tracing::debug!(command, "declining Codex command: tool surface or denylist");
             false
@@ -1143,28 +1169,49 @@ async fn command_execution_is_safe_to_approve(
             // cargo verification keeps its prompt-free lane; anything else
             // asks the user through the same `on_permission_request` channel
             // Claude's control protocol and the in-process tool-agent use.
-            // Network escalations are never prompted: the prompt shows only
-            // the command line, so the user could not see what they grant.
             if parse_cargo_verification_request(value, review).is_ok() {
                 return cargo_verification_is_safe_to_approve(value, active_turn, review).await;
             }
-            if value
-                .pointer("/params/networkApprovalContext")
-                .is_some_and(|context| !context.is_null())
-            {
-                tracing::debug!(command, "declining Codex command: network escalation");
-                return false;
-            }
-            if let Err(e) = validate_additional_permissions(value, review) {
-                tracing::debug!(error = %e, command, "declining Codex command: extra permissions");
-                return false;
-            }
-            if active_turn.lock().await.is_none() {
-                return false;
-            }
-            prompt_for_command(&command, review).await
+            is_ready_to_ask(value, &command, active_turn, review).await
+                && prompt_for_command(&command, review).await
         }
     }
+}
+
+/// Why `command` writes outside the workspace and the scratch folders, when
+/// its text says so ([`WriteRail::command_refusal`]).
+fn outside_write(
+    value: &serde_json::Value,
+    command: &str,
+    writes: &WriteRail,
+    review: &ReviewContext,
+) -> Option<String> {
+    let cwd = value.pointer("/params/cwd").and_then(|cwd| cwd.as_str());
+    let cwd = review.primary_root.join(cwd.unwrap_or_default());
+    writes.command_refusal(command, &cwd)
+}
+
+/// Whether the user may be asked about a command. Network escalations and
+/// extra permissions are never prompted: the prompt shows only the command
+/// line, so the user could not see what they grant.
+async fn is_ready_to_ask(
+    value: &serde_json::Value,
+    command: &str,
+    active_turn: &SharedActiveTurn,
+    review: &ReviewContext,
+) -> bool {
+    if value
+        .pointer("/params/networkApprovalContext")
+        .is_some_and(|context| !context.is_null())
+    {
+        tracing::debug!(command, "declining Codex command: network escalation");
+        return false;
+    }
+    if let Err(e) = validate_additional_permissions(value, review) {
+        tracing::debug!(error = %e, command, "declining Codex command: extra permissions");
+        return false;
+    }
+    active_turn.lock().await.is_some()
 }
 
 /// Ask the host to approve a command that is available but not
@@ -2305,6 +2352,7 @@ mod tests {
             agent_id: "codex-test".to_string(),
             conv_id: None,
             tool_surface: AgentToolSurface::unrestricted_unattended(),
+            writes: None,
             host_capture: false,
         }
     }
@@ -3414,6 +3462,42 @@ url = "https://example/mcp/"
             dir.path(),
         );
         assert!(!command_execution_is_safe_to_approve(&denied, &active_turn, &review).await);
+        assert_eq!(observer.prompted.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_command_that_writes_elsewhere_asks_under_its_own_name() {
+        use crate::agent_session::tool_agent::policy::ScriptingObserver;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ws, scratch) = crate::agent_guard::write_rail::tests::rail_layout(dir.path());
+        let mut review = review_context(&ws, test_write_gate());
+        review.tool_surface = AgentToolSurface::full_bash_approved();
+        review.writes = WriteRail::resolve(&ws, &[] as &[PathBuf], true);
+        let observer = Arc::new(ScriptingObserver {
+            allow: true,
+            prompted: std::sync::Mutex::new(vec![]),
+        });
+        review.observer = observer.clone();
+        let (tx, _rx) = mpsc::channel(1);
+        let active_turn = Arc::new(Mutex::new(Some(ActiveTurn::new(tx))));
+
+        let in_scratch = format!("touch {}", scratch.join("a").display());
+        let request = command_request(serde_json::json!(in_scratch), &ws);
+        assert!(command_execution_is_safe_to_approve(&request, &active_turn, &review).await);
+        assert!(observer.prompted.lock().unwrap().is_empty());
+
+        // The form Codex sends a command in.
+        let outside = serde_json::json!("/bin/bash -lc 'touch ../other/a'");
+        let request = command_request(outside, &ws);
+        assert!(command_execution_is_safe_to_approve(&request, &active_turn, &review).await);
+        let asked = observer.prompted.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].starts_with(write_rail::OUTSIDE_WRITE_TOOL_NAME), "{asked:?}");
+
+        // Nobody to ask: declined.
+        review.writes = WriteRail::resolve(&ws, &[] as &[PathBuf], false);
+        assert!(!command_execution_is_safe_to_approve(&request, &active_turn, &review).await);
         assert_eq!(observer.prompted.lock().unwrap().len(), 1);
     }
 

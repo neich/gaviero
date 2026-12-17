@@ -32,12 +32,16 @@
 //! set ([`SensitivePolicy::with_session_read_folders`], checked by
 //! [`check_session_read_folder`]); `/reset`, `/clear` and `/handoff` drop them.
 //!
-//! `agent.permissions.scratchFolders` ([`scratch_folders`]) widens the
-//! writable set with folders outside the workspace where the agent works
-//! without prompts — downloads, clones, worktrees, experiments. Same
-//! exclusions as the read-only folders (no turn capture, indexing, memory
-//! scope or `GAVIERO.md`), but reads and writes are both allowed; the
-//! sensitive-file denies still apply inside them.
+//! `agent.permissions.scratchFolders` ([`scratch_folders`]) is the one place
+//! outside the workspace for an agent's files — downloads, clones, worktrees,
+//! experiments, test output — and every agent reads and writes there without
+//! prompts. Same exclusions as the read-only folders (no turn capture,
+//! indexing, memory scope or `GAVIERO.md`); the sensitive-file denies still
+//! apply inside them. What is in them may be deleted at any time. Three
+//! things keep agents to it: the system prompt says so
+//! ([`scratch_folders_block`]), temporary files of every program an agent
+//! starts go there (`TMPDIR`, [`write_rail::WriteRail::temp_env`]), and a
+//! write anywhere else asks the user or is refused ([`write_rail`]).
 
 pub mod agy;
 pub mod claude;
@@ -45,6 +49,7 @@ pub mod codex;
 pub mod cursor;
 pub mod hook;
 pub mod hook_policy;
+pub mod write_rail;
 
 use std::path::{Path, PathBuf};
 
@@ -157,12 +162,16 @@ pub fn read_only_folders(
 }
 
 /// The `agent.permissions.scratchFolders` a session over `workspace_root`
-/// plus `additional_roots` may read and write: existing directories,
-/// deduplicated, that neither lie inside nor contain a workspace folder. An
-/// entry inside one is already writable (and its writes reviewed); an entry
-/// containing one would let writes to that folder escape turn review. An
-/// entry inside a `read.extraFolders` folder is skipped too: the read-only
-/// rule wins there. Each skip logs a warning.
+/// plus `additional_roots` may read and write: directories, deduplicated,
+/// that neither lie inside nor contain a workspace folder. An entry inside
+/// one is already writable (and its writes reviewed); an entry containing one
+/// would let writes to that folder escape turn review. An entry inside a
+/// `read.extraFolders` folder is skipped too: the read-only rule wins there.
+/// Each skip logs a warning.
+///
+/// A missing folder is created: everything in a scratch folder may be
+/// deleted, so the folder itself may be gone too, and without it agents would
+/// have no place left but `/tmp`.
 ///
 /// Unlike workspace folders, scratch folders get no turn capture, indexing,
 /// memory scope or `GAVIERO.md` discovery — they hold downloaded packages,
@@ -182,12 +191,12 @@ pub fn scratch_folders(
             continue;
         }
         seen.push(key.clone());
-        let skip = if !folder.is_dir() {
-            Some("is not a directory")
-        } else if roots.iter().any(|r| within(&key, r) || within(r, &key)) {
+        let skip = if roots.iter().any(|r| within(&key, r) || within(r, &key)) {
             Some("overlaps a workspace folder")
         } else if read_only.iter().any(|r| within(&key, r)) {
             Some("lies inside an agent.permissions.read.extraFolders entry")
+        } else if !folder.is_dir() && std::fs::create_dir_all(folder).is_err() {
+            Some("is not a directory and cannot be created")
         } else {
             None
         };
@@ -227,10 +236,16 @@ pub fn scratch_folders_block(folders: &[PathBuf]) -> Option<String> {
         "<scratch_folders>\n\
          These folders are outside the workspace and yours to use without asking: \
          read, create, edit and delete files there, and run commands in them. \
-         Put downloaded packages, cloned repositories, git worktrees, throwaway \
-         scripts and experiments here instead of elsewhere outside the workspace. \
-         Changes here are not part of the user's review, so never use them to \
-         change the workspace itself.\n",
+         They are the only place outside the workspace where you may write: put \
+         temporary files, test runs, build output, downloaded packages, cloned \
+         repositories, git worktrees, throwaway scripts and experiments here, and \
+         never in /tmp, the home folder or a folder beside the workspace. `TMPDIR` \
+         already points into the first one.\n\
+         Anything here may be deleted at any time. A result worth keeping, and the \
+         only copy of anything, belongs in the workspace, together with the script \
+         or the steps that produce it, so that what is here can always be made \
+         again. Changes here are not part of the user's review, so never use them \
+         to change the workspace itself.\n",
     );
     for folder in folders {
         out.push_str(&format!("- {}\n", folder.display()));
@@ -613,15 +628,26 @@ pub(crate) mod tests {
             &[
                 scratch.to_str().unwrap(),
                 "../scratch",         // duplicate
-                "../missing",         // not a directory
+                "../a-file",          // not a directory
                 "sub",                // inside the workspace folder
                 dir.path().to_str().unwrap(), // contains the workspace folder
                 "",
             ],
         );
+        std::fs::write(dir.path().join("a-file"), "").unwrap();
         assert_eq!(scratch_folders_for(&ws, &[] as &[PathBuf]), vec![scratch.clone()]);
         // Scratch folders are not read-only folders.
         assert!(read_only_folders_for(&ws, &[] as &[PathBuf]).is_empty());
+    }
+
+    #[test]
+    fn a_deleted_scratch_folder_is_created_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        write_scratch_settings(&ws, &[], &["../gone/scratch"]);
+        let scratch = dir.path().join("gone/scratch");
+        assert_eq!(scratch_folders_for(&ws, &[] as &[PathBuf]), vec![scratch.clone()]);
+        assert!(scratch.is_dir());
     }
 
     #[test]

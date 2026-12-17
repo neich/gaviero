@@ -5,7 +5,8 @@
 //! `<folder>/.agents/hooks.json` (`gaviero-cli --hook agy:pre-tool-use`) three
 //! variables through agy's environment, which agy passes on to hook commands:
 //! the workspace root, the rules resolved from the settings at spawn and the
-//! conversation's `/add-dir` read grants.
+//! conversation's `/add-dir` read grants. `TMPDIR` points into the first
+//! scratch folder.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::agent_guard::hook_policy::{HOOK_POLICY_ENV, HookPolicy};
+use crate::agent_guard::write_rail::WriteRail;
 use crate::util::spawn::{agent_command, resolve_program};
 
 pub const DEFAULT_AGY_COMMAND: &str = "agy";
@@ -153,19 +155,22 @@ impl AgyLaunchSpec {
     /// The spawn command, through [`agent_command`] so the egress proxy
     /// environment applies. agy passes its environment on to hook commands,
     /// which is how the hook learns the workspace root, the settings as they
-    /// are now ([`HookPolicy`]) and the `/add-dir` grants of this
-    /// conversation.
+    /// are now ([`HookPolicy`]), where the agent may write (`writes`) and the
+    /// `/add-dir` grants of this conversation.
     pub fn build_command(
         &self,
         workspace_root: &Path,
         session_read_folders: &[PathBuf],
+        writes: Option<WriteRail>,
     ) -> Result<tokio::process::Command> {
         let mut cmd = agent_command(&self.command);
         cmd.args(self.launch_args());
         cmd.current_dir(workspace_root);
         cmd.env("NO_COLOR", "1");
         cmd.env(crate::agent_guard::hook::HOOK_ROOT_ENV, workspace_root);
+        cmd.envs(writes.iter().flat_map(WriteRail::temp_env));
         let hook_policy = HookPolicy::resolve(workspace_root)
+            .with_writes(writes)
             .to_env()
             .context("hook policy for agy")?;
         cmd.env(HOOK_POLICY_ENV, hook_policy);
@@ -446,7 +451,8 @@ mod tests {
                 .find(|(k, _)| *k == OsStr::new(key))
                 .and_then(|(_, v)| v.map(|v| v.to_os_string()))
         };
-        let plain = spec.build_command(dir.path(), &[]).unwrap();
+        let plain = spec.build_command(dir.path(), &[], None).unwrap();
+        assert!(env_of(&plain, "TMPDIR").is_none());
         assert_eq!(
             env_of(&plain, crate::agent_guard::hook::HOOK_ROOT_ENV),
             Some(dir.path().as_os_str().to_os_string())
@@ -457,9 +463,18 @@ mod tests {
         assert_eq!(policy.root, dir.path());
 
         let grants = vec![dir.path().join("a"), dir.path().join("b")];
-        let granted = spec.build_command(dir.path(), &grants).unwrap();
+        let granted = spec.build_command(dir.path(), &grants, None).unwrap();
         let joined = env_of(&granted, HOOK_READ_FOLDERS_ENV).expect("grants env");
         assert_eq!(std::env::split_paths(&joined).collect::<Vec<_>>(), grants);
+
+        let (ws, scratch) = crate::agent_guard::write_rail::tests::rail_layout(dir.path());
+        let rail = WriteRail::resolve(&ws, &[] as &[PathBuf], false);
+        let railed = spec.build_command(&ws, &[], rail.clone()).unwrap();
+        let value = env_of(&railed, HOOK_POLICY_ENV).expect("policy env");
+        let policy = HookPolicy::from_env(value.to_str().unwrap()).unwrap();
+        assert_eq!(policy.writes, rail);
+        let temp = env_of(&railed, "TMPDIR").expect("temp env");
+        assert_eq!(Path::new(&temp), scratch.join("tmp"));
     }
 
     /// Without the rules the hook would read settings the agent can edit, so
@@ -479,7 +494,7 @@ mod tests {
             args: vec![],
             fake: false,
         };
-        let error = format!("{:#}", spec.build_command(dir.path(), &[]).unwrap_err());
+        let error = format!("{:#}", spec.build_command(dir.path(), &[], None).unwrap_err());
         assert!(error.starts_with("hook policy for agy: "), "{error}");
     }
 

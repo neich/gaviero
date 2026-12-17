@@ -354,6 +354,24 @@ pub(crate) fn resolve_read_folder(raw: &str, base: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
+/// The folder that `folder`, in a linked git worktree, stands for in the main
+/// checkout; `None` outside one. A normal checkout costs a few `stat`s.
+fn checkout_of_worktree(folder: &Path) -> Option<PathBuf> {
+    let root = folder.ancestors().find(|dir| dir.join(".git").exists())?;
+    if !root.join(".git").is_file() {
+        return None;
+    }
+    let repo = git2::Repository::open(root).ok()?;
+    let state = crate::util::fs::simplify_path(repo.path());
+    // `<checkout>/.git/worktrees/<name>`. A submodule also has a `.git` file;
+    // a bare repository has no checkout.
+    let git_dir = state.ancestors().nth(2)?;
+    if !repo.is_worktree() || git_dir.file_name()? != ".git" {
+        return None;
+    }
+    Some(git_dir.parent()?.join(folder.strip_prefix(root).ok()?))
+}
+
 impl SensitivePolicy {
     /// A policy exempting nothing — the block-list is absolute.
     pub fn strict() -> Self {
@@ -428,6 +446,16 @@ impl SensitivePolicy {
             };
             policy.read_folders = folders(EXTRA_FOLDERS);
             policy.scratch_folders = folders(SCRATCH_FOLDERS);
+        }
+        // A swarm agent's worktree lies in a cache folder, away from the
+        // project's settings (and a relative entry in a committed settings
+        // file means a folder beside the checkout), but the scratch folders
+        // are the same for everyone who works on the project.
+        if let Some(checkout) = checkout_of_worktree(workspace_root) {
+            let mut scratch = Self::resolve(&checkout).scratch_folders;
+            // What lies in the checkout is the user's, not the worktree's.
+            scratch.retain(|dir| !dir.starts_with(&checkout) && !checkout.starts_with(dir));
+            policy.scratch_folders = scratch;
         }
         policy
     }
@@ -704,6 +732,36 @@ mod tests {
             read_only_paths: vec![],
             interface_contracts: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn a_worktree_uses_the_scratch_folders_of_its_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let checkout = base.join("repo");
+        std::fs::create_dir_all(checkout.join("app/.gaviero")).unwrap();
+        let repo = git2::Repository::init(&checkout).unwrap();
+        let who = git2::Signature::now("Test", "test@test.com").unwrap();
+        let tree = repo.find_tree(repo.index().unwrap().write_tree().unwrap()).unwrap();
+        repo.commit(Some("HEAD"), &who, &who, "first", &tree, &[]).unwrap();
+        std::fs::create_dir(base.join("cache")).unwrap();
+        let worktree = base.join("cache/agent");
+        repo.worktree("agent", &worktree, None).unwrap();
+        std::fs::create_dir(worktree.join("app")).unwrap();
+
+        // `inside` is the user's own checkout, which the agent must not touch.
+        let settings = serde_json::json!({"agent": {"permissions": {
+            "scratchFolders": ["../../scratch", "inside"],
+            "read": {"extraFolders": ["../../docs"]},
+        }}});
+        let path = checkout.join("app/.gaviero/settings.json");
+        std::fs::write(path, settings.to_string()).unwrap();
+
+        let policy = SensitivePolicy::resolve(&worktree.join("app"));
+        assert_eq!(policy.scratch_folders(), [base.join("scratch")]);
+        assert!(!policy.read_folders().contains(&base.join("docs")));
+        assert_eq!(checkout_of_worktree(&checkout.join("app")), None);
+        assert_eq!(checkout_of_worktree(&base), None);
     }
 
     #[test]
