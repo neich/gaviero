@@ -56,6 +56,11 @@ chrono = "0.4.44"
 # `/remote` pairing QR rendered into the chat panel (Plan A A6).
 qrcode = { version = "0.14", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+# poll / alarm / _exit: leaving when the terminal is gone
+# (platform::watch_terminal). Same version as gaviero-core's.
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 # SetConsoleCtrlHandler for the Ctrl+C/Ctrl+Break → key-event forwarder
 # (platform::install_console_ctrl_forwarder). 0.59 is already in-tree.

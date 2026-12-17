@@ -264,6 +264,10 @@ impl Drop for TerminalGuard {
 }
 
 fn main() -> Result<()> {
+    // Before anything else, and whatever this process becomes: no gaviero
+    // may keep running once its terminal is gone.
+    platform::watch_terminal();
+
     // Session host (`gaviero --sessions`): a separate program sharing this
     // binary. Checked first — before the probe below, so a host started with
     // `GAVIERO_INPUT_PROBE` stays a host and only its children become
@@ -667,21 +671,22 @@ async fn run(cli: Cli) -> Result<bool> {
         let reported = write_session_path(&mut terminal, &reported_path)
             .and_then(|()| write_session_status(&mut terminal, &status));
         if let Err(e) = reported
-            && !platform::hung_up()
+            && !platform::terminal_lost()
         {
             return Err(e.into());
         }
         session_status = Some(status);
     }
-    // Writes to the terminal fail once it has hung up (`platform::hung_up`):
-    // then the loop just ends, so the session is still saved below.
+    // Writes to the terminal fail once it has hung up
+    // (`platform::terminal_lost`): then the loop just ends, so the session is
+    // still saved below.
     loop {
         if platform::hung_up() {
             break;
         }
         if app.needs_full_redraw {
             if let Err(e) = terminal.clear() {
-                if platform::hung_up() {
+                if platform::terminal_lost() {
                     break;
                 }
                 return Err(e.into());
@@ -691,7 +696,7 @@ async fn run(cli: Cli) -> Result<bool> {
         }
         if needs_render {
             if let Err(e) = draw_frame(&mut terminal, &mut app) {
-                if platform::hung_up() {
+                if platform::terminal_lost() {
                     break;
                 }
                 return Err(e.into());
@@ -706,7 +711,7 @@ async fn run(cli: Cli) -> Result<bool> {
             let status = app.session_host_status();
             if status != *last {
                 if let Err(e) = write_session_status(&mut terminal, &status) {
-                    if platform::hung_up() {
+                    if platform::terminal_lost() {
                         break;
                     }
                     return Err(e.into());

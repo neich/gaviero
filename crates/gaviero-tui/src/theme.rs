@@ -128,7 +128,19 @@ pub const RAW_PASTE_MIN_CHARS: usize = 16;
 /// noticing (pane respawn / vt100 reset; psmux gates click forwarding on
 /// it). Re-writing the enable sequences is idempotent, so a short interval
 /// is safe; 24 bytes every 2 s is negligible next to frame output.
+#[cfg(windows)]
 pub const VT_MOUSE_REASSERT_MS: u64 = 2000;
+/// Off Windows only the bracketed-paste request is written again, and an idle
+/// gaviero writes nothing else. Over SSH that decides when the remote `sshd`
+/// notices that the client vanished without a goodbye, and with that how long
+/// gaviero stays behind there:
+/// - it must write now and then: without `ClientAliveInterval`, `sshd` finds
+///   out only when TCP gives up on something it sent;
+/// - it must stay quiet in between: `sshd` checks on the client only after
+///   `ClientAliveInterval` seconds (15 to 60, usually) without any output, so
+///   a write every 2 s switched that check off.
+#[cfg(not(windows))]
+pub const VT_MOUSE_REASSERT_MS: u64 = 60_000;
 
 /// How long mouse reporting stays off after a Ctrl+wheel reaches gaviero,
 /// so the host terminal can zoom its font (`App::begin_zoom_passthrough`).

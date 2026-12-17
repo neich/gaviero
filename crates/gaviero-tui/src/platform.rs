@@ -269,8 +269,23 @@ pub fn ignore_console_interrupts() {
 #[cfg(not(windows))]
 pub fn ignore_console_interrupts() {}
 
-/// Set once SIGHUP or SIGTERM arrived ([`install_hangup_forwarder`]).
+/// Set once the terminal is gone or SIGTERM arrived ([`hang_up`]).
 static HUNG_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The TUI's event channel, once its event loop can save and leave
+/// ([`install_hangup_forwarder`]).
+#[cfg(unix)]
+static HANG_UP_TX: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<crate::event::Event>> =
+    std::sync::OnceLock::new();
+
+/// The terminal gaviero runs in ([`watch_terminal`]).
+#[cfg(unix)]
+static TERMINAL: std::sync::OnceLock<std::os::fd::RawFd> = std::sync::OnceLock::new();
+
+/// How long gaviero may take to save its session and exit once its terminal
+/// is gone; the kernel ends it then ([`hang_up`]).
+#[cfg(unix)]
+const HANG_UP_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The terminal hung up or the process was asked to terminate: drawing will
 /// fail from now on, and the TUI should only save and leave.
@@ -278,13 +293,116 @@ pub fn hung_up() -> bool {
     HUNG_UP.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// [`hung_up`] for a write to the terminal that just failed: asks the
+/// terminal itself, because the write can fail a moment before the hang-up is
+/// noticed, and the session must be saved then too.
+pub fn terminal_lost() -> bool {
+    #[cfg(unix)]
+    if !hung_up() && TERMINAL.get().is_some_and(|&fd| poll_terminal(fd, 0) == Terminal::Gone) {
+        hang_up("the terminal is gone");
+    }
+    hung_up()
+}
+
+/// Leave, whatever state gaviero is in: no process may outlive its terminal
+/// (a closed SSH connection would leave it running on the remote machine).
+/// With an event loop running, it quits through the normal save path
+/// ([`crate::event::Event::HangUp`]) within [`HANG_UP_GRACE`]. Before that (a
+/// launch prompt, the folder browser) and in the session host, which saves
+/// its state as it changes, there is nothing to save: the process ends now.
+#[cfg(unix)]
+fn hang_up(why: &str) {
+    if HUNG_UP.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let Some(tx) = HANG_UP_TX.get() else {
+        // SAFETY: ends the process; no handler or destructor runs.
+        unsafe { libc::_exit(1) }
+    };
+    // The deadline is the kernel's, so nothing in this process can hold it
+    // up: not a blocked event loop, nor a background job the async runtime
+    // waits for when it shuts down.
+    // SAFETY: plain calls; nothing else here uses SIGALRM.
+    unsafe {
+        libc::signal(libc::SIGALRM, libc::SIG_DFL);
+        libc::alarm(HANG_UP_GRACE.as_secs() as libc::c_uint);
+    }
+    tracing::info!("{why}: quitting through the normal exit path");
+    let _ = tx.send(crate::event::Event::HangUp);
+}
+
+/// What [`poll_terminal`] found.
+#[cfg(unix)]
+#[derive(PartialEq)]
+enum Terminal {
+    There,
+    Gone,
+    /// The system cannot poll this terminal (macOS: `/dev/tty`).
+    Unknown,
+}
+
+/// Whether the terminal `fd` is still there, waiting up to `wait_ms` for it
+/// to go. Reads nothing from it.
+#[cfg(unix)]
+fn poll_terminal(fd: std::os::fd::RawFd, wait_ms: i32) -> Terminal {
+    // No events asked for: only a hang-up or an error is reported.
+    let mut poll = libc::pollfd { fd, events: 0, revents: 0 };
+    // SAFETY: one valid pollfd.
+    if unsafe { libc::poll(&mut poll, 1, wait_ms) } <= 0 {
+        Terminal::There
+    } else if poll.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+        Terminal::Gone
+    } else {
+        Terminal::Unknown
+    }
+}
+
+/// Unix: from the first moment on, notice by itself that the terminal is gone
+/// and leave ([`hang_up`]). SIGHUP normally says so too, but it goes to the
+/// session leader and the foreground group only, and a parent may have left
+/// it ignored. Called first thing in `main`, whatever this process becomes.
+#[cfg(unix)]
+pub fn watch_terminal() {
+    use std::io::IsTerminal;
+    use std::os::fd::IntoRawFd;
+    // The terminal crossterm reads: stdin, else the controlling terminal.
+    let fd = if std::io::stdin().is_terminal() {
+        libc::STDIN_FILENO
+    } else if let Ok(tty) = std::fs::File::open("/dev/tty") {
+        tty.into_raw_fd()
+    } else {
+        return;
+    };
+    let _ = TERMINAL.set(fd);
+    let spawned = std::thread::Builder::new()
+        .name("terminal-watch".into())
+        .spawn(move || {
+            loop {
+                match poll_terminal(fd, 1000) {
+                    Terminal::There => {}
+                    Terminal::Gone => return hang_up("the terminal is gone"),
+                    Terminal::Unknown => return,
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("gaviero: could not watch the terminal: {e}");
+    }
+}
+
+/// Windows: closing the console ends every process attached to it.
+#[cfg(not(unix))]
+pub fn watch_terminal() {}
+
 /// Unix: turn SIGHUP (the terminal went away — an SSH tab closed or its
 /// connection dropped) and SIGTERM into [`crate::event::Event::HangUp`], so
 /// the TUI quits through its normal exit path and saves its session instead
-/// of dying on the default signal action. Must run inside the tokio runtime.
+/// of dying on the default signal action. From here on [`watch_terminal`]
+/// leaves that way too. Must run inside the tokio runtime.
 #[cfg(unix)]
 pub fn install_hangup_forwarder(tx: tokio::sync::mpsc::UnboundedSender<crate::event::Event>) {
     use tokio::signal::unix::{SignalKind, signal};
+    let _ = HANG_UP_TX.set(tx);
     let mut hangup = match signal(SignalKind::hangup()) {
         Ok(s) => s,
         Err(e) => {
@@ -301,11 +419,9 @@ pub fn install_hangup_forwarder(tx: tokio::sync::mpsc::UnboundedSender<crate::ev
     };
     tokio::spawn(async move {
         tokio::select! {
-            _ = hangup.recv() => tracing::info!("SIGHUP: quitting through the normal exit path"),
-            _ = terminate.recv() => tracing::info!("SIGTERM: quitting through the normal exit path"),
+            _ = hangup.recv() => hang_up("SIGHUP"),
+            _ = terminate.recv() => hang_up("SIGTERM"),
         }
-        HUNG_UP.store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = tx.send(crate::event::Event::HangUp);
     });
 }
 
