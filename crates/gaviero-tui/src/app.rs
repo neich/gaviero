@@ -786,6 +786,8 @@ impl App {
         }
         // Same insurance as mouse: mux/ConPTY can drop `?2004h`, and without
         // it Windows Terminal will not emit empty bracketed paste for images.
+        // Over SSH this write also lets the remote `sshd` notice a vanished
+        // client (`theme::VT_MOUSE_REASSERT_MS`): keep it on every platform.
         let _ = crate::platform::set_bracketed_paste(&mut stdout, true);
     }
 

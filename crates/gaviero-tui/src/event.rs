@@ -19,9 +19,8 @@ pub enum Event {
     Resize(u16, u16),
     /// Host terminal gained or lost OS window focus (crossterm focus-change).
     TerminalFocus(bool),
-    /// The controlling terminal hung up (SIGHUP) or SIGTERM arrived: quit
-    /// now through the normal exit path, without drawing
-    /// (`platform::install_hangup_forwarder`).
+    /// The terminal is gone or SIGTERM arrived: quit now through the normal
+    /// exit path, without drawing (`platform::hang_up`).
     #[cfg_attr(not(unix), allow(dead_code))]
     HangUp,
 
@@ -1029,6 +1028,44 @@ fn paste_char(event: &crossterm::event::Event) -> Option<char> {
     }
 }
 
+/// Read crossterm events and send them on until the event loop is gone.
+fn read_terminal(tx: &mpsc::UnboundedSender<Event>) {
+    use crossterm::event::Event as Input;
+
+    let wait = Duration::from_millis(crate::theme::CROSSTERM_POLL_MS);
+    while !tx.is_closed() {
+        match crossterm::event::poll(wait) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(_) => {
+                std::thread::sleep(wait);
+                continue;
+            }
+        }
+        // On Windows the read step coalesces paste bursts into a synthetic
+        // `Event::Paste` (see `read_crossterm_batch`), so one poll can yield
+        // several logical events; on Unix the batch holds a single event.
+        for event in read_crossterm_batch() {
+            let event = match event {
+                // Windows crossterm emits Press AND Release for every
+                // keystroke — forwarding both double-fires all input (Tier W1
+                // / PR-5). Keep Repeat: held keys must still repeat in
+                // editor/terminal panes. Unix emits Press only; unaffected.
+                Input::Key(key) if key.kind == crossterm::event::KeyEventKind::Release => continue,
+                Input::Key(key) => Event::Key(key),
+                Input::Mouse(mouse) => Event::Mouse(mouse),
+                Input::Resize(w, h) => Event::Resize(w, h),
+                Input::Paste(text) => Event::Paste(text),
+                Input::FocusGained => Event::TerminalFocus(true),
+                Input::FocusLost => Event::TerminalFocus(false),
+            };
+            if tx.send(event).is_err() {
+                return;
+            }
+        }
+    }
+}
+
 pub struct EventLoop {
     tx: mpsc::UnboundedSender<Event>,
     rx: Option<mpsc::UnboundedReceiver<Event>>,
@@ -1050,77 +1087,21 @@ impl EventLoop {
             .expect("EventLoop::take_rx called more than once")
     }
 
-    /// Spawn a background task that reads crossterm events and sends them.
+    /// Start the thread that reads crossterm events and sends them.
+    ///
+    /// A plain thread, never a tokio blocking task: the runtime waits for
+    /// those when it shuts down, and once the terminal has hung up crossterm's
+    /// reader never returns (its read loop takes end-of-file and `EIO` for
+    /// "try again"), so gaviero stayed running after its SSH connection
+    /// closed.
     pub fn spawn_crossterm_reader(&self) {
         let tx = self.tx.clone();
-        tokio::spawn(async move {
-            'outer: loop {
-                // Poll + read in a blocking thread. On Windows the read step
-                // coalesces paste bursts into a synthetic `Event::Paste`
-                // (see `read_crossterm_batch`), so one poll can yield several
-                // logical events; on Unix the batch holds a single event.
-                let batch = tokio::task::spawn_blocking(|| {
-                    if crossterm::event::poll(Duration::from_millis(
-                        crate::theme::CROSSTERM_POLL_MS,
-                    ))
-                    .unwrap_or(false)
-                    {
-                        read_crossterm_batch()
-                    } else {
-                        Vec::new()
-                    }
-                })
-                .await;
-
-                let batch = match batch {
-                    Ok(batch) => batch,
-                    Err(_) => break, // spawn_blocking failed
-                };
-
-                for event in batch {
-                    match event {
-                        crossterm::event::Event::Key(key) => {
-                            // Windows crossterm emits Press AND Release for
-                            // every keystroke — forwarding both double-fires
-                            // all input (Tier W1 / PR-5). Keep Repeat: held
-                            // keys must still repeat in editor/terminal
-                            // panes. Unix emits Press only; unaffected.
-                            if key.kind == crossterm::event::KeyEventKind::Release {
-                                continue;
-                            }
-                            if tx.send(Event::Key(key)).is_err() {
-                                break 'outer;
-                            }
-                        }
-                        crossterm::event::Event::Mouse(mouse) => {
-                            if tx.send(Event::Mouse(mouse)).is_err() {
-                                break 'outer;
-                            }
-                        }
-                        crossterm::event::Event::Resize(w, h) => {
-                            if tx.send(Event::Resize(w, h)).is_err() {
-                                break 'outer;
-                            }
-                        }
-                        crossterm::event::Event::Paste(text) => {
-                            if tx.send(Event::Paste(text)).is_err() {
-                                break 'outer;
-                            }
-                        }
-                        crossterm::event::Event::FocusGained => {
-                            if tx.send(Event::TerminalFocus(true)).is_err() {
-                                break 'outer;
-                            }
-                        }
-                        crossterm::event::Event::FocusLost => {
-                            if tx.send(Event::TerminalFocus(false)).is_err() {
-                                break 'outer;
-                            }
-                        }
-                    }
-                }
-            }
-        });
+        let spawned = std::thread::Builder::new()
+            .name("terminal-input".into())
+            .spawn(move || read_terminal(&tx));
+        if let Err(e) = spawned {
+            tracing::error!("could not start the input reader: {e}");
+        }
     }
 
     /// Spawn a file-system watcher on the given paths.
