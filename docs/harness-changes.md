@@ -14,6 +14,16 @@ How to keep it:
 
 ## Entries
 
+### 2026-12-17 — Scratch folders are the only place outside the workspace
+
+- Area: prompt block `<scratch_folders>`, permissions
+- Problem: agents used `/tmp`, the home folder and folders beside the repository for tests and clones, because the block only offered the scratch folders for downloads and experiments. Codex and dsh could not even write there.
+- Change: the block names them as the only place, says they may be deleted at any time, and asks for results and the script behind them in the workspace. `TMPDIR` points there, the Codex and dsh sandboxes open them, and a write elsewhere asks or is refused.
+- Expected: no new agent files in `/tmp`, the home folder or beside a repository. `decision: ask|deny` rows in `.gaviero/egress/hooks.ndjson` get rarer within two weeks and are real writes elsewhere, not misread commands.
+- Observed: before use, 6,000 past Claude calls of this project were put through the check: 160 stopped, every one looked at was a real write elsewhere. One small run each of Claude and `agy:`, and `dsh:` against a fake server: scratch and `mktemp` worked, the folder beside the repository was refused. A script that picks its own path is not seen. Effect on daily work: not measured yet.
+- Model: any
+- Status: open
+
 ### 2026-12-16 — Turns and runs record the gaviero version and the real model
 
 - Area: logs

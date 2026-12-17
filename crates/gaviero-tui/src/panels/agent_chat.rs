@@ -14,6 +14,8 @@ use std::time::Instant;
 use unicode_width::UnicodeWidthChar;
 use unicode_width::UnicodeWidthStr;
 
+use gaviero_core::agent_guard::write_rail::OUTSIDE_WRITE_TOOL_NAME;
+
 use crate::app::collapse_file_blocks;
 use crate::pictures::Pictures;
 use crate::theme;
@@ -157,10 +159,11 @@ fn next_request_id() -> String {
 }
 
 /// Tool names that say what *kind* of action is asked, not what it does:
-/// `Bash` runs any command (Claude, Codex, the in-process loop) and `acp` is
-/// every `dsh:` prompt. A session grant on one of them would be a blanket
-/// yes, so they are asked every time.
-const SESSION_UNGRANTABLE_TOOLS: &[&str] = &["Bash", "acp"];
+/// `Bash` runs any command (Claude, Codex, the in-process loop), `acp` is
+/// every `dsh:` prompt and [`OUTSIDE_WRITE_TOOL_NAME`] any place on disk. A
+/// session grant on one of them would be a blanket yes, so they are asked
+/// every time.
+const SESSION_UNGRANTABLE_TOOLS: &[&str] = &["Bash", "acp", OUTSIDE_WRITE_TOOL_NAME];
 
 fn session_grantable(tool_name: &str) -> bool {
     !SESSION_UNGRANTABLE_TOOLS.contains(&tool_name)
@@ -189,9 +192,11 @@ pub fn session_rules_allow(rules: &[String], tool_name: &str) -> bool {
 const EGRESS_TOOL_NAME: &str = "Network";
 
 /// Whether a `p` grant (see [`Conversation::turn_allow_all`]) answers a
-/// request for `tool_name`.
+/// request for `tool_name`. Not for a write outside the workspace and the
+/// scratch folders: turn review does not show such a file, so each one is
+/// the user's call.
 pub fn turn_allow_all_covers(tool_name: &str) -> bool {
-    tool_name != EGRESS_TOOL_NAME
+    tool_name != EGRESS_TOOL_NAME && tool_name != OUTSIDE_WRITE_TOOL_NAME
 }
 
 /// A pending permission request from the agent subprocess.
@@ -8478,7 +8483,7 @@ mod tests {
     #[test]
     fn session_grant_refuses_shell_questions_and_non_mcp_server_wide() {
         let mut state = AgentChatState::new();
-        for tool in ["Bash", "acp"] {
+        for tool in ["Bash", "acp", OUTSIDE_WRITE_TOOL_NAME] {
             park_plain_permission(&mut state, tool);
             assert_eq!(
                 state.grant_active_permission_for_session(false),
@@ -8529,6 +8534,7 @@ mod tests {
             assert!(state.session_allows_at(idx, tool, &empty), "{tool}");
         }
         assert!(!state.session_allows_at(idx, "Network", &empty));
+        assert!(!state.session_allows_at(idx, OUTSIDE_WRITE_TOOL_NAME, &empty));
         let question = serde_json::json!({
             "questions": [{"question": "Which?", "options": [{"label": "A"}]}]
         });
