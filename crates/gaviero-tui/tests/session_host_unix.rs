@@ -66,6 +66,8 @@ fn kitty_keys_reach_a_gaviero_tab_as_legacy_vt() {
         ("\x1b[49:33;4u", "KEY Char('!') KeyModifiers(ALT) Press"),
         // Alt+Shift+A without it: still ESC A.
         ("\x1b[97;4u", "KEY Char('A') KeyModifiers(SHIFT | ALT) Press"),
+        // Alt+-: back from a followed link.
+        ("\x1b[45;3u", "KEY Char('-') KeyModifiers(ALT) Press"),
         // Ctrl+R, and plain Enter keeps its legacy byte.
         ("\x1b[114;5u", "KEY Char('r') KeyModifiers(CONTROL) Press"),
         ("\r", "KEY Enter KeyModifiers(0x0) Press"),
