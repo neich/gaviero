@@ -1858,51 +1858,63 @@ fn list_workspace_dirs(root: &std::path::Path, limit: usize, excludes: &[String]
     list_workspace_entries(root, limit, excludes, true)
 }
 
+/// Paths under `root`, at most `limit`, level by level and in name order
+/// within a folder: when the limit cuts the list, the deepest paths go first
+/// and the same ones every time. Skips `.git`, `files.exclude` and gaviero's
+/// own state in `.gaviero/` (turn snapshots, history, databases), which no
+/// `@` reference may read and which can hold thousands of files.
 fn list_workspace_entries(
     root: &std::path::Path,
     limit: usize,
     excludes: &[String],
     want_dirs: bool,
 ) -> Vec<String> {
-    let mut files = Vec::new();
-    fn walk(
-        dir: &std::path::Path,
-        prefix: &str,
-        files: &mut Vec<String>,
-        limit: usize,
-        excludes: &[String],
-        want_dirs: bool,
-    ) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
+    let mut found = Vec::new();
+    let mut queue = std::collections::VecDeque::from([(root.to_path_buf(), String::new())]);
+    while let Some((dir, prefix)) = queue.pop_front() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
         };
-        for entry in entries.flatten() {
-            if files.len() >= limit {
-                return;
+        let in_gaviero = dir
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(".gaviero"));
+        let mut entries: Vec<(String, bool)> = read
+            .flatten()
+            .filter(|entry| {
+                !in_gaviero
+                    || gaviero_core::scope_enforcer::read_floor_match(&entry.path()).is_none()
+            })
+            .map(|entry| {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                (name, is_dir)
+            })
+            .filter(|(name, _)| name != ".git")
+            .collect();
+        entries.sort_by(|a, b| {
+            a.0.to_lowercase()
+                .cmp(&b.0.to_lowercase())
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        for (name, is_dir) in entries {
+            if found.len() >= limit {
+                return found;
             }
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name == ".git" {
-                continue;
-            }
-            let rel_path = format!("{}{}", prefix, name);
+            let rel_path = format!("{prefix}{name}");
             if matches_exclude(&rel_path, excludes) {
                 continue;
             }
-            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                let inner = format!("{}/", rel_path);
+            if is_dir {
+                queue.push_back((dir.join(&name), format!("{rel_path}/")));
                 if want_dirs {
-                    files.push(rel_path);
+                    found.push(rel_path);
                 }
-                walk(&entry.path(), &inner, files, limit, excludes, want_dirs);
             } else if !want_dirs {
-                files.push(rel_path);
+                found.push(rel_path);
             }
         }
     }
-    if std::fs::read_dir(root).is_ok() {
-        walk(root, "", &mut files, limit, excludes, want_dirs);
-    }
-    files
+    found
 }
 
 /// Match a relative path against the `files.exclude` pattern set using gitignore-style rules:

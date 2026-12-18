@@ -2116,21 +2116,13 @@ fn completion_display_entries(
     let mut files: Vec<String> = Vec::new();
     for ((_, root), label) in roots.iter().zip(labels.iter()) {
         let excludes = excludes_for(root);
-        // `settings.json` sits at the top of a workspace `.gaviero` config
-        // root. Directory order is unspecified and that folder can hold
-        // thousands of state files, so pin it ahead of the capped walk.
-        let mut listed = Vec::new();
-        if !want_dirs
-            && root.join("settings.json").is_file()
-            && !matches_exclude("settings.json", &excludes)
-        {
-            listed.push("settings.json".to_string());
-        }
-        listed.extend(if want_dirs {
+        // The walk lists a folder's own entries before going deeper, so a
+        // workspace `.gaviero` config root's `settings.json` is never cut.
+        let listed = if want_dirs {
             list_workspace_dirs(root, per_root, &excludes)
         } else {
             list_workspace_files(root, per_root, &excludes)
-        });
+        };
         for f in listed {
             let display = if multi_root && !label.is_empty() {
                 format!("{}/{}", label, f)
@@ -4718,6 +4710,54 @@ mod tests {
         assert_eq!(display_dir_prefix("/tmp/sc"), "/tmp/");
         assert_eq!(display_dir_prefix("~/Downloads/scre"), "~/Downloads/");
         assert_eq!(display_dir_prefix("noslash"), "");
+    }
+
+    /// A project whose first folder on disk holds more files than the cap
+    /// lost the files after it, the top-level `CLAUDE.md` included.
+    #[test]
+    fn a_large_folder_never_hides_the_files_beside_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("_archive/old")).unwrap();
+        for i in 0..20 {
+            std::fs::write(root.join(format!("_archive/old/run{i:02}.txt")), "x").unwrap();
+        }
+        std::fs::create_dir_all(root.join("pipeline")).unwrap();
+        std::fs::write(root.join("pipeline/CLAUDE.md"), "x").unwrap();
+        std::fs::write(root.join("CLAUDE.md"), "x").unwrap();
+
+        let files = crate::app::list_workspace_files(root, 6, &[]);
+        assert_eq!(files.len(), 6, "{files:?}");
+        assert_eq!(
+            crate::panels::agent_chat::match_file_paths(&files, "claude.md", usize::MAX),
+            ["CLAUDE.md", "pipeline/CLAUDE.md"]
+        );
+        assert_eq!(files, crate::app::list_workspace_files(root, 6, &[]));
+    }
+
+    /// gaviero's own state is never offered: no `@` reference may read it.
+    #[test]
+    fn at_completion_leaves_out_gaviero_state() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        for path in [
+            ".gaviero/settings.json",
+            ".gaviero/skills/plan/SKILL.md",
+            ".gaviero/turns/blobs/ab/cdef",
+            ".gaviero/history/turns.ndjson",
+            ".gaviero/memory.db",
+            "notes.md",
+        ] {
+            let full = root.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, "x").unwrap();
+        }
+        let mut files = crate::app::list_workspace_files(root, 100, &[]);
+        files.sort();
+        assert_eq!(
+            files,
+            [".gaviero/settings.json", ".gaviero/skills/plan/SKILL.md", "notes.md"]
+        );
     }
 
     #[test]
