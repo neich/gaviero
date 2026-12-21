@@ -1026,7 +1026,8 @@ fn item_type(value: &serde_json::Value) -> Option<&str> {
         .and_then(|kind| kind.as_str())
 }
 
-/// `spawnAgent: reply with PONG…`, `wait`, …
+/// `spawnAgent: reply with PONG.`, `wait`, … The prompt is given whole; the
+/// tool-call summary puts it on one line.
 fn codex_collab_label(item: &serde_json::Value) -> String {
     let tool = item.get("tool").and_then(|t| t.as_str()).unwrap_or("agent");
     match item
@@ -1035,13 +1036,7 @@ fn codex_collab_label(item: &serde_json::Value) -> String {
         .map(str::trim)
         .filter(|p| !p.is_empty())
     {
-        Some(prompt) => {
-            let mut label: String = prompt.chars().take(60).collect();
-            if prompt.chars().count() > 60 {
-                label.push('…');
-            }
-            format!("{tool}: {label}")
-        }
+        Some(prompt) => format!("{tool}: {prompt}"),
         None => tool.to_string(),
     }
 }

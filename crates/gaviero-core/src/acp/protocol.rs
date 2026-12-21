@@ -72,21 +72,31 @@ fn subagent_runs_in_background(input: &Value) -> bool {
         .any(|key| input.get(*key).and_then(|v| v.as_bool()).unwrap_or(false))
 }
 
-/// One-line label for a Task/Agent spawn (description, else truncated prompt).
+/// What a Task/Agent spawn is about, whole: its description, else its task,
+/// title or prompt. The chat's tool-call marker shows this.
+pub fn subagent_text(input: &Value) -> Option<&str> {
+    ["description", "task", "title", "prompt"]
+        .iter()
+        .find_map(|key| {
+            input
+                .get(*key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+        })
+}
+
+/// One-line label for a Task/Agent spawn (description, else truncated prompt),
+/// for status lines and the background task list.
 pub fn subagent_description(input: &Value) -> String {
-    for key in ["description", "task", "title", "prompt"] {
-        if let Some(d) = input.get(key).and_then(|v| v.as_str()) {
-            let d = d.trim();
-            if !d.is_empty() {
-                let mut s: String = d.chars().take(80).collect();
-                if d.chars().count() > 80 {
-                    s.push('…');
-                }
-                return s;
-            }
-        }
+    let Some(d) = subagent_text(input) else {
+        return "subagent".to_string();
+    };
+    let mut s: String = d.chars().take(80).collect();
+    if d.chars().count() > 80 {
+        s.push('…');
     }
-    "subagent".to_string()
+    s
 }
 
 /// One entry of a `background_tasks_changed` snapshot.
