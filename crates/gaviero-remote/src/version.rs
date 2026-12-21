@@ -26,13 +26,15 @@ use serde::{Deserialize, Serialize};
 /// capability and the `GET /v1/cli-runs` / `GET /v1/cli-runs/<id>`
 /// resources. Minor 12 is additive: optional `InstanceInfo.status`
 /// (`InstanceStatusDigest`: counts plus one headline) in `GET /v1/instances`.
+/// Minor 13 is additive: the `typed_answers` capability and optional
+/// `permission_decision.typed_answers`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProtocolVersion {
     pub major: u16,
     pub minor: u16,
 }
 
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 12 };
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 13 };
 
 /// `hello.capabilities` entries this server version advertises (Plan C §4.1).
 pub mod capability {
@@ -65,6 +67,10 @@ pub mod capability {
     /// `GET /v1/cli-runs/<id>` reads one, in the `request_swarm` shape.
     /// Read-only.
     pub const CLI_RUNS: &str = "cli_runs";
+    /// 1.13: every `AskUserQuestion` accepts the user's own answer per
+    /// question in `permission_decision.typed_answers`, as the desktop's
+    /// "type your own answer" row does.
+    pub const TYPED_ANSWERS: &str = "typed_answers";
 }
 
 /// Why a peer's version is unacceptable.

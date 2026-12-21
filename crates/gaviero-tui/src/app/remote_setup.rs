@@ -673,6 +673,7 @@ pub async fn start(
                 gaviero_remote::version::capability::SHELL_HISTORY.to_string(),
                 gaviero_remote::version::capability::SKILL_COMPLETIONS.to_string(),
                 gaviero_remote::version::capability::SWARM_ACTIVITY.to_string(),
+                gaviero_remote::version::capability::TYPED_ANSWERS.to_string(),
             ]
             .into_iter()
             .chain(

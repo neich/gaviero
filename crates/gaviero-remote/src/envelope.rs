@@ -110,6 +110,13 @@ pub struct PermissionDecision {
     /// `AskUserQuestion` permissions; never a tool-input document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answers: Option<Vec<Vec<u32>>>,
+    /// 1.13 (`typed_answers`): per question, the answer the user typed
+    /// instead of (single select) or beside (multi select) the options; an
+    /// empty or blank entry means none. Requires `answers`, one entry per
+    /// question. Size-limited, control-character filtered, and placed only
+    /// as that question's answer text — never a tool-input document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed_answers: Option<Vec<String>>,
     /// Free text on deny; size-limited, control-character filtered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
