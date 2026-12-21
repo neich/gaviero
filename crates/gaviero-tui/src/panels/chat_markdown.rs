@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use ratatui::buffer::Buffer;
@@ -72,9 +72,27 @@ pub struct RowCopy {
     /// A clickable `[copy]` button on this row.
     pub button: Option<CopyButton>,
     /// What selection copy gives for this row instead of its text: what the
-    /// picture that starts here was made from.
+    /// picture that starts here was made from, or the whole of a closed
+    /// tool-call marker.
     pub source: Option<String>,
+    /// The row belongs to a long tool-call marker that a click opens or
+    /// closes.
+    pub fold: Option<MarkerFold>,
 }
+
+/// A tool-call marker taller than [`MARKER_FOLD_ROWS`] rows in the chat
+/// transcript. Closed, it is one `▸` row cut with `…`; open, the whole marker
+/// under a `▾`. Every row of it carries this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarkerFold {
+    /// Which marker of the message it is, counting every marker from 0.
+    pub ordinal: usize,
+    pub open: bool,
+}
+
+/// A tool-call marker that wraps to more rows than this is shown closed
+/// until it is clicked. Shorter ones wrap as they are.
+pub const MARKER_FOLD_ROWS: usize = 2;
 
 /// A code block's `[copy]` button: where its label sits in the row, and what
 /// it copies.
@@ -180,7 +198,7 @@ pub fn format_chat_markdown_mapped(
     width: usize,
     base_style: Style,
 ) -> (Vec<ChatLine>, Vec<usize>) {
-    format_markdown(text, width, base_style, false, None)
+    format_markdown(text, width, base_style, false, None, None)
 }
 
 /// [`format_chat_markdown_mapped`], with pictures where `rich` has them.
@@ -190,40 +208,47 @@ pub fn format_chat_markdown_mapped_with(
     base_style: Style,
     rich: Option<&Rich>,
 ) -> (Vec<ChatLine>, Vec<usize>) {
-    format_markdown(text, width, base_style, false, rich)
+    format_markdown(text, width, base_style, false, rich, None)
 }
 
+/// The chat transcript's layout with no tool-call marker folded.
 #[cfg(test)]
 pub fn format_chat_markdown_with_copy_buttons(
     text: &str,
     width: usize,
     base_style: Style,
 ) -> Vec<ChatLine> {
-    format_chat_markdown_with_copy_buttons_with(text, width, base_style, None)
+    format_markdown(text, width, base_style, true, None, None).0
 }
 
 /// [`format_chat_markdown`] for the agent chat transcript: every closed fenced
 /// code block also gets a header row with a [`CopyButton`] that copies the
 /// block's source exactly — the reliable way to copy a shell command — and
 /// file references outside code blocks (`src/app.rs:42`) become links
-/// ([`link_file_refs`]). With pictures where `rich` has them.
+/// ([`link_file_refs`]). A tool-call marker taller than [`MARKER_FOLD_ROWS`]
+/// is folded ([`MarkerFold`]) unless its ordinal is in `open_markers`. With
+/// pictures where `rich` has them.
 pub fn format_chat_markdown_with_copy_buttons_with(
     text: &str,
     width: usize,
     base_style: Style,
     rich: Option<&Rich>,
+    open_markers: &BTreeSet<usize>,
 ) -> Vec<ChatLine> {
-    format_markdown(text, width, base_style, true, rich).0
+    format_markdown(text, width, base_style, true, rich, Some(open_markers)).0
 }
 
 /// `chat` turns on what only the agent chat transcript gets: code block
 /// `[copy]` buttons and file-reference links. `rich` turns on pictures.
+/// `open_markers` turns on folding long tool-call markers; the ones it holds
+/// are shown open.
 fn format_markdown(
     text: &str,
     width: usize,
     base_style: Style,
     chat: bool,
     rich: Option<&Rich>,
+    open_markers: Option<&BTreeSet<usize>>,
 ) -> (Vec<ChatLine>, Vec<usize>) {
     let mut output = Vec::new();
     // Expand tabs to 4 spaces to prevent terminal rendering artifacts.
@@ -257,6 +282,8 @@ fn format_markdown(
         .fg(theme::REASONING_FG)
         .add_modifier(Modifier::ITALIC);
     let mut in_thinking_block = false;
+    // Tool-call markers laid out so far: the next one's `MarkerFold::ordinal`.
+    let mut markers = 0usize;
     // Filled at the top of every iteration; entries for source lines consumed
     // inside a multi-line construct stay `MAX` and are back-filled below.
     let mut src_map = vec![usize::MAX; src_lines.len()];
@@ -375,7 +402,7 @@ fn format_markdown(
             }
             if rich.latex {
                 let shown = target.trim_start_matches('<').trim_end_matches('>');
-                push_marker(&mut output, &format!("[image: {shown}]"), width, chat);
+                push_marker(&mut output, &format!("[image: {shown}]"), width, chat, None);
                 i += 1;
                 continue;
             }
@@ -520,7 +547,12 @@ fn format_markdown(
         // Tool call and file proposal markers: [Read ...], [Write ...], [wrote ...], etc.
         // Style with dim color to visually distinguish from regular text
         if trimmed.starts_with('[') && trimmed.ends_with(']') && !trimmed.contains("](") {
-            push_marker(&mut output, trimmed, width, chat);
+            let fold = open_markers.map(|open| MarkerFold {
+                ordinal: markers,
+                open: open.contains(&markers),
+            });
+            markers += 1;
+            push_marker(&mut output, trimmed, width, chat, fold);
             i += 1;
             continue;
         }
@@ -561,12 +593,42 @@ fn push_code_row(output: &mut Vec<ChatLine>, line: &str, width: usize) {
 }
 
 /// A dim `[Read src/app.rs]` row.
-fn push_marker(output: &mut Vec<ChatLine>, marker: &str, width: usize, chat: bool) {
+///
+/// With `fold`, a marker that wraps to more than [`MARKER_FOLD_ROWS`] rows is
+/// one `▸` row while closed — no links on it, so a click anywhere opens it,
+/// and copying it gives the whole marker — and the whole marker under a `▾`
+/// while open. The glyph takes the place of the marker's indent.
+fn push_marker(
+    output: &mut Vec<ChatLine>,
+    marker: &str,
+    width: usize,
+    chat: bool,
+    fold: Option<MarkerFold>,
+) {
     let marker_style = Style::default().fg(theme::TOOL_DIM);
     let first_row = output.len();
-    for row in crate::widgets::render_utils::wrap_rows(&format!("  {marker}"), width) {
+    let rows = crate::widgets::render_utils::wrap_rows(&format!("  {marker}"), width);
+    let fold = fold.filter(|_| rows.len() > MARKER_FOLD_ROWS);
+    if let Some(fold) = fold.filter(|fold| !fold.open) {
+        let text = format!("▸ {}", fit_marker(marker, width.saturating_sub(2)));
+        output.push(ChatLine::single(text, marker_style).with_copy(RowCopy {
+            skip: 2,
+            source: Some(marker.to_string()),
+            fold: Some(fold),
+            ..RowCopy::default()
+        }));
+        return;
+    }
+    let rows = match fold {
+        Some(_) => crate::widgets::render_utils::wrap_rows(&format!("▾ {marker}"), width),
+        None => rows,
+    };
+    for (n, row) in rows.into_iter().enumerate() {
         output.push(ChatLine::single(row.text, marker_style).with_copy(RowCopy {
+            // The glyph is not part of the marker.
+            skip: if fold.is_some() && n == 0 { 2 } else { 0 },
             join: row.join,
+            fold,
             ..RowCopy::default()
         }));
     }
@@ -574,6 +636,25 @@ fn push_marker(output: &mut Vec<ChatLine>, marker: &str, width: usize, chat: boo
         // The path is a link.
         link_rows(&mut output[first_row..]);
     }
+}
+
+/// `marker` cut to `budget` columns, its closing `]` kept: `[Bash: cargo t…]`.
+fn fit_marker(marker: &str, budget: usize) -> String {
+    let inner = marker.strip_suffix(']').unwrap_or(marker);
+    // Room for `…]`.
+    let room = budget.saturating_sub(2);
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in inner.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(1);
+        if used + w > room {
+            break;
+        }
+        used += w;
+        out.push(ch);
+    }
+    out.push_str("…]");
+    out
 }
 
 /// The destination of a line that is nothing but one `![alt](target)`.
@@ -2218,6 +2299,74 @@ mod tests {
         for line in &lines {
             assert!(UnicodeWidthStr::width(line.text().as_str()) <= width);
         }
+    }
+
+    /// A chat transcript layout with the markers in `open` opened.
+    fn chat_layout(text: &str, width: usize, open: &[usize]) -> Vec<ChatLine> {
+        let open: BTreeSet<usize> = open.iter().copied().collect();
+        format_chat_markdown_with_copy_buttons_with(text, width, Style::default(), None, &open)
+    }
+
+    fn long_marker() -> String {
+        format!("[Bash: cargo test -p gaviero-tui -- {}]", "word ".repeat(30).trim_end())
+    }
+
+    #[test]
+    fn a_long_tool_marker_starts_closed_on_one_row() {
+        let marker = long_marker();
+        let lines = chat_layout(&format!("Running it.\n{marker}"), 40, &[]);
+        assert_eq!(lines.len(), 2, "{:?}", lines.iter().map(ChatLine::text).collect::<Vec<_>>());
+        let row = &lines[1];
+        let text = row.text();
+        assert!(text.starts_with("▸ [Bash: cargo test"), "{text}");
+        assert!(text.ends_with("…]"), "{text}");
+        assert!(UnicodeWidthStr::width(text.as_str()) <= 40, "{text}");
+        assert_eq!(row.copy.fold, Some(MarkerFold { ordinal: 0, open: false }));
+        assert_eq!(row.copy.source.as_deref(), Some(marker.as_str()), "copy gives it whole");
+        assert!(row.segments.iter().all(|s| s.href.is_none()), "a click opens it, never a link");
+    }
+
+    #[test]
+    fn an_open_tool_marker_shows_all_of_it() {
+        let marker = long_marker();
+        let lines = chat_layout(&marker, 40, &[0]);
+        assert!(lines.len() > MARKER_FOLD_ROWS, "{}", lines.len());
+        assert!(lines[0].text().starts_with("▾ [Bash: cargo test"));
+        assert!(lines.iter().all(|l| l.copy.fold == Some(MarkerFold { ordinal: 0, open: true })));
+        let rows: Vec<(String, Option<&RowCopy>)> =
+            lines.iter().map(|l| (l.text(), Some(&l.copy))).collect();
+        let last = rows.len() - 1;
+        let copied = selection_copy_text(
+            |i| rows.get(i).map(|(t, c)| (t.clone(), *c)),
+            (0, 0),
+            (last, rows[last].0.chars().count()),
+        );
+        assert_eq!(copied.as_deref(), Some(marker.as_str()), "the glyph is not copied");
+    }
+
+    #[test]
+    fn short_markers_and_the_preview_are_never_folded() {
+        // Two rows at this width: wrapped as before.
+        let two_rows = "[Grep 'pattern' in crates/gaviero-tui/src]";
+        let lines = chat_layout(two_rows, 40, &[]);
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|l| l.copy.fold.is_none()));
+        assert!(lines[0].text().starts_with("  [Grep "));
+
+        let preview = format_chat_markdown(&long_marker(), 40, Style::default());
+        assert!(preview.len() > MARKER_FOLD_ROWS);
+        assert!(preview.iter().all(|l| l.copy.fold.is_none()));
+    }
+
+    /// Every marker counts, short or long, so the one a click opened is the
+    /// same one after the message grows or the panel is resized.
+    #[test]
+    fn marker_ordinals_count_every_marker() {
+        let text = format!("[Read a.rs]\nsome prose\n{}\n[Grep 'x']\n{}", long_marker(), long_marker());
+        let lines = chat_layout(&text, 40, &[3]);
+        let folds: Vec<MarkerFold> = lines.iter().filter_map(|l| l.copy.fold).collect();
+        assert_eq!(folds.first(), Some(&MarkerFold { ordinal: 1, open: false }));
+        assert!(folds[1..].iter().all(|f| *f == MarkerFold { ordinal: 3, open: true }));
     }
 
     #[test]

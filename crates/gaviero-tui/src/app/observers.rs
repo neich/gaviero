@@ -595,6 +595,49 @@ mod tests {
         assert!(answer.await.is_ok(), "the answer must travel back");
     }
 
+    /// The `dsh:` / `agy:` path end to end: the MCP sink parks the question,
+    /// real keys pick the "type your own answer" row and type, and the MCP
+    /// tool result the agent reads carries the typed text as written.
+    #[tokio::test]
+    async fn a_dsh_or_agy_question_takes_a_typed_answer() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use gaviero_core::mcp::UserQuestionSink as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (app_tx, _app_rx) = mpsc::unbounded_channel();
+        let mut app = crate::app::App::new(
+            gaviero_core::workspace::Workspace::single_folder(dir.path().to_path_buf()),
+            app_tx,
+        );
+        let conv_id = app.chat_state.active_conversation_id().to_string();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink = TuiUserQuestionSink { tx };
+        let (respond, answer) = tokio::sync::oneshot::channel();
+        sink.ask(&conv_id, &ask_input(), respond);
+        app.handle_event(rx.try_recv().expect("the question reaches the event loop"));
+
+        let press = |app: &mut crate::app::App, code: KeyCode| {
+            app.handle_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        };
+        // Two options, so `3` is the user's own answer.
+        for ch in "3MariaDB, not 10.x".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+
+        let decision = answer.await.expect("the answer travels back");
+        let text = gaviero_core::ask_user::answers_from(decision.updated_input())
+            .expect("an allow with answers");
+        assert_eq!(
+            text,
+            "Answers from the user:\nWhich database?\n  → MariaDB, not 10.x"
+        );
+        if let Some(state_dir) = gaviero_core::session_state::state_dir_for(dir.path()) {
+            let _ = std::fs::remove_dir_all(state_dir);
+        }
+    }
+
     #[tokio::test]
     async fn a_closed_event_channel_cancels_the_parked_question() {
         use gaviero_core::mcp::UserQuestionSink as _;

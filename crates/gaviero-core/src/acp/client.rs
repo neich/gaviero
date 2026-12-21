@@ -464,7 +464,31 @@ pub(crate) fn is_auth_error(text: &str) -> bool {
         || lower.contains("401")
 }
 
+/// Longest tool-call summary, in chars. Whole shell commands fit (the chat
+/// shows a long one as one row that opens on a click), but a pasted script
+/// cannot swell the transcript gaviero stores and replays.
+pub const TOOL_SUMMARY_MAX_CHARS: usize = 2_000;
+
+/// `text` as one line of a tool-call summary: every line break becomes
+/// ` ⏎ ` (a chat marker must stay one line), cut at
+/// [`TOOL_SUMMARY_MAX_CHARS`] with `…`.
+fn summary_line(text: &str) -> String {
+    let joined = text
+        .trim()
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join(" ⏎ ");
+    match joined.char_indices().nth(TOOL_SUMMARY_MAX_CHARS) {
+        Some((cut, _)) => format!("{}…", &joined[..cut]),
+        None => joined,
+    }
+}
+
 /// Format a one-line summary for a tool call, extracting key info from the input JSON.
+///
+/// Shell commands and subagent descriptions are given whole, on one line
+/// ([`summary_line`]); each display decides how much of them to show.
 pub fn format_tool_summary(
     tool_name: &str,
     input: &serde_json::Value,
@@ -520,18 +544,14 @@ pub fn format_tool_summary(
         }
         "Bash" => {
             if let Some(cmd) = get_str("command") {
-                let short: String = cmd.chars().take(60).collect();
-                if cmd.len() > 60 {
-                    format!("Bash: {}...", short)
-                } else {
-                    format!("Bash: {}", short)
-                }
+                format!("Bash: {}", summary_line(cmd))
             } else {
                 "Bash".into()
             }
         }
         "Task" | "Agent" => {
-            let desc = crate::acp::protocol::subagent_description(input);
+            let desc =
+                summary_line(crate::acp::protocol::subagent_text(input).unwrap_or("subagent"));
             if crate::acp::protocol::is_background_subagent_tool(tool_name, input) {
                 format!("Task (background): {desc}")
             } else {
@@ -585,6 +605,37 @@ mod tests {
                 before: Before::Hash(crate::turn_capture::store::hash_bytes(b"old\n")),
             }]
         );
+    }
+
+    #[test]
+    fn a_shell_summary_keeps_the_whole_command_on_one_line() {
+        let root = Path::new("/w");
+        let long = format!("cargo test -p gaviero-tui -- {}", "x".repeat(200));
+        let summary = format_tool_summary("Bash", &serde_json::json!({ "command": long }), root);
+        assert_eq!(summary, format!("Bash: {long}"));
+
+        let heredoc = "git commit -F - <<'EOF'\nFix it\n\n  indented\nEOF\n";
+        let summary =
+            format_tool_summary("Bash", &serde_json::json!({ "command": heredoc }), root);
+        assert_eq!(
+            summary,
+            "Bash: git commit -F - <<'EOF' ⏎ Fix it ⏎  ⏎   indented ⏎ EOF"
+        );
+    }
+
+    #[test]
+    fn a_summary_is_cut_only_past_the_limit() {
+        let root = Path::new("/w");
+        let huge = "y".repeat(TOOL_SUMMARY_MAX_CHARS + 50);
+        let summary = format_tool_summary("Bash", &serde_json::json!({ "command": huge }), root);
+        let shown = summary.strip_prefix("Bash: ").unwrap();
+        assert_eq!(shown.chars().count(), TOOL_SUMMARY_MAX_CHARS + 1);
+        assert!(shown.ends_with('…'));
+
+        let prompt = "Read every file under docs/ and list the ones that mention the relay. ".repeat(3);
+        let summary =
+            format_tool_summary("Agent", &serde_json::json!({ "prompt": prompt }), root);
+        assert_eq!(summary, format!("Task: {}", prompt.trim()));
     }
 
     #[test]

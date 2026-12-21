@@ -32,10 +32,16 @@ pub const MAX_OPTIONS: usize = 4;
 /// What the model reads when deciding whether to call the tool. Shared so the
 /// in-process schema and the MCP `tools/list` entry cannot say different
 /// things about the same capability.
+///
+/// The TUI overlay always adds a "type your own answer" row after the
+/// model's options, as Claude Code adds "Other" to its native tool, so the
+/// model is told not to offer one itself.
 pub const ASK_TOOL_DESCRIPTION: &str = "Ask the user one or more multiple-choice questions when you need a \
      decision you cannot make from the repository alone. Use this instead of \
      guessing, and instead of writing the question as prose — the user gets a \
-     selectable list and the answers come back to you as text.";
+     selectable list and the answers come back to you as text. The user can \
+     always type their own answer instead of picking an option; it comes back \
+     as written.";
 
 /// The `parameters` object of the `AskUserQuestion` schema.
 ///
@@ -70,7 +76,7 @@ pub fn ask_tool_schema() -> Value {
                             "type": "array",
                             "minItems": 2,
                             "maxItems": MAX_OPTIONS,
-                            "description": "The selectable answers, at most 4.",
+                            "description": "The selectable answers, at most 4. Do not add an \"Other\" option: the user can always type their own.",
                             "items": {
                                 "type": "object",
                                 "properties": {
@@ -291,6 +297,16 @@ mod tests {
         assert_eq!(first_question(&two_questions()), Some("Which database?"));
         assert_eq!(first_question(&json!({})), None);
         assert_eq!(first_question(&json!({ "questions": [] })), None);
+    }
+
+    #[test]
+    fn the_model_is_told_the_user_can_type_their_own_answer() {
+        // The overlay always offers a typed answer after the options, so the
+        // model must neither offer "Other" itself nor expect only labels back.
+        assert!(ASK_TOOL_DESCRIPTION.contains("type their own answer"));
+        let options = &ask_tool_schema()["properties"]["questions"]["items"]["properties"]["options"];
+        let text = options["description"].as_str().unwrap();
+        assert!(text.contains("Do not add an \"Other\" option"), "{text}");
     }
 
     #[test]

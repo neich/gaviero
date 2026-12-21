@@ -125,6 +125,21 @@ fn is_settings_command(t: &str) -> bool {
     t == "/settings" || t.starts_with("/settings ")
 }
 
+/// Enter on an agent question: stop typing an answer, then send the answers
+/// when every question has one, else move to the next question without one.
+fn submit_or_next_question(app: &mut App) {
+    app.chat_state.ask_stop_typing();
+    if app.chat_state.active_ask_is_answered() {
+        crate::app::remote::desktop_answer_active_permission(app, true);
+    } else {
+        app.chat_state.ask_focus_next_unanswered();
+        app.status_message = Some((
+            "Pick an option or type your own answer for each question, then Enter".into(),
+            std::time::Instant::now(),
+        ));
+    }
+}
+
 pub(super) fn handle_chat_action(app: &mut App, action: Action) {
     // Only clear the output text selection on non-selection keypresses.
     // SelectUp/SelectDown extend it; Copy reads it.
@@ -176,7 +191,34 @@ pub(super) fn handle_chat_action(app: &mut App, action: Action) {
             .as_ref()
             .map(|p| p.is_ask_user_question())
             .unwrap_or(false);
-        if is_ask {
+        if is_ask && app.chat_state.ask_is_typing() {
+            // The user's own answer has the keyboard: every character is
+            // text, digits and `n` included.
+            match action {
+                Action::Enter => submit_or_next_question(app),
+                Action::Escape => app.chat_state.ask_stop_typing(),
+                Action::CursorDown | Action::Tab => app.chat_state.ask_next_question(),
+                Action::CursorUp => app.chat_state.ask_prev_question(),
+                Action::Quit => {
+                    crate::app::remote::desktop_answer_active_permission(app, false);
+                }
+                other => {
+                    if let Some(input) = app.chat_state.ask_typing_input() {
+                        match other {
+                            Action::InsertChar(c) => input.insert_char(c),
+                            Action::Backspace => input.backspace(),
+                            Action::Delete => input.delete(),
+                            Action::DeleteWordBack => input.delete_word_back(),
+                            Action::CursorLeft => input.move_left(),
+                            Action::CursorRight => input.move_right(),
+                            Action::Home => input.move_home(),
+                            Action::End => input.move_end(),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        } else if is_ask {
             match action {
                 Action::InsertChar(c) if c.is_ascii_digit() => {
                     let digit = c.to_digit(10).unwrap_or(0) as u8;
@@ -188,16 +230,7 @@ pub(super) fn handle_chat_action(app: &mut App, action: Action) {
                 Action::CursorUp => {
                     app.chat_state.ask_prev_question();
                 }
-                Action::Enter => {
-                    if app.chat_state.active_ask_is_answered() {
-                        crate::app::remote::desktop_answer_active_permission(app, true);
-                    } else {
-                        app.status_message = Some((
-                            "Select an option for each question (1-9), then Enter".into(),
-                            std::time::Instant::now(),
-                        ));
-                    }
-                }
+                Action::Enter => submit_or_next_question(app),
                 Action::InsertChar('n') | Action::InsertChar('N') | Action::Quit => {
                     crate::app::remote::desktop_answer_active_permission(app, false);
                 }
@@ -247,6 +280,18 @@ pub(super) fn handle_chat_action(app: &mut App, action: Action) {
         match action {
             Action::CursorUp => app.chat_state.browse_up(),
             Action::CursorDown => app.chat_state.browse_down(),
+            // Open / close the message's long tool-call markers.
+            Action::CursorRight | Action::CursorLeft => {
+                let open = action == Action::CursorRight;
+                let msg = app.chat_state.browsed_msg;
+                let n = app.chat_state.set_markers_open(msg, open);
+                let note = match (n, open) {
+                    (0, _) => "No long tool call to open or close in this message".to_string(),
+                    (n, true) => format!("Opened {n} long tool call{}", if n == 1 { "" } else { "s" }),
+                    (n, false) => format!("Closed {n} long tool call{}", if n == 1 { "" } else { "s" }),
+                };
+                app.status_message = Some((note, std::time::Instant::now()));
+            }
             // Mark the exchange under the cursor to carry over on /handoff.
             Action::InsertChar(' ') => {
                 let idx = app.chat_state.active_conv;
@@ -4535,6 +4580,123 @@ mod tests {
         app.chat_state.scroll_offset = 40;
         super::handle_chat_action(&mut app, Action::PageUp);
         assert_eq!(app.chat_state.scroll_offset, 20);
+
+        cleanup_session(dir.path());
+    }
+
+    /// Park a two-question `AskUserQuestion` on the active conversation.
+    fn park_question(
+        app: &mut crate::app::App,
+    ) -> tokio::sync::oneshot::Receiver<gaviero_core::observer::PermissionDecision> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let perm = crate::panels::agent_chat::PendingPermission::new(
+            "AskUserQuestion".to_string(),
+            "ask".to_string(),
+            serde_json::json!({
+                "questions": [
+                    {
+                        "question": "Which cache?",
+                        "header": "Cache",
+                        "multiSelect": false,
+                        "options": [
+                            { "label": "Redis", "description": "" },
+                            { "label": "None", "description": "" }
+                        ]
+                    },
+                    {
+                        "question": "Which suites?",
+                        "header": "Tests",
+                        "multiSelect": true,
+                        "options": [
+                            { "label": "unit", "description": "" },
+                            { "label": "fuzz", "description": "" }
+                        ]
+                    }
+                ]
+            }),
+            tx,
+        );
+        let conv_id = app.chat_state.active_conversation_id().to_string();
+        app.chat_state.set_pending_permission(&conv_id, perm);
+        rx
+    }
+
+    fn sent_answers(
+        rx: &mut tokio::sync::oneshot::Receiver<gaviero_core::observer::PermissionDecision>,
+    ) -> serde_json::Value {
+        match rx.try_recv().expect("the question was answered") {
+            gaviero_core::observer::PermissionDecision::Allow {
+                updated_input: Some(input),
+            } => input["answers"].clone(),
+            other => panic!("expected an allow with answers, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_agent_question_takes_a_typed_answer_from_the_keyboard() {
+        use crate::keymap::Action;
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = chat_app(dir.path());
+        let mut rx = park_question(&mut app);
+
+        // `3` is the row after the two options: the user's own answer.
+        type_into_chat(&mut app, "3");
+        assert!(app.chat_state.ask_is_typing());
+        // Digits and `n` are text now, not option keys or deny.
+        type_into_chat(&mut app, "Memcached, n=2x");
+        super::handle_chat_action(&mut app, Action::Backspace);
+        super::handle_chat_action(&mut app, Action::Backspace);
+        type_into_chat(&mut app, "4");
+        assert!(rx.try_recv().is_err(), "nothing sent while typing");
+
+        // Enter keeps the answer and moves to the unanswered question.
+        super::handle_chat_action(&mut app, Action::Enter);
+        assert!(!app.chat_state.ask_is_typing());
+        let ask = app.chat_state.active_conversation().pending_permission.as_ref().unwrap();
+        assert_eq!(ask.ask.as_ref().unwrap().focus_q, 1);
+
+        // A pick plus a typed answer on the multi-select question, then
+        // Enter sends both questions' answers.
+        type_into_chat(&mut app, "1");
+        type_into_chat(&mut app, "3");
+        type_into_chat(&mut app, "property tests");
+        super::handle_chat_action(&mut app, Action::Enter);
+
+        let answers = sent_answers(&mut rx);
+        assert_eq!(answers["Which cache?"], "Memcached, n=4");
+        assert_eq!(answers["Which suites?"], "unit, property tests");
+        assert!(app.chat_state.active_conversation().pending_permission.is_none());
+
+        cleanup_session(dir.path());
+    }
+
+    #[test]
+    fn esc_stops_typing_and_a_blank_typed_answer_is_no_answer() {
+        use crate::keymap::Action;
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = chat_app(dir.path());
+        let mut rx = park_question(&mut app);
+
+        type_into_chat(&mut app, "3");
+        super::handle_chat_action(&mut app, Action::Escape);
+        assert!(!app.chat_state.ask_is_typing());
+        // Back on the option keys: `1` picks Redis for the first question.
+        type_into_chat(&mut app, "1");
+        super::handle_chat_action(&mut app, Action::Tab);
+        type_into_chat(&mut app, "3");
+        super::handle_chat_action(&mut app, Action::Enter);
+        // The blank typed answer did not answer the second question.
+        assert!(rx.try_recv().is_err(), "sent with an unanswered question");
+        assert!(app.chat_state.active_conversation().pending_permission.is_some());
+
+        // A paste lands in the answer being typed, on one line.
+        type_into_chat(&mut app, "3");
+        assert!(app.chat_state.ask_typing_insert_str("e2e\nonly"));
+        super::handle_chat_action(&mut app, Action::Enter);
+        let answers = sent_answers(&mut rx);
+        assert_eq!(answers["Which cache?"], "Redis");
+        assert_eq!(answers["Which suites?"], "e2e only");
+        assert!(app.chat_state.text_input.text.is_empty(), "the prompt box got nothing");
 
         cleanup_session(dir.path());
     }

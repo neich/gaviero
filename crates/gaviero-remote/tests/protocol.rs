@@ -250,6 +250,35 @@ fn permission_grants_round_trip_and_are_optional() {
     }
 }
 
+/// 1.13 `permission_decision.typed_answers` round-trips beside `answers`
+/// and is omitted when absent, so a pre-1.13 decision re-encodes unchanged.
+#[test]
+fn typed_answers_round_trip_and_are_optional() {
+    use gaviero_remote::envelope::ClientFrame;
+
+    let text = fs::read_to_string(fixture_dir("client").join("permission_decision.json")).unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let env: ClientEnvelope = serde_json::from_value(v.clone()).unwrap();
+    let ClientFrame::PermissionDecision(d) = &env.frame else {
+        panic!("expected permission_decision");
+    };
+    assert_eq!(
+        d.typed_answers.as_deref(),
+        Some(&["bincode, behind a feature flag".to_string(), String::new()][..])
+    );
+    assert_eq!(d.answers.as_deref(), Some(&[vec![], vec![1, 3]][..]));
+    assert_eq!(serde_json::to_value(&env).unwrap(), v);
+
+    let mut old = v.clone();
+    old["payload"].as_object_mut().unwrap().remove("typed_answers");
+    let env: ClientEnvelope = serde_json::from_value(old.clone()).unwrap();
+    let ClientFrame::PermissionDecision(d) = &env.frame else {
+        panic!("expected permission_decision");
+    };
+    assert!(d.typed_answers.is_none());
+    assert_eq!(serde_json::to_value(&env).unwrap(), old);
+}
+
 /// The `GET /v1/instances` body has its own fixture and round-trips.
 #[test]
 fn instances_fixture_round_trips() {

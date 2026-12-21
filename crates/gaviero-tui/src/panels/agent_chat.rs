@@ -7,6 +7,7 @@ use ratatui::{
     widgets::{Block, Borders, Widget},
 };
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -98,6 +99,10 @@ pub struct ChatMessage {
     /// The user marked this message's exchange to carry over on `/handoff`
     /// (browse mode: Space). Kept per message, toggled per exchange.
     pub kept: bool,
+    /// Long tool-call markers the user opened (`MarkerFold::ordinal`s): a
+    /// click on the marker, or browse mode's →. View state only: not saved,
+    /// so every marker starts closed after a restart.
+    pub open_markers: BTreeSet<usize>,
 }
 
 fn chat_render_trace_enabled() -> bool {
@@ -294,13 +299,28 @@ pub struct AskQuestion {
     pub options: Vec<(String, String)>, // (label, description)
 }
 
+/// Stands for the caret inside a typed answer while overlay rows are wrapped.
+/// It is never typed (private use) and is one column wide, so wrapping keeps
+/// the caret where it is drawn; [`AgentChatState::render_overlay_body`]
+/// paints it as a highlighted blank.
+const ASK_CARET: char = '\u{E000}';
+
 /// UI state while answering an `AskUserQuestion` prompt.
+///
+/// Every question gets one more row after the agent's options: the user's
+/// own answer (`custom`). Its index in `selected` is `options.len()`, and
+/// it counts as an answer only when its text is not blank.
 #[derive(Debug, Clone)]
 pub struct AskUserQuestionState {
     pub questions: Vec<AskQuestion>,
-    /// Selected option indices per question (multi-select uses a bitset via Vec).
+    /// Selected option indices per question (multi-select uses a bitset via
+    /// Vec). `options.len()` stands for the typed answer.
     pub selected: Vec<Vec<usize>>,
     pub focus_q: usize,
+    /// The answer typed for each question.
+    pub custom: Vec<TextInput>,
+    /// The focused question's typed answer has the keyboard.
+    pub typing: bool,
 }
 
 impl AskUserQuestionState {
@@ -352,11 +372,30 @@ impl AskUserQuestionState {
             return None;
         }
         let selected = vec![Vec::new(); questions.len()];
+        let custom = vec![TextInput::new(); questions.len()];
         Some(Self {
             questions,
             selected,
             focus_q: 0,
+            custom,
+            typing: false,
         })
+    }
+
+    /// Option number (1-based) of the typed-answer row of the focused question.
+    pub fn custom_number(&self) -> usize {
+        self.questions
+            .get(self.focus_q)
+            .map_or(1, |q| q.options.len() + 1)
+    }
+
+    fn custom_text(&self, qi: usize) -> Option<&str> {
+        let q = self.questions.get(qi)?;
+        if !self.selected.get(qi)?.contains(&q.options.len()) {
+            return None;
+        }
+        let text = self.custom.get(qi)?.text.trim();
+        (!text.is_empty()).then_some(text)
     }
 
     /// Word-wrapped rows for the focused question: `(text, is_selected)`.
@@ -390,18 +429,50 @@ impl AskUserQuestionState {
                     .map(|line| (line, marked)),
             );
         }
+        // The user's own answer, always offered after the agent's options.
+        let own = q.options.len();
+        let marked = self.selected[self.focus_q].contains(&own);
+        let mark = if marked { "●" } else { "○" };
+        let input = &self.custom[self.focus_q];
+        let text = if self.typing {
+            let mut typed = input.text.clone();
+            typed.insert(input.cursor_byte_offset(), ASK_CARET);
+            format!("{mark} {}. {typed}", own + 1)
+        } else if input.text.trim().is_empty() {
+            format!("{mark} {}. Type your own answer", own + 1)
+        } else {
+            format!("{mark} {}. {}", own + 1, input.text)
+        };
+        rows.extend(
+            wrap_indented(&text, width, "  ", "       ")
+                .into_iter()
+                .map(|line| (line, marked)),
+        );
         rows
     }
 
+    /// Toggle option `opt_idx` of the focused question. The index after the
+    /// agent's options is the typed answer: it is selected (never toggled
+    /// off) and takes the keyboard.
     pub fn toggle_option(&mut self, opt_idx: usize) {
         let Some(q) = self.questions.get(self.focus_q) else {
             return;
         };
-        if opt_idx >= q.options.len() {
+        if opt_idx > q.options.len() {
             return;
         }
+        let multi_select = q.multi_select;
+        let own = opt_idx == q.options.len();
         let sel = &mut self.selected[self.focus_q];
-        if q.multi_select {
+        if own {
+            if !multi_select {
+                sel.clear();
+            }
+            if !sel.contains(&opt_idx) {
+                sel.push(opt_idx);
+            }
+            self.typing = true;
+        } else if multi_select {
             if let Some(pos) = sel.iter().position(|&i| i == opt_idx) {
                 sel.remove(pos);
             } else {
@@ -412,17 +483,66 @@ impl AskUserQuestionState {
         }
     }
 
-    pub fn all_answered(&self) -> bool {
-        self.selected.iter().all(|s| !s.is_empty())
+    /// Give the keyboard back to the option keys. A blank typed answer is
+    /// no answer, so its row is unselected.
+    pub fn stop_typing(&mut self) {
+        self.typing = false;
+        let Some(q) = self.questions.get(self.focus_q) else {
+            return;
+        };
+        let own = q.options.len();
+        if self.custom[self.focus_q].text.trim().is_empty() {
+            self.selected[self.focus_q].retain(|&i| i != own);
+        }
     }
 
-    /// Build the `answers` map Claude expects (question text → label).
+    /// The typed answer of the focused question, while it has the keyboard.
+    pub fn typing_input(&mut self) -> Option<&mut TextInput> {
+        if !self.typing {
+            return None;
+        }
+        self.custom.get_mut(self.focus_q)
+    }
+
+    /// Whether question `qi` has an answer: an agent option, or a typed
+    /// answer that is not blank.
+    pub fn is_answered(&self, qi: usize) -> bool {
+        let Some(q) = self.questions.get(qi) else {
+            return false;
+        };
+        self.selected[qi].iter().any(|&i| i < q.options.len()) || self.custom_text(qi).is_some()
+    }
+
+    pub fn all_answered(&self) -> bool {
+        (0..self.questions.len()).all(|qi| self.is_answered(qi))
+    }
+
+    /// Focus the first question without an answer, looking after the
+    /// focused one first. False when every question has one.
+    pub fn focus_next_unanswered(&mut self) -> bool {
+        let n = self.questions.len();
+        let next = (1..=n)
+            .map(|step| (self.focus_q + step) % n)
+            .find(|&qi| !self.is_answered(qi));
+        match next {
+            Some(qi) => {
+                self.focus_q = qi;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Build the `answers` map Claude expects (question text → label). A
+    /// typed answer goes in as written, after any selected labels — the same
+    /// value Claude Code's own "Other" answer gives.
     pub fn answers_map(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut answers = serde_json::Map::new();
         for (qi, q) in self.questions.iter().enumerate() {
             let labels: Vec<String> = self.selected[qi]
                 .iter()
                 .filter_map(|&oi| q.options.get(oi).map(|(l, _)| l.clone()))
+                .chain(self.custom_text(qi).map(str::to_string))
                 .collect();
             let value = if q.multi_select {
                 serde_json::Value::String(labels.join(", "))
@@ -432,6 +552,26 @@ impl AskUserQuestionState {
             answers.insert(q.question.clone(), value);
         }
         answers
+    }
+}
+
+/// A remote answer to an `AskUserQuestion` (§5.3): per question, the picked
+/// option indices and, since protocol 1.13, the answer typed instead of or
+/// beside them (blank = none).
+#[derive(Clone, Copy, Debug)]
+pub struct RemoteAskAnswers<'a> {
+    pub selected: &'a [Vec<u32>],
+    pub typed: Option<&'a [String]>,
+}
+
+#[cfg(test)]
+impl<'a> RemoteAskAnswers<'a> {
+    /// Option indices only — a client before 1.13.
+    pub fn options(selected: &'a [Vec<u32>]) -> Self {
+        Self {
+            selected,
+            typed: None,
+        }
     }
 }
 
@@ -743,6 +883,7 @@ impl Conversation {
             tool_calls,
             timestamp,
             kept: false,
+            open_markers: BTreeSet::new(),
         });
     }
 
@@ -1044,9 +1185,9 @@ fn line_text(segments: &[crate::panels::chat_markdown::StyledSegment]) -> String
 /// Laying out every message on every frame cost ~30 ms for a 760-message
 /// conversation (markdown + wrap), ~140 ms once the CPU throttles, and the
 /// panel repaints on every keystroke. A message is laid out again only when
-/// something its layout reads changes: role, `kept`, timestamp, content, or
-/// the panel width. A change to message `k` re-lays out `k..`; streaming only
-/// ever touches the last message.
+/// something its layout reads changes: role, `kept`, timestamp, content, its
+/// open tool-call markers, or the panel width. A change to message `k`
+/// re-lays out `k..`; streaming only ever touches the last message.
 #[derive(Default)]
 struct ChatLineCache {
     conv_id: String,
@@ -1070,6 +1211,7 @@ struct CachedMessage {
     /// A copy, so a change is caught by comparison (a memcmp per frame) rather
     /// than by trusting every mutation site to bump a revision.
     content: String,
+    open_markers: BTreeSet<usize>,
     start: usize,
     /// One of its pictures was still being made.
     waiting: bool,
@@ -1081,6 +1223,7 @@ impl CachedMessage {
             && self.kept == msg.kept
             && self.timestamp == msg.timestamp
             && self.content == msg.content
+            && self.open_markers == msg.open_markers
     }
 }
 
@@ -1464,17 +1607,17 @@ impl AgentChatState {
     /// Answer the pending permission on conversation `idx` and clear it.
     ///
     /// `answers` is the remote path's per-question selected option indices
-    /// (§5.3): validated against the parked `AskUserQuestion`, then the tool
-    /// input is rebuilt through the SAME `answers_map` path the desktop
-    /// uses — remote and desktop produce byte-identical `updated_input`.
-    /// A permission decision can never carry a different tool input than
-    /// the one displayed. `None` uses the ask state's current UI
-    /// selections (desktop path).
+    /// and typed answers (§5.3): validated against the parked
+    /// `AskUserQuestion`, then the tool input is rebuilt through the SAME
+    /// `answers_map` path the desktop uses — remote and desktop produce
+    /// byte-identical `updated_input`. A permission decision can never carry
+    /// a different tool input than the one displayed. `None` uses the ask
+    /// state's current UI selections (desktop path).
     pub fn respond_permission_at(
         &mut self,
         idx: usize,
         allow: bool,
-        answers: Option<&[Vec<u32>]>,
+        answers: Option<RemoteAskAnswers<'_>>,
         deny_message: Option<&str>,
     ) -> Result<PermissionClosedInfo, PermissionAnswerError> {
         let Some(conv) = self.conversations.get_mut(idx) else {
@@ -1493,7 +1636,7 @@ impl AgentChatState {
                         "answers are only valid for AskUserQuestion permissions".into(),
                     ));
                 }
-                (Some(ask), Some(answers)) => {
+                (Some(ask), Some(RemoteAskAnswers { selected: answers, typed })) => {
                     if answers.len() != ask.questions.len() {
                         return Err(PermissionAnswerError::Invalid(format!(
                             "expected {} answer group(s), got {}",
@@ -1501,6 +1644,22 @@ impl AgentChatState {
                             answers.len()
                         )));
                     }
+                    if let Some(typed) = typed
+                        && typed.len() != ask.questions.len()
+                    {
+                        return Err(PermissionAnswerError::Invalid(format!(
+                            "expected {} typed answer(s), got {}",
+                            ask.questions.len(),
+                            typed.len()
+                        )));
+                    }
+                    // The typed answer of question `qi`, when it is not blank.
+                    let typed_at = |qi: usize| {
+                        typed
+                            .and_then(|t| t.get(qi))
+                            .map(|text| text.trim())
+                            .filter(|text| !text.is_empty())
+                    };
                     for (qi, (question, selection)) in
                         ask.questions.iter().zip(answers.iter()).enumerate()
                     {
@@ -1513,21 +1672,30 @@ impl AgentChatState {
                                 qi + 1
                             )));
                         }
-                        if !question.multi_select && selection.len() != 1 {
+                        // A typed answer counts as one selection, as the
+                        // desktop's "type your own answer" row does.
+                        let count = selection.len() + usize::from(typed_at(qi).is_some());
+                        if !question.multi_select && count != 1 {
                             return Err(PermissionAnswerError::Invalid(format!(
                                 "question {} requires exactly one selection",
                                 qi + 1
                             )));
                         }
-                        if selection.is_empty() {
+                        if count == 0 {
                             return Err(PermissionAnswerError::Invalid(format!(
                                 "question {} has no selection",
                                 qi + 1
                             )));
                         }
                     }
-                    for (sel, provided) in ask.selected.iter_mut().zip(answers.iter()) {
-                        *sel = provided.iter().map(|&i| i as usize).collect();
+                    ask.typing = false;
+                    for (qi, provided) in answers.iter().enumerate() {
+                        let mut sel: Vec<usize> = provided.iter().map(|&i| i as usize).collect();
+                        if let Some(text) = typed_at(qi) {
+                            sel.push(ask.questions[qi].options.len());
+                            ask.custom[qi] = TextInput::with_text(text.to_string());
+                        }
+                        ask.selected[qi] = sel;
                     }
                 }
                 (Some(ask), None) => {
@@ -1602,6 +1770,66 @@ impl AgentChatState {
         true
     }
 
+    fn active_ask_mut(&mut self) -> Option<&mut AskUserQuestionState> {
+        self.active_conversation_mut()
+            .pending_permission
+            .as_mut()?
+            .ask
+            .as_mut()
+    }
+
+    /// Whether the focused question's typed answer has the keyboard.
+    pub fn ask_is_typing(&self) -> bool {
+        self.active_conversation()
+            .pending_permission
+            .as_ref()
+            .and_then(|p| p.ask.as_ref())
+            .is_some_and(|a| a.typing)
+    }
+
+    /// The typed answer being edited, if one has the keyboard.
+    pub fn ask_typing_input(&mut self) -> Option<&mut TextInput> {
+        self.active_ask_mut()?.typing_input()
+    }
+
+    /// Insert pasted text into the typed answer being edited. Line breaks
+    /// become spaces: the answer is one line. False when no answer is being
+    /// typed (the paste goes to the prompt box as before).
+    pub fn ask_typing_insert_str(&mut self, text: &str) -> bool {
+        let Some(input) = self.ask_typing_input() else {
+            return false;
+        };
+        let one_line: String = text
+            .replace("\r\n", " ")
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            .collect();
+        input.insert_str(&one_line);
+        true
+    }
+
+    pub fn ask_stop_typing(&mut self) {
+        if let Some(ask) = self.active_ask_mut() {
+            ask.stop_typing();
+        }
+    }
+
+    /// Focus the next question without an answer (see
+    /// [`AskUserQuestionState::focus_next_unanswered`]).
+    pub fn ask_focus_next_unanswered(&mut self) -> bool {
+        let Some(perm) = self.active_conversation_mut().pending_permission.as_mut() else {
+            return false;
+        };
+        let Some(ask) = perm.ask.as_mut() else {
+            return false;
+        };
+        let moved = ask.focus_next_unanswered();
+        if moved {
+            perm.scroll = 0;
+        }
+        moved
+    }
+
     pub fn ask_next_question(&mut self) {
         let Some(perm) = self.active_conversation_mut().pending_permission.as_mut() else {
             return;
@@ -1609,6 +1837,7 @@ impl AgentChatState {
         let Some(ask) = perm.ask.as_mut() else {
             return;
         };
+        ask.stop_typing();
         if ask.focus_q + 1 >= ask.questions.len() {
             return;
         }
@@ -1623,6 +1852,7 @@ impl AgentChatState {
         let Some(ask) = perm.ask.as_mut() else {
             return;
         };
+        ask.stop_typing();
         if ask.focus_q == 0 {
             return;
         }
@@ -2183,6 +2413,7 @@ impl AgentChatState {
                         tool_calls: Vec::new(),
                         timestamp: gaviero_core::session_state::now_unix(),
                         kept: false,
+                        open_markers: BTreeSet::new(),
                     });
                     conv.messages.extend(kept);
 
@@ -3855,6 +4086,70 @@ impl AgentChatState {
         None
     }
 
+    /// The laid-out rows are the active conversation's.
+    fn line_cache_is_current(&self) -> bool {
+        self.conversations
+            .get(self.active_conv)
+            .is_some_and(|conv| conv.id == self.line_cache.conv_id)
+    }
+
+    /// Open or close the long tool-call marker that rendered row `line_idx`
+    /// belongs to (a plain click on it). `false` when the row is not part of
+    /// one.
+    pub fn toggle_marker_at(&mut self, line_idx: usize) -> bool {
+        if !self.line_cache_is_current() {
+            return false;
+        }
+        let Some((_, Some(msg_idx), copy)) = self.line_cache.lines.get(line_idx) else {
+            return false;
+        };
+        let (msg_idx, Some(fold)) = (*msg_idx, copy.fold) else {
+            return false;
+        };
+        let Some(msg) = self.conversations[self.active_conv]
+            .messages
+            .get_mut(msg_idx)
+        else {
+            return false;
+        };
+        if fold.open {
+            msg.open_markers.remove(&fold.ordinal);
+        } else {
+            msg.open_markers.insert(fold.ordinal);
+        }
+        true
+    }
+
+    /// Open (`open`) or close every long tool-call marker of message
+    /// `msg_idx`, as laid out at the panel's current width (browse mode → / ←).
+    /// How many changed.
+    pub fn set_markers_open(&mut self, msg_idx: usize, open: bool) -> usize {
+        if !self.line_cache_is_current() {
+            return 0;
+        }
+        let changed: BTreeSet<usize> = self
+            .line_cache
+            .lines
+            .iter()
+            .filter(|(_, mi, _)| *mi == Some(msg_idx))
+            .filter_map(|(_, _, copy)| copy.fold)
+            .filter(|fold| fold.open != open)
+            .map(|fold| fold.ordinal)
+            .collect();
+        let Some(msg) = self.conversations[self.active_conv]
+            .messages
+            .get_mut(msg_idx)
+        else {
+            return 0;
+        };
+        if open {
+            msg.open_markers.extend(&changed);
+        } else {
+            msg.open_markers.clear();
+        }
+        changed.len()
+    }
+
     /// Map screen coordinates to a position in the rendered lines cache.
     /// Returns (line_index, char_index) where char_index is the character offset.
     pub fn screen_to_text_pos(&self, col: u16, row: u16) -> Option<(usize, usize)> {
@@ -4574,6 +4869,7 @@ impl AgentChatState {
                         // persisted; the renderer omits the stamp for those.
                         timestamp: m.timestamp,
                         kept: m.kept,
+                        open_markers: BTreeSet::new(),
                     })
                     .collect();
                 // V9 §11 M4: restore the planner ledger and legacy
@@ -5096,6 +5392,7 @@ impl AgentChatState {
                 kept: msg.kept,
                 timestamp: msg.timestamp,
                 content: msg.content.clone(),
+                open_markers: msg.open_markers.clone(),
                 start: first,
                 waiting,
             });
@@ -5339,7 +5636,7 @@ impl AgentChatState {
 
         // Browse mode hint
         if self.browse_mode {
-            let hint = " [BROWSE] ↑↓ nav  Space keep  Ctrl+C copy  Esc exit ";
+            let hint = " [BROWSE] ↑↓ nav  →← open/close  Space keep  Ctrl+C copy  Esc exit ";
             let hint_style = Style::default().fg(theme::TAB_BG).bg(theme::ACCENT);
             let hint_y = area.y;
             let hint_display_w = UnicodeWidthStr::width(hint) as u16;
@@ -5397,7 +5694,19 @@ impl AgentChatState {
         let x_max = area.x + area.width;
         for (i, (text, marked)) in rows.iter().skip(scroll).take(capacity).enumerate() {
             let style = if *marked { mark_style } else { text_style };
-            write_text(buf, area.x, area.y + 1 + i as u16, x_max, text, style);
+            let y = area.y + 1 + i as u16;
+            // A typed answer's caret: a highlighted blank, like the prompt box's.
+            match text.split_once(ASK_CARET) {
+                Some((before, after)) => {
+                    let cx = write_text(buf, area.x, y, x_max, before, style);
+                    let caret = style.add_modifier(Modifier::REVERSED);
+                    let next = write_text(buf, cx, y, x_max, " ", caret);
+                    write_text(buf, next, y, x_max, after, style);
+                }
+                None => {
+                    write_text(buf, area.x, y, x_max, text, style);
+                }
+            }
         }
         rows.len().saturating_sub(scroll + capacity)
     }
@@ -5456,14 +5765,20 @@ impl AgentChatState {
                     " ❓ Agent question ",
                     warn_style,
                 );
-                let hint = if ask.questions.len() > 1 {
-                    format!(
-                        " [1-9] select  ↑↓ question ({}/{})  Enter submit  n deny ",
-                        ask.focus_q + 1,
-                        ask.questions.len()
-                    )
+                let own = ask.custom_number();
+                let position = if ask.questions.len() > 1 {
+                    format!("  ↑↓ question ({}/{})", ask.focus_q + 1, ask.questions.len())
                 } else {
-                    " [1-9] select  Enter submit  n deny ".to_string()
+                    String::new()
+                };
+                let hint = if ask.typing {
+                    let others_answered = (0..ask.questions.len())
+                        .filter(|&qi| qi != ask.focus_q)
+                        .all(|qi| ask.is_answered(qi));
+                    let enter = if others_answered { "submit" } else { "next question" };
+                    format!(" Type your answer  Enter {enter}  Esc stop typing{position} ")
+                } else {
+                    format!(" [1-{own}] select  {own} type your own{position}  Enter submit  n deny ")
                 };
                 let hx = write_text(buf, area.x, hint_y, x_max, &hint, muted);
                 write_text(buf, hx, hint_y, x_max, &scroll_hint, muted);
@@ -5959,6 +6274,7 @@ fn layout_message_with(
             width,
             base_style,
             rich.as_ref(),
+            &msg.open_markers,
         );
         for cl in md_lines {
             out.push((cl.segments, Some(msg_idx), cl.copy));
@@ -8348,7 +8664,12 @@ mod tests {
             .find_permission_conv(&request_id)
             .expect("request findable by id");
         let info = state
-            .respond_permission_at(idx, true, Some(&[vec![1], vec![0, 2]]), None)
+            .respond_permission_at(
+                idx,
+                true,
+                Some(RemoteAskAnswers::options(&[vec![1], vec![0, 2]])),
+                None,
+            )
             .expect("valid answers accepted");
         assert_eq!(
             info.conv_id, background_id,
@@ -8386,7 +8707,8 @@ mod tests {
             vec![vec![9], vec![0]],
             vec![vec![0, 1], vec![0]],
         ] {
-            let err = state.respond_permission_at(idx, true, Some(&bad), None);
+            let err =
+                state.respond_permission_at(idx, true, Some(RemoteAskAnswers::options(&bad)), None);
             assert!(
                 matches!(err, Err(PermissionAnswerError::Invalid(_))),
                 "{bad:?}"
@@ -8396,9 +8718,19 @@ mod tests {
 
         // First valid answer wins; the second finds nothing (stale_request).
         state
-            .respond_permission_at(idx, true, Some(&[vec![0], vec![1]]), None)
+            .respond_permission_at(
+                idx,
+                true,
+                Some(RemoteAskAnswers::options(&[vec![0], vec![1]])),
+                None,
+            )
             .unwrap();
-        let second = state.respond_permission_at(idx, true, Some(&[vec![0], vec![1]]), None);
+        let second = state.respond_permission_at(
+            idx,
+            true,
+            Some(RemoteAskAnswers::options(&[vec![0], vec![1]])),
+            None,
+        );
         assert!(matches!(second, Err(PermissionAnswerError::NoPending)));
     }
 
@@ -8417,7 +8749,8 @@ mod tests {
             ),
         );
         let idx = state.active_conv;
-        let err = state.respond_permission_at(idx, true, Some(&[vec![0]]), None);
+        let err =
+            state.respond_permission_at(idx, true, Some(RemoteAskAnswers::options(&[vec![0]])), None);
         assert!(
             matches!(err, Err(PermissionAnswerError::Invalid(_))),
             "a permission decision must not be able to smuggle answers into a non-ask tool"
@@ -9011,6 +9344,173 @@ mod tests {
     }
 
     #[test]
+    fn ask_overlay_always_offers_a_typed_answer_after_the_options() {
+        let mut perm = ask_permission();
+        let joined = joined_rows(&perm.overlay_rows(60));
+        assert!(joined.contains("○ 3. Type your own answer"), "{joined}");
+
+        // While typing, the row shows the text with the caret where it is.
+        let ask = perm.ask.as_mut().unwrap();
+        ask.toggle_option(2);
+        assert!(ask.typing);
+        ask.typing_input().unwrap().insert_str("Retry twice");
+        ask.typing_input().unwrap().move_left();
+        let rows = perm.overlay_rows(60);
+        let last = &rows.last().unwrap().0;
+        assert_eq!(last, &format!("  ● 3. Retry twic{ASK_CARET}e"));
+        assert!(rows.last().unwrap().1, "the typed answer is the selected row");
+
+        // Done typing: the text stays, without the caret.
+        perm.ask.as_mut().unwrap().stop_typing();
+        let last = perm.overlay_rows(60).last().unwrap().0.clone();
+        assert_eq!(last, "  ● 3. Retry twice");
+    }
+
+    #[test]
+    fn render_overlay_body_paints_the_caret_as_a_highlighted_blank() {
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 20,
+            height: 3,
+        };
+        let mut buf = RataBuf::empty(area);
+        let rows = vec![(format!("ab{ASK_CARET}cd"), false)];
+        AgentChatState::render_overlay_body(
+            area,
+            &mut buf,
+            &rows,
+            0,
+            Style::default(),
+            Style::default(),
+        );
+        assert_eq!(row_text(&buf, 1, area.width).trim_end(), "ab cd");
+        assert!(buf[(2, 1)].modifier.contains(Modifier::REVERSED));
+        assert!(!buf[(1, 1)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn a_typed_answer_replaces_or_joins_the_picked_options() {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let mut perm = ask_permission_with(tx);
+        let ask = perm.ask.as_mut().unwrap();
+
+        // Single select: the typed answer and an option exclude each other.
+        ask.toggle_option(2);
+        ask.typing_input().unwrap().insert_str("  bincode  ");
+        ask.stop_typing();
+        assert!(ask.is_answered(0));
+        assert_eq!(ask.answers_map()["Which serializer?"], "bincode");
+        ask.toggle_option(0);
+        assert_eq!(ask.answers_map()["Which serializer?"], "serde_json");
+        // Choosing the typed row again brings the kept text back.
+        ask.toggle_option(2);
+        ask.stop_typing();
+        assert_eq!(ask.answers_map()["Which serializer?"], "bincode");
+
+        // Multi select: options first, then the typed answer.
+        ask.focus_q = 1;
+        ask.toggle_option(2);
+        ask.toggle_option(3);
+        ask.typing_input().unwrap().insert_str("miri");
+        ask.stop_typing();
+        assert_eq!(ask.answers_map()["Which suites?"], "fuzz, miri");
+
+        // A blank typed answer answers nothing and leaves no selection.
+        ask.toggle_option(2);
+        ask.toggle_option(3);
+        ask.typing_input().unwrap().clear();
+        ask.stop_typing();
+        assert!(!ask.is_answered(1));
+        assert_eq!(ask.answers_map()["Which suites?"], "");
+    }
+
+    #[test]
+    fn desktop_answer_carries_the_typed_text_and_remote_cannot_pick_it() {
+        let mut state = AgentChatState::new();
+        let conv_id = state.active_conversation_id().to_string();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        state.set_pending_permission(&conv_id, ask_permission_with(tx));
+        let idx = state.active_conv;
+
+        // The phone sends option indices only: the typed row is out of range.
+        let err = state
+            .respond_permission_at(
+                idx,
+                true,
+                Some(RemoteAskAnswers::options(&[vec![2], vec![0]])),
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(err, PermissionAnswerError::Invalid(_)), "{err:?}");
+
+        assert!(state.ask_toggle_option(3));
+        assert!(state.ask_is_typing());
+        assert!(state.ask_typing_insert_str("rkyv"));
+        state.ask_stop_typing();
+        assert!(!state.active_ask_is_answered(), "second question still open");
+        assert!(state.ask_focus_next_unanswered());
+        state.ask_toggle_option(1);
+        assert!(state.active_ask_is_answered());
+
+        state.respond_permission_at(idx, true, None, None).unwrap();
+        match rx.try_recv().unwrap() {
+            gaviero_core::observer::PermissionDecision::Allow {
+                updated_input: Some(v),
+            } => {
+                assert_eq!(v["answers"]["Which serializer?"], "rkyv");
+                assert_eq!(v["answers"]["Which suites?"], "unit");
+            }
+            other => panic!("expected Allow with updated_input, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn remote_typed_answers_are_checked_then_answered_like_the_desktop() {
+        let mut state = AgentChatState::new();
+        let conv_id = state.active_conversation_id().to_string();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        state.set_pending_permission(&conv_id, ask_permission_with(tx));
+        let idx = state.active_conv;
+        let typed = |a: &str, b: &str| vec![a.to_string(), b.to_string()];
+        fn answer<'a>(selected: &'a [Vec<u32>], typed: &'a [String]) -> RemoteAskAnswers<'a> {
+            RemoteAskAnswers {
+                selected,
+                typed: Some(typed),
+            }
+        }
+
+        for (selected, typed, why) in [
+            (vec![vec![], vec![0]], vec!["rkyv".to_string()], "one typed entry per question"),
+            (vec![vec![0], vec![0]], typed("rkyv", ""), "single choice: option and typed"),
+            (vec![vec![], vec![0]], typed("  ", ""), "a blank typed answer is no answer"),
+            (vec![vec![], vec![]], typed("rkyv", ""), "multi choice needs one answer"),
+        ] {
+            let err = state.respond_permission_at(idx, true, Some(answer(&selected, &typed)), None);
+            assert!(matches!(err, Err(PermissionAnswerError::Invalid(_))), "{why}");
+        }
+        assert!(
+            state.active_conversation().pending_permission.is_some(),
+            "refused answers leave the request parked"
+        );
+
+        let selected = vec![vec![], vec![2]];
+        let typed = typed("  rkyv ", "miri");
+        state
+            .respond_permission_at(idx, true, Some(answer(&selected, &typed)), None)
+            .unwrap();
+        match rx.try_recv().unwrap() {
+            gaviero_core::observer::PermissionDecision::Allow {
+                updated_input: Some(v),
+            } => {
+                assert_eq!(v["answers"]["Which serializer?"], "rkyv");
+                assert_eq!(v["answers"]["Which suites?"], "fuzz, miri");
+            }
+            other => panic!("expected Allow with updated_input, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn plain_permission_description_wraps_instead_of_truncating() {
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let cmd = "cargo test -p gaviero-tui --all-features -- --nocapture overlay_rows_wrap";
@@ -9459,6 +9959,54 @@ mod tests {
             "{copied}"
         );
         assert!(copied.contains(&format!("Run:\n\n{command}")), "{copied}");
+    }
+
+    #[test]
+    fn a_click_opens_and_closes_a_long_tool_call() {
+        let mut state = AgentChatState::new();
+        let conv_id = state.active_conversation_id().to_string();
+        let command = format!("cargo test -p gaviero-tui -- {}", "word ".repeat(30).trim_end());
+        state.append_stream_chunk_to(&conv_id, "Running the tests.");
+        state.add_tool_call_to(&conv_id, &format!("Bash: {command}"));
+        state.sync_chat_lines(40);
+        let marker_row = |state: &AgentChatState| {
+            state
+                .rendered_lines_cache
+                .iter()
+                .position(|(text, _)| text.contains("[Bash: "))
+                .expect("the marker is in the transcript")
+        };
+        let closed_rows = state.rendered_lines_cache.len();
+        let row = marker_row(&state);
+        assert!(state.rendered_lines_cache[row].0.starts_with("▸ "));
+        assert!(!state.toggle_marker_at(row - 1), "a prose row is no marker");
+
+        assert!(state.toggle_marker_at(row));
+        state.sync_chat_lines(40);
+        let row = marker_row(&state);
+        assert!(state.rendered_lines_cache[row].0.starts_with("▾ "));
+        assert!(state.rendered_lines_cache.len() > closed_rows + 1);
+        let shown: String = state.rendered_lines_cache[row..]
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(shown.contains("word word]"), "the whole command is shown: {shown}");
+
+        // A click on any row of the open marker closes it again.
+        assert!(state.toggle_marker_at(row + 2));
+        state.sync_chat_lines(40);
+        assert_eq!(state.rendered_lines_cache.len(), closed_rows);
+
+        // Browse mode's → / ← open and close every long marker of a message.
+        let msg = state.rendered_lines_cache[marker_row(&state)].1.unwrap();
+        assert_eq!(state.set_markers_open(msg, true), 1);
+        state.sync_chat_lines(40);
+        assert!(state.rendered_lines_cache.len() > closed_rows + 1);
+        assert_eq!(state.set_markers_open(msg, true), 0, "already open");
+        assert_eq!(state.set_markers_open(msg, false), 1);
+        state.sync_chat_lines(40);
+        assert_eq!(state.rendered_lines_cache.len(), closed_rows);
     }
 
     #[test]

@@ -16,7 +16,7 @@ use gaviero_remote::envelope::{
 };
 
 use crate::app::App;
-use crate::panels::agent_chat::{PermissionAnswerError, SlashOrigin};
+use crate::panels::agent_chat::{PermissionAnswerError, RemoteAskAnswers, SlashOrigin};
 
 /// Remote slash-command policy (Plan §5.1). The server owns this
 /// allow-list; `hello.allowed_slash_commands` / `hello.confirm_required`
@@ -459,16 +459,26 @@ pub fn handle_remote_command(app: &mut App, envelope: ClientEnvelope, max_prompt
             }
             ClientFrame::Slash(s) => apply_remote_slash(app, &s.conv_id, &s.line, s.confirmed)
                 .map(|()| (CommandStatus::Completed, None)),
-            ClientFrame::PermissionDecision(d) => apply_permission_decision(
-                app,
-                &d.request_id,
-                d.allow,
-                d.answers.as_deref(),
-                d.message.as_deref(),
-                d.grant,
-                AnsweredBy::Remote,
-            )
-            .map(|_| (CommandStatus::Completed, None)),
+            ClientFrame::PermissionDecision(d) => {
+                match (d.answers.as_deref(), d.typed_answers.as_deref()) {
+                    // 1.13: typed answers ride with the option indices, one
+                    // group per question, never alone.
+                    (None, Some(_)) => Err(CommandFailure::new(
+                        ErrorCode::InvalidPayload,
+                        "typed_answers requires answers",
+                    )),
+                    (answers, typed) => apply_permission_decision(
+                        app,
+                        &d.request_id,
+                        d.allow,
+                        answers.map(|selected| RemoteAskAnswers { selected, typed }),
+                        d.message.as_deref(),
+                        d.grant,
+                        AnsweredBy::Remote,
+                    ),
+                }
+                .map(|_| (CommandStatus::Completed, None))
+            }
             ClientFrame::ReviewAction(r) => apply_review_action(
                 app,
                 r.proposal_id,
@@ -604,7 +614,7 @@ pub fn apply_permission_decision(
     app: &mut App,
     request_id: &str,
     allow: bool,
-    answers: Option<&[Vec<u32>]>,
+    answers: Option<RemoteAskAnswers<'_>>,
     message: Option<&str>,
     grant: Option<PermissionGrant>,
     answered_by: AnsweredBy,
@@ -616,6 +626,27 @@ pub fn apply_permission_decision(
             .filter(|c| !c.is_control() || *c == '\n')
             .take(2_000)
             .collect::<String>()
+    });
+    // Typed answers (1.13) get the same hygiene, on one line: each becomes
+    // only its question's answer text, like the desktop's typed row.
+    let typed: Option<Vec<String>> = answers.and_then(|a| a.typed).map(|typed| {
+        typed
+            .iter()
+            .map(|text| {
+                text.chars()
+                    .filter_map(|c| match c {
+                        '\n' | '\r' | '\t' => Some(' '),
+                        c if c.is_control() => None,
+                        c => Some(c),
+                    })
+                    .take(2_000)
+                    .collect()
+            })
+            .collect()
+    });
+    let answers = answers.map(|a| RemoteAskAnswers {
+        selected: a.selected,
+        typed: typed.as_deref(),
     });
 
     let Some(idx) = app.chat_state.find_permission_conv(request_id) else {
@@ -1570,6 +1601,97 @@ mod tests {
             .pending_permission
             .as_ref()
             .map(|p| p.request_id.clone())
+    }
+
+    /// 1.13 `typed_answers` over the wire: refused alone, cleaned to one line,
+    /// and answered through the same `answers_map` path as the desktop's
+    /// "type your own answer" row.
+    #[tokio::test]
+    async fn remote_typed_answers_reach_the_agent_as_written() {
+        let (_dir, mut app) = two_tab_app();
+        let bg = background_id(&app);
+        let (respond, mut rx) = tokio::sync::oneshot::channel();
+        crate::app::controller::handle_event(
+            &mut app,
+            Event::PermissionRequest {
+                conv_id: bg.clone(),
+                tool_name: "AskUserQuestion".into(),
+                description: "d".into(),
+                input: serde_json::json!({
+                    "questions": [
+                        {
+                            "question": "Which cache?",
+                            "header": "Cache",
+                            "multiSelect": false,
+                            "options": [
+                                { "label": "Redis", "description": "" },
+                                { "label": "None", "description": "" }
+                            ]
+                        },
+                        {
+                            "question": "Which suites?",
+                            "header": "Tests",
+                            "multiSelect": true,
+                            "options": [
+                                { "label": "unit", "description": "" },
+                                { "label": "fuzz", "description": "" }
+                            ]
+                        }
+                    ]
+                }),
+                respond,
+            },
+        );
+        let id = parked_request_id(&app, &bg).expect("parked");
+        let send = |app: &mut App, answers: Option<Vec<Vec<u32>>>, typed: Vec<&str>| {
+            handle_remote_command(
+                app,
+                ClientEnvelope {
+                    version: gaviero_remote::version::PROTOCOL_VERSION,
+                    instance_id: Some("test".into()),
+                    command_id: "typed".into(),
+                    frame: ClientFrame::PermissionDecision(
+                        gaviero_remote::envelope::PermissionDecision {
+                            request_id: id.clone(),
+                            allow: true,
+                            answers,
+                            typed_answers: Some(typed.into_iter().map(String::from).collect()),
+                            message: None,
+                            grant: None,
+                        },
+                    ),
+                },
+                131072,
+            );
+            app.remote.pending_frames.pop()
+        };
+
+        // Typed answers never travel without the option groups.
+        let refused = send(&mut app, None, vec!["Memcached", ""]);
+        assert!(matches!(refused, Some(ServerFrame::CommandError(_))), "{refused:?}");
+        // A single-choice question takes an option or a typed answer, not both.
+        let refused = send(&mut app, Some(vec![vec![0], vec![0]]), vec!["Memcached", ""]);
+        assert!(matches!(refused, Some(ServerFrame::CommandError(_))), "{refused:?}");
+        // A blank typed answer is no answer.
+        let refused = send(&mut app, Some(vec![vec![], vec![0]]), vec!["   ", ""]);
+        assert!(matches!(refused, Some(ServerFrame::CommandError(_))), "{refused:?}");
+        assert_eq!(parked_request_id(&app, &bg), Some(id.clone()), "still parked");
+
+        let done = send(
+            &mut app,
+            Some(vec![vec![], vec![0]]),
+            vec!["Memcached,\nnot Redis\u{7}", " property tests "],
+        );
+        assert!(matches!(done, Some(ServerFrame::CommandResult(_))), "{done:?}");
+        match rx.try_recv().expect("the agent got an answer") {
+            gaviero_core::observer::PermissionDecision::Allow {
+                updated_input: Some(input),
+            } => {
+                assert_eq!(input["answers"]["Which cache?"], "Memcached, not Redis");
+                assert_eq!(input["answers"]["Which suites?"], "unit, property tests");
+            }
+            other => panic!("expected an allow with answers, got {other:?}"),
+        }
     }
 
     /// The remote "allow this MCP server for the rest of the prompt" answer:

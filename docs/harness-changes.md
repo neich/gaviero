@@ -14,6 +14,16 @@ How to keep it:
 
 ## Entries
 
+### 2026-12-20 — The ask tool says the user can type their own answer
+
+- Area: tool description (`ask_user_question` for `dsh:` / `agy:`, `AskUserQuestion` of the in-process loop — `ASK_TOOL_DESCRIPTION` and the `options` schema in `crates/gaviero-core/src/ask_user.rs`)
+- Problem: the TUI question overlay now always offers a "type your own answer" row after the model's options, but these models were not told, unlike Claude, whose native tool says "Other" is always there. They could add their own "Other" option or read a typed answer as an unknown label.
+- Change: the description says the user can always type their own answer and it comes back as written; the `options` description says not to add an "Other" option.
+- Expected: no "Other" / "Something else" options in `dsh:` / `agy:` / `deepseek:` questions, and a typed answer acted on like a picked one. Check the questions in HISTORY over two weeks of use.
+- Observed: not measured yet
+- Model: any using these tools (DeepSeek, Gemini through agy, local models)
+- Status: open
+
 ### 2026-12-17 — Scratch folders are the only place outside the workspace
 
 - Area: prompt block `<scratch_folders>`, permissions

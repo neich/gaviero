@@ -1,4 +1,4 @@
-# Gaviero Remote Protocol — v1.12 (1.0 frozen; 1.1 through 1.12 additive)
+# Gaviero Remote Protocol — v1.13 (1.0 frozen; 1.1 through 1.13 additive)
 
 Normative wire contract between the gaviero TUI sidecar (server) and the mobile client.
 1.0 was frozen by Plan A V3 unit A0 on 2026-08-05; 1.1 was added by Plan C V1 unit C0 on
@@ -8,7 +8,7 @@ truth); one example fixture per frame lives in [`fixtures/`](fixtures/). Where p
 schema disagree, the schema wins.
 
 ```
-PROTOCOL_VERSION  = { major: 1, minor: 12 }
+PROTOCOL_VERSION  = { major: 1, minor: 13 }
 WebSocket path    = /v1/ws
 Subprotocol       = gaviero.v1
 Instances path    = /v1/instances      (HTTPS GET, 1.1, on every instance)
@@ -166,7 +166,7 @@ holds the current token.
 | `client_hello` | `{ protocol_version, client_name, client_version }` |
 | `send_prompt` | `{ conv_id, text }` |
 | `slash` | `{ conv_id, line, confirmed }` — `confirmed: true` required for entries in `hello.confirm_required` |
-| `permission_decision` | `{ request_id, allow, answers?, message?, grant? }` — see Permission safety; `grant` since 1.4 (`permission_turn_grant`), more values since 1.6 (`permission_grants`) |
+| `permission_decision` | `{ request_id, allow, answers?, typed_answers?, message?, grant? }` — see Permission safety; `grant` since 1.4 (`permission_turn_grant`), more values since 1.6 (`permission_grants`); `typed_answers` since 1.13 (`typed_answers`) |
 | `review_action` | `{ proposal_id, proposal_revision, action, hunk_index? }` — `action ∈ accept_hunk \| reject_hunk \| accept_all \| reject_all \| finalize`; `hunk_index` required for the per-hunk actions |
 | `new_conversation` | `{ }` |
 | `switch_conversation` | `{ conv_id }` |
@@ -222,7 +222,7 @@ share a folder name, each gains the nearest parent folder that tells them apart
 
 `hello.capabilities` is an array of strings, **empty in 1.0**; the shape is frozen so
 minor versions can advertise features. 1.1 advertises `latest_page` and `instances`; 1.2 adds
-`turn_review`; 1.3 adds `file_browser`; 1.4 adds `permission_turn_grant`; 1.6 adds `permission_grants`; 1.7 adds `shell_history`; 1.8 adds `skill_completions`; 1.10 adds `swarm_activity`; 1.11 adds `cli_runs`. Clients
+`turn_review`; 1.3 adds `file_browser`; 1.4 adds `permission_turn_grant`; 1.6 adds `permission_grants`; 1.7 adds `shell_history`; 1.8 adds `skill_completions`; 1.10 adds `swarm_activity`; 1.11 adds `cli_runs`; 1.13 adds `typed_answers`. Clients
 ignore unknown entries.
 
 ## DTOs
@@ -334,7 +334,9 @@ rejects `answers` on a non-`AskUserQuestion` permission, validates
 `multi_select` is false, then rebuilds the tool input server-side through the same code
 path the desktop uses. A plain allow carries no `answers` and echoes the original input
 unchanged. `permission_request.input` is display-only. `message?` on a deny is free
-text, size-limited, control-character-filtered, and never reaches tool input.
+text, size-limited, control-character-filtered, and never reaches tool input. Since 1.13
+`typed_answers?` carries the user's own answer per question (see Typed answers); it is
+only ever that question's answer text in the rebuilt input, never a tool-input document.
 
 ## Caps and limits (frozen)
 
@@ -698,6 +700,29 @@ overlay offers, and say which ones apply to each request.
 
 Compatibility: a 1.4/1.5 client ignores `grants` and keeps offering `mcp_server_turn` from
 `mcp_server`, which 1.6 servers still send.
+
+## Typed answers (`typed_answers` capability, 1.13)
+
+Servers advertising `typed_answers` accept the user's own answer to any `AskUserQuestion`,
+as the desktop question overlay does with its "type your own answer" row after the options.
+
+- Clients with this capability offer, after each question's options, a field for the user's
+  own answer. On a single-choice question it replaces the options (choosing an option
+  clears it, and the other way round); on a multi-choice question it joins the chosen
+  options.
+- `permission_decision.typed_answers` is a list with one string per question, beside
+  `answers`; an empty or blank string means no typed answer for that question. A question is
+  answered by its option indices plus a non-blank typed answer: exactly one of them on a
+  single-choice question, at least one on a multi-choice question.
+- The server filters control characters (line breaks and tabs become spaces), keeps at most
+  2,000 characters, trims the text, and writes it as that question's answer after any chosen
+  labels (`"unit, property tests"`) — the same value the desktop's typed row produces.
+- `typed_answers` without `answers` is `invalid_payload`; so is, on an allow, a length other
+  than the number of questions or a request without `ask`. Both leave the request parked. A
+  deny ignores `answers` and `typed_answers`.
+
+Compatibility: a client before 1.13 never sends the field. A 1.13 client talking to an older
+server sees no `typed_answers` capability and offers the options only.
 
 ## Turn review folders (1.5)
 

@@ -1871,21 +1871,22 @@ pub(super) fn handle_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
             }
             if app.chat_state.chat_dragging {
                 // Released without selecting anything: a click, which
-                // follows the link it landed on (a drag still selects).
-                let href = if app.chat_state.has_text_selection() {
-                    None
-                } else {
-                    app.chat_state
-                        .text_sel_anchor
-                        .and_then(|(line, ch)| app.chat_state.link_at_text_pos(line, ch))
-                        .map(str::to_owned)
-                };
+                // follows the link it landed on (a drag still selects), or
+                // else opens / closes the long tool-call marker it landed on.
+                let click = (!app.chat_state.has_text_selection())
+                    .then_some(app.chat_state.text_sel_anchor)
+                    .flatten();
+                let href = click
+                    .and_then(|(line, ch)| app.chat_state.link_at_text_pos(line, ch))
+                    .map(str::to_owned);
                 if let Some(text) = app.chat_state.selected_chat_text() {
                     app.set_clipboard(&text);
                 }
                 app.chat_state.chat_dragging = false;
                 if let Some(href) = href {
                     follow_chat_link(app, &href);
+                } else if let Some((line, _)) = click {
+                    app.chat_state.toggle_marker_at(line);
                 }
             }
             // Drag-release keeps the selection. Clipboard writes are Ctrl+C
@@ -2804,6 +2805,8 @@ pub(super) fn handle_paste(app: &mut App, text: &str) {
             }
             if app.side_panel == SidePanelMode::SwarmDashboard {
                 super::swarm_run::handle_paste(app, &paste_body);
+            } else if app.chat_state.ask_typing_insert_str(&paste_body) {
+                // Pasted into the answer being typed for an agent question.
             } else {
                 app.chat_state.insert_str(&paste_body);
                 // The pasted text may carry an `@` token and the start of its
