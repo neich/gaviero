@@ -357,6 +357,7 @@ mod tests {
             after_reset: false,
             model_resolved: None,
             harness: None,
+            queue_item: None,
         })
     }
 
@@ -579,6 +580,7 @@ mod tests {
             after_reset: false,
             model_resolved: None,
             harness: None,
+            queue_item: None,
         };
         r.begin_turn("c1", "c1-1", start("first"), false);
         r.begin_turn("c1", "c1-2", start("second"), false);

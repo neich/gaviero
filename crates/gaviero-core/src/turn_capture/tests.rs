@@ -376,6 +376,36 @@ fn retention_keeps_the_last_five_reviewed_turns() {
 }
 
 #[test]
+fn a_pinned_turn_outlives_retention_until_unpinned() {
+    let w = ws();
+    w.write("f.txt", "0\n");
+    // t1 is a prompt-queue block: pinned before it ends, like the TUI does.
+    w.cap.pin_turn("t1").unwrap();
+    for i in 1..=7 {
+        // Distinct end times, so retention ranks t1 oldest for sure.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let set = w.turn(&format!("t{i}"), |w| w.write("f.txt", &format!("{i}\n")));
+        w.cap.resolve(&PendingReview::new(set), &HashSet::new());
+    }
+    w.cap.gc_with_grace(std::time::Duration::ZERO);
+    let archive = w.root.join(".gaviero/turns/sets/t1.json");
+    assert!(archive.exists(), "the pinned archive is kept");
+    assert!(w.cap.store().contains(&store::hash_bytes(b"0\n")), "its pre-image too");
+    assert!(w.cap.store().contains(&store::hash_bytes(b"1\n")), "and its post-image");
+    assert!(!w.root.join(".gaviero/turns/sets/t2.json").exists(), "t2 is past retention");
+    let recent: Vec<String> = w.cap.recent_reviewed().into_iter().map(|r| r.set.turn_id).collect();
+    assert_eq!(recent.len(), RETAINED_TURNS + 1, "{recent:?}");
+    assert!(recent.contains(&"t1".to_string()), "a pinned turn can still be undone: {recent:?}");
+
+    w.cap.unpin_turn("t1");
+    let recent: Vec<String> = w.cap.recent_reviewed().into_iter().map(|r| r.set.turn_id).collect();
+    assert!(!recent.contains(&"t1".to_string()), "{recent:?}");
+    w.cap.gc_with_grace(std::time::Duration::ZERO);
+    assert!(!archive.exists());
+    assert!(!w.cap.store().contains(&store::hash_bytes(b"0\n")));
+}
+
+#[test]
 fn between_turn_changes_are_reported_at_the_next_begin() {
     let w = ws();
     w.write("a.txt", "1\n");
