@@ -1494,6 +1494,12 @@ pub(super) fn handle_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
                     }
                     return;
                 }
+                if app.side_panel == SidePanelMode::Queue {
+                    if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                        super::queue_run::click(app, col, row);
+                    }
+                    return;
+                }
 
                 // Must run before the chat scrollbar branch below, or a click
                 // in the panel's rightmost column is routed to the chat.
@@ -2118,6 +2124,7 @@ fn scroll_editor_group(app: &mut App, up: bool) {
 fn scroll_side_panel(app: &mut App, up: bool, col: u16, row: u16) {
     match app.side_panel {
         SidePanelMode::SwarmDashboard => super::swarm_run::scroll_wheel(app, up, col, row),
+        SidePanelMode::Queue => super::queue_run::scroll_wheel(app, up),
         SidePanelMode::HistoryPanel => {
             let delta = theme::MOUSE_SCROLL_DELTA as isize;
             app.history_panel
@@ -2805,6 +2812,8 @@ pub(super) fn handle_paste(app: &mut App, text: &str) {
             }
             if app.side_panel == SidePanelMode::SwarmDashboard {
                 super::swarm_run::handle_paste(app, &paste_body);
+            } else if app.side_panel == SidePanelMode::Queue {
+                super::queue_run::handle_paste(app, &paste_body);
             } else if app.chat_state.ask_typing_insert_str(&paste_body) {
                 // Pasted into the answer being typed for an agent question.
             } else {

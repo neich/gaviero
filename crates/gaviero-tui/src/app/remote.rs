@@ -16,6 +16,7 @@ use gaviero_remote::envelope::{
 };
 
 use crate::app::App;
+use crate::app::completion::{self, CompletionSource};
 use crate::panels::agent_chat::{PermissionAnswerError, RemoteAskAnswers, SlashOrigin};
 
 /// Remote slash-command policy (Plan §5.1). The server owns this
@@ -349,7 +350,7 @@ fn output_tail(
 /// `@` completion for the phone composer: the same file list and matcher
 /// as the desktop popup, so an accepted path resolves in `send_prompt`.
 fn file_completions(
-    app: &App,
+    app: &mut App,
     query: &str,
     limit: Option<u32>,
 ) -> Result<serde_json::Value, CommandFailure> {
@@ -360,8 +361,9 @@ fn file_completions(
         ));
     }
     let limit = limit.unwrap_or(10).clamp(1, 50) as usize;
-    let files = crate::app::side_panel::workspace_completion_files(app);
-    let matches = crate::panels::agent_chat::match_file_paths(&files, query, limit);
+    completion::ensure_list(app, CompletionSource::WORKSPACE_FILES, query);
+    let files = app.completion_list.paths();
+    let matches = crate::panels::agent_chat::match_file_paths(files, query, limit);
     Ok(serde_json::json!({ "query": query, "files": matches }))
 }
 

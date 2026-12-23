@@ -1248,9 +1248,11 @@ impl Screen {
         let conv_id = self.app.chat_state.active_conversation_id().to_string();
         self.app.handle_event(Event::AgentTurnFinished {
             conv_id,
+            turn_id: String::new(),
             cancelled: true,
             error: None,
             proposal_count: 0,
+            capture_failed: false,
         });
     }
 

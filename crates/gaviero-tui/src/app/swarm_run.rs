@@ -11,6 +11,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use super::App;
+use super::completion::{self, CompletionSource};
 use super::state::{Focus, SidePanelMode};
 use crate::event::Event;
 use crate::keymap::Action;
@@ -1306,18 +1307,20 @@ fn handle_picker(app: &mut App, action: Action) {
 
 /// Fill the open popup, ranking skills for the folder the script will run in.
 fn refresh_prompt_autocomplete(app: &mut App) {
-    let open_mode = app
+    let open = app
         .swarm_dashboard
         .form
         .as_mut()
         .and_then(|f| f.focused_prompt())
         .filter(|p| p.autocomplete.active)
-        .map(|p| p.autocomplete.mode);
-    let Some(mode) = open_mode else {
+        .map(|p| (p.autocomplete.mode, p.autocomplete.query.clone()));
+    let Some((mode, query)) = open else {
         return;
     };
-    let files = (mode == AutocompleteMode::FileRef)
-        .then(|| super::side_panel::workspace_completion_files(app));
+    let wants_files = mode == AutocompleteMode::FileRef;
+    if wants_files {
+        completion::ensure_list(app, CompletionSource::WORKSPACE_FILES, &query);
+    }
     let catalog = Arc::clone(&app.skill_catalog);
     let Some(form) = app.swarm_dashboard.form.as_mut() else {
         return;
@@ -1326,9 +1329,10 @@ fn refresh_prompt_autocomplete(app: &mut App) {
     let Some(prompt) = form.focused_prompt() else {
         return;
     };
-    match files {
-        Some(files) => prompt_input::set_file_matches(&mut prompt.autocomplete, &files),
-        None => prompt_input::set_skill_matches(&mut prompt.autocomplete, &catalog, Some(&repo)),
+    if wants_files {
+        prompt_input::set_file_matches(&mut prompt.autocomplete, app.completion_list.paths());
+    } else {
+        prompt_input::set_skill_matches(&mut prompt.autocomplete, &catalog, Some(&repo));
     }
 }
 
