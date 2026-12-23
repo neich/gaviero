@@ -48,6 +48,7 @@ pub(crate) enum Modal {
 pub(crate) enum PanelEscape {
     History,
     Swarm,
+    Queue,
 }
 
 /// What the key decision looks at: a snapshot of the app.
@@ -113,6 +114,7 @@ impl KeyContext {
             panel_escape: match (app.focus, app.side_panel) {
                 (Focus::SidePanel, SidePanelMode::HistoryPanel) => Some(PanelEscape::History),
                 (Focus::SidePanel, SidePanelMode::SwarmDashboard) => Some(PanelEscape::Swarm),
+                (Focus::SidePanel, SidePanelMode::Queue) => Some(PanelEscape::Queue),
                 _ => None,
             },
             paste_settling: super::editing::paste_settling(app),

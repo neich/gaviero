@@ -325,6 +325,8 @@ pub(super) fn side_panel_title(app: &App, fullscreen: bool) -> &'static str {
         (SidePanelMode::CodeGraph, true) => "CODE GRAPH [Alt+r] (fullscreen)",
         (SidePanelMode::SwarmDashboard, false) => "SWARM [Alt+w]",
         (SidePanelMode::SwarmDashboard, true) => "SWARM [Alt+w] (fullscreen)",
+        (SidePanelMode::Queue, false) => "QUEUE [Alt+u]",
+        (SidePanelMode::Queue, true) => "QUEUE [Alt+u] (fullscreen)",
     }
 }
 
@@ -2029,6 +2031,12 @@ pub(super) fn render_side_panel(app: &mut App, frame: &mut Frame, area: Rect) {
         SidePanelMode::SwarmDashboard => {
             app.swarm_dashboard
                 .render(area, frame.buffer_mut(), app.focus == Focus::SidePanel);
+        }
+        SidePanelMode::Queue => {
+            let view = super::queue_run::view(app);
+            let focused = app.focus == Focus::SidePanel;
+            app.queue_panel
+                .render(area, frame.buffer_mut(), focused, &view);
         }
     }
 }

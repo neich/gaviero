@@ -23,6 +23,7 @@ use crate::theme::{self, Theme};
 use crate::widgets::tabs::TabBar;
 
 use gaviero_core::memory::WriterHandle;
+use gaviero_core::path_pattern::Pattern;
 use gaviero_core::session_state::{self, SessionState, TabState};
 use gaviero_core::types::WriteProposal;
 use gaviero_core::workspace::Workspace;
@@ -33,6 +34,7 @@ mod auto_consolidate;
 mod chat_memory;
 mod close_chat;
 mod commands;
+pub(crate) mod completion;
 mod controller;
 mod editing;
 pub(crate) mod egress;
@@ -44,6 +46,7 @@ mod left_panel;
 mod nav;
 mod observers;
 pub(crate) mod projection;
+mod queue_run;
 pub(crate) mod remote;
 pub(crate) mod remote_files;
 pub(crate) mod remote_names;
@@ -125,6 +128,8 @@ pub struct App {
     pub active_buffer: usize,
     pub file_tree: FileTreeState,
     pub search_panel: crate::panels::search::SearchPanelState,
+    /// Paths behind the `@` popups and path fields, reused between keys.
+    pub(crate) completion_list: completion::CompletionList,
     pub left_panel: LeftPanelMode,
     pub side_panel: SidePanelMode,
     pub focus: Focus,
@@ -334,6 +339,9 @@ pub struct App {
     // History panel (per-turn prompt / tools / MCP / memory / totals)
     pub history_panel: crate::panels::history_panel::HistoryPanelState,
     pub swarm_dashboard: crate::panels::swarm_dashboard::SwarmDashboardState,
+    /// The project's prompt queue and its QUEUE panel (`Alt+u`,
+    /// `app/queue_run.rs`).
+    pub queue_panel: crate::panels::queue_panel::QueuePanelState,
 
     /// CODE GRAPH panel (`Alt+r`): the rendered document for the active file.
     pub code_graph_panel: crate::panels::code_graph_panel::CodeGraphPanel,
@@ -534,6 +542,9 @@ impl App {
                 .unwrap_or_else(|| Path::new(".")),
         );
 
+        // The prompt queue lives beside history and turn capture too.
+        let queue_panel = queue_run::load(graph_workspace_root.as_deref());
+
         let observer = TuiWriteGateObserver {
             tx: event_tx.clone(),
         };
@@ -548,6 +559,7 @@ impl App {
             active_buffer: 0,
             file_tree,
             search_panel: crate::panels::search::SearchPanelState::new(),
+            completion_list: completion::CompletionList::default(),
             left_panel: LeftPanelMode::FileTree,
             side_panel: SidePanelMode::AgentChat,
             focus: Focus::FileTree,
@@ -658,6 +670,7 @@ impl App {
             memory_panel: crate::panels::memory_panel::MemoryPanelState::new(),
             history_panel: crate::panels::history_panel::HistoryPanelState::new(),
             swarm_dashboard: crate::panels::swarm_dashboard::SwarmDashboardState::new(),
+            queue_panel,
             code_graph_panel: Default::default(),
             location_picker: None,
             mcp_server: None,
@@ -699,6 +712,7 @@ impl App {
         self.editor_only = true;
         self.graph_services = gaviero_core::repo_map::GraphServices::new(Vec::new());
         self.pending_turn_reviews.clear();
+        self.queue_panel = crate::panels::queue_panel::QueuePanelState::disabled();
         self.enforce_editor_only();
     }
 
@@ -742,6 +756,8 @@ impl App {
         }
         controller::handle_event(self, event);
         self.enforce_editor_only();
+        // The prompt queue starts its next item once the window is idle.
+        queue_run::pump(self);
         // Settings-layer highlights for the active buffer: a hash check
         // unless its text or another layer changed.
         settings_overlay::sync(self);
@@ -1862,13 +1878,15 @@ fn list_workspace_dirs(root: &std::path::Path, limit: usize, excludes: &[String]
 /// within a folder: when the limit cuts the list, the deepest paths go first
 /// and the same ones every time. Skips `.git`, `files.exclude` and gaviero's
 /// own state in `.gaviero/` (turn snapshots, history, databases), which no
-/// `@` reference may read and which can hold thousands of files.
+/// `@` reference may read, and its swarm `worktrees/`, copies of the
+/// repository: each can hold thousands of files.
 fn list_workspace_entries(
     root: &std::path::Path,
     limit: usize,
     excludes: &[String],
     want_dirs: bool,
 ) -> Vec<String> {
+    let excludes = Excludes::new(excludes);
     let mut found = Vec::new();
     let mut queue = std::collections::VecDeque::from([(root.to_path_buf(), String::new())]);
     while let Some((dir, prefix)) = queue.pop_front() {
@@ -1882,7 +1900,8 @@ fn list_workspace_entries(
             .flatten()
             .filter(|entry| {
                 !in_gaviero
-                    || gaviero_core::scope_enforcer::read_floor_match(&entry.path()).is_none()
+                    || (entry.file_name() != "worktrees"
+                        && gaviero_core::scope_enforcer::read_floor_match(&entry.path()).is_none())
             })
             .map(|entry| {
                 let name = entry.file_name().to_string_lossy().to_string();
@@ -1891,17 +1910,13 @@ fn list_workspace_entries(
             })
             .filter(|(name, _)| name != ".git")
             .collect();
-        entries.sort_by(|a, b| {
-            a.0.to_lowercase()
-                .cmp(&b.0.to_lowercase())
-                .then_with(|| a.0.cmp(&b.0))
-        });
+        entries.sort_by_cached_key(|(name, _)| (name.to_lowercase(), name.clone()));
         for (name, is_dir) in entries {
             if found.len() >= limit {
                 return found;
             }
             let rel_path = format!("{prefix}{name}");
-            if matches_exclude(&rel_path, excludes) {
+            if excludes.matches(&rel_path) {
                 continue;
             }
             if is_dir {
@@ -1917,36 +1932,85 @@ fn list_workspace_entries(
     found
 }
 
-/// Match a relative path against the `files.exclude` pattern set using gitignore-style rules:
+/// The `files.exclude` patterns, parsed once for checking many paths. The one
+/// reading of that setting: the `@` listing, file search, the file watcher
+/// and the GIT panel's repo scan all use it. Gitignore-style rules:
 /// - `*` matches any sequence within a single path segment
 /// - `**` matches any sequence including `/`
 /// - `?` matches one non-`/` character
 /// - Patterns without `/` match any path component at any depth (like gitignore)
-/// - Trailing `/` constrains to directories only
-/// - Leading `/` anchors the match to the workspace root
-pub(crate) fn matches_exclude(rel_path: &str, excludes: &[String]) -> bool {
-    use gaviero_core::path_pattern;
+/// - Patterns with an inner `/` match the whole path from the root; a leading
+///   `/` changes nothing there
+/// - A leading `/` without an inner one (`/build`) matches nothing
+/// - Trailing `/` is accepted; files are not told apart from directories
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Excludes {
+    /// Patterns with a `/` in their body, matched against the whole path.
+    whole_path: Vec<Pattern>,
+    /// The others, matched against the last component.
+    name: Vec<Pattern>,
+}
 
-    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
-
-    for pattern in excludes {
-        let body = pattern.trim_start_matches('/').trim_end_matches('/');
-        if body.contains('/') {
-            // Pattern contains a slash in its body → matched against the full relative path.
-            // Strip leading '/' (root-anchor) before matching.
-            let p = pattern.trim_start_matches('/');
-            if path_pattern::matches(p, rel_path) {
-                return true;
-            }
-        } else {
-            // No slash in body → matches any path component at any depth.
-            let p = pattern.trim_end_matches('/');
-            if path_pattern::matches(p, name) {
-                return true;
+impl Excludes {
+    pub(crate) fn new(patterns: &[String]) -> Self {
+        let mut excludes = Self::default();
+        for pattern in patterns {
+            let body = pattern.trim_start_matches('/').trim_end_matches('/');
+            if body.contains('/') {
+                let anchored = pattern.trim_start_matches('/');
+                excludes.whole_path.push(Pattern::new(anchored));
+            } else {
+                excludes.name.push(Pattern::new(pattern.trim_end_matches('/')));
             }
         }
+        excludes
     }
-    false
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.whole_path.is_empty() && self.name.is_empty()
+    }
+
+    /// Whether the entry at `rel_path` (`/`-separated, relative to its root)
+    /// is excluded itself. A path inside an excluded folder is not: a walk
+    /// never gets there, and other callers check each ancestor.
+    pub(crate) fn matches(&self, rel_path: &str) -> bool {
+        let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+        self.name.iter().any(|p| p.matches(name))
+            || self.whole_path.iter().any(|p| p.matches(rel_path))
+    }
+}
+
+#[cfg(test)]
+mod exclude_tests {
+    use super::Excludes;
+
+    #[test]
+    fn excludes_keep_the_meaning_of_each_pattern_form() {
+        for (pattern, path, excluded) in [
+            // No inner slash: the entry's own name, at any depth.
+            ("target", "target", true),
+            ("target", "crates/x/target", true),
+            ("target", "target/debug", false),
+            ("target", "targets", false),
+            ("build/", "a/build", true),
+            ("*.log", "a/b/c.log", true),
+            ("*.log", "c.log.txt", false),
+            ("v?", "v1", true),
+            // An inner slash: the whole path from the root.
+            ("docs/old", "docs/old", true),
+            ("docs/old", "x/docs/old", false),
+            ("docs/old/", "docs/old/a.md", true),
+            ("/docs/old", "docs/old", true),
+            ("docs/*.md", "docs/a.md", true),
+            ("docs/*.md", "docs/sub/a.md", false),
+            ("**/gen/*.rs", "a/b/gen/x.rs", true),
+        ] {
+            let excludes = Excludes::new(&["unrelated".to_string(), pattern.to_string()]);
+            assert_eq!(excludes.matches(path), excluded, "{pattern:?} on {path:?}");
+        }
+        assert!(Excludes::new(&[]).is_empty());
+        assert!(!Excludes::new(&[]).matches("anything"));
+    }
 }
 
 #[cfg(test)]

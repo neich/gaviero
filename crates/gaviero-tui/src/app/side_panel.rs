@@ -1,4 +1,5 @@
 use super::*;
+use super::completion::CompletionSource;
 
 use std::path::PathBuf;
 
@@ -780,10 +781,10 @@ pub(super) fn scan_git_repos(workspace: &Workspace) -> Vec<GitRepoEntry> {
     let multi = workspace.folders().len() > 1;
     let mut out: Vec<GitRepoEntry> = Vec::new();
     for folder in workspace.folders() {
-        let excludes = parse_exclude_patterns(workspace, Some(&folder.path));
+        let excludes = Excludes::new(&parse_exclude_patterns(workspace, Some(&folder.path)));
         let skip = |name: &str| {
             crate::event::ALWAYS_SKIP_COMPONENTS.contains(&name)
-                || matches_exclude(name, &excludes)
+                || excludes.matches(name)
         };
         let folder_canon = canonical_or_self(&folder.path);
         for repo in gaviero_core::git::discover_folder_repos(&folder.path, skip) {
@@ -1913,18 +1914,26 @@ pub(super) fn refresh_chat_autocomplete(app: &mut App) {
         return;
     }
 
-    let files = chat_completion_files(app, app.chat_state.active_conv);
-    app.chat_state.update_autocomplete_matches(&files);
+    let grants = app
+        .chat_state
+        .conversations
+        .get(app.chat_state.active_conv)
+        .map(|conv| conv.session_read_folders.clone())
+        .unwrap_or_default();
+    let query = app.chat_state.autocomplete.query.clone();
+    completion::ensure_list(app, CompletionSource::Files { grants }, &query);
+    app.chat_state
+        .update_autocomplete_matches(app.completion_list.paths());
 }
 
-/// `@` completions in one conversation: every workspace file, then the files
-/// of the folders granted to it with `/add-dir`.
-fn chat_completion_files(app: &App, conv_idx: usize) -> Vec<String> {
+/// `@` completions: every workspace file, then the files of the folders in
+/// `grants` (`/add-dir`). Walks the disk: go through `completion::ensure_list`.
+pub(super) fn completion_files(app: &App, grants: &[std::path::PathBuf]) -> Vec<String> {
     let mut files = workspace_completion_files(app);
-    let grants = chat_grant_roots(app, conv_idx);
     if !grants.is_empty() {
+        let roots = grant_named_roots(&completion_named_roots(&app.workspace), grants);
         let excludes = parse_exclude_patterns(&app.workspace, None);
-        files.extend(grant_completion_files(&grants, &excludes));
+        files.extend(grant_completion_files(&roots, &excludes));
     }
     files
 }
@@ -2134,7 +2143,7 @@ fn protected_ref_refusal(
 /// folder label in multi-root workspaces. Honors `files.exclude`; capped
 /// at 10 000 paths split across roots. Includes the workspace-level
 /// `.gaviero` directory the explorer shows beside the member folders.
-pub(crate) fn workspace_completion_files(app: &App) -> Vec<String> {
+fn workspace_completion_files(app: &App) -> Vec<String> {
     completion_display_paths(&completion_named_roots(&app.workspace), |root| {
         parse_exclude_patterns(&app.workspace, Some(root))
     })
@@ -2184,28 +2193,34 @@ fn completion_display_entries(
 
 /// Completions for a field holding one path: the same sources as `/attach`,
 /// with every match kept because the popup scrolls.
-pub(super) fn path_completion_matches(app: &App, query: &str) -> Vec<String> {
+pub(super) fn path_completion_matches(app: &mut App, query: &str) -> Vec<String> {
     let trimmed = query.trim_start();
     if is_filesystem_query(trimmed) {
         return list_filesystem_entries(trimmed, None, usize::MAX);
     }
-    crate::panels::agent_chat::match_file_paths(&workspace_completion_files(app), query, usize::MAX)
+    completion::ensure_list(app, CompletionSource::WORKSPACE_FILES, query);
+    crate::panels::agent_chat::match_file_paths(app.completion_list.paths(), query, usize::MAX)
+}
+
+/// Every workspace folder, listed like [`workspace_completion_files`].
+pub(super) fn workspace_completion_dirs(app: &App) -> Vec<String> {
+    completion_display_entries(
+        &completion_named_roots(&app.workspace),
+        |root| parse_exclude_patterns(&app.workspace, Some(root)),
+        true,
+    )
 }
 
 /// [`path_completion_matches`] for a field holding a folder.
-pub(super) fn dir_completion_matches(app: &App, query: &str) -> Vec<String> {
+pub(super) fn dir_completion_matches(app: &mut App, query: &str) -> Vec<String> {
     let trimmed = query.trim_start();
     if is_filesystem_query(trimmed) {
         let mut dirs = list_filesystem_entries(trimmed, None, usize::MAX);
         dirs.retain(|m| ends_with_separator(m));
         return dirs;
     }
-    let dirs = completion_display_entries(
-        &completion_named_roots(&app.workspace),
-        |root| parse_exclude_patterns(&app.workspace, Some(root)),
-        true,
-    );
-    crate::panels::agent_chat::match_file_paths(&dirs, query, usize::MAX)
+    completion::ensure_list(app, CompletionSource::Dirs, query);
+    crate::panels::agent_chat::match_file_paths(app.completion_list.paths(), query, usize::MAX)
 }
 
 /// `/add-dir` completions: folders only. An absolute or `~` query lists the
@@ -2285,6 +2300,22 @@ pub(crate) fn dispatch_prompt_core(
     attachments: Vec<crate::panels::agent_chat::Attachment>,
     one_shot_auto_approve: bool,
 ) -> Result<String, String> {
+    dispatch_prompt_with(app, conv_id, prompt, attachments, one_shot_auto_approve, None)
+}
+
+/// [`dispatch_prompt_core`], optionally for a prompt-queue item
+/// (`queue_item`, `app/queue_run.rs`): that turn is tagged with the item id
+/// in HISTORY, and the conversation's pending turn reviews do not hold it
+/// back — the user chose to review queue blocks later, while the queue goes
+/// on. Every other policy is the same as for a typed prompt.
+pub(crate) fn dispatch_prompt_with(
+    app: &mut App,
+    conv_id: &str,
+    prompt: String,
+    attachments: Vec<crate::panels::agent_chat::Attachment>,
+    one_shot_auto_approve: bool,
+    queue_item: Option<String>,
+) -> Result<String, String> {
     let Some(conv_idx) = app.chat_state.find_conv_idx(conv_id) else {
         return Err("unknown conversation".to_string());
     };
@@ -2294,7 +2325,7 @@ pub(crate) fn dispatch_prompt_core(
     {
         return Err("conversation is already streaming".to_string());
     }
-    if super::turn_review::conv_has_pending_review(app, &conv_id) {
+    if queue_item.is_none() && super::turn_review::conv_has_pending_review(app, &conv_id) {
         return Err("the previous turn's file changes are awaiting review".to_string());
     }
     // Remote dispatch cannot grant codex MCP trust — that consent dialog is
@@ -2576,6 +2607,7 @@ pub(crate) fn dispatch_prompt_core(
                 &root,
                 &additional_roots,
             )),
+            queue_item,
         },
         false,
     );
@@ -3502,6 +3534,7 @@ pub(crate) fn dispatch_prompt_core(
 
         // The session is closed or dropped (its child is gone), so the tree
         // holds everything this turn wrote. Diff it against the baseline.
+        let mut capture_failed = false;
         if let Some(handle) = capture_handle {
             let outcome = if cancelled {
                 gaviero_core::turn_capture::TurnOutcome::Cancelled
@@ -3572,6 +3605,7 @@ pub(crate) fn dispatch_prompt_core(
                 }
                 Ok(Err(e)) => {
                     tracing::error!("turn capture end failed: {e:#}");
+                    capture_failed = true;
                     let _ = tx.send(Event::MessageComplete {
                         conv_id: conv_id.clone(),
                         role: "system".to_string(),
@@ -3581,7 +3615,10 @@ pub(crate) fn dispatch_prompt_core(
                         ),
                     });
                 }
-                Err(e) => tracing::error!("turn capture end task failed: {e}"),
+                Err(e) => {
+                    tracing::error!("turn capture end task failed: {e}");
+                    capture_failed = true;
+                }
             }
         }
         // The session is gone: the turn's writer finishes here even when the
@@ -3641,9 +3678,11 @@ pub(crate) fn dispatch_prompt_core(
         );
         let _ = tx.send(Event::AgentTurnFinished {
             conv_id: conv_id_clone,
+            turn_id: turn_id_clone,
             cancelled,
             error: send_error,
             proposal_count,
+            capture_failed,
         });
     });
     app.acp_tasks.insert(
@@ -3828,6 +3867,8 @@ pub(crate) fn cancel_agent_conv(app: &mut App, conv_id: &str) {
                     "system",
                     "Cancelled by user (forced).",
                 );
+                // No `AgentTurnFinished` will come for an aborted task.
+                super::queue_run::on_turn_aborted(app, conv_id);
             }
         }
     }
@@ -4908,6 +4949,8 @@ mod tests {
             ".gaviero/turns/blobs/ab/cdef",
             ".gaviero/history/turns.ndjson",
             ".gaviero/memory.db",
+            ".gaviero/worktrees/agent-1/src/lib.rs",
+            "worktrees/guide.md",
             "notes.md",
         ] {
             let full = root.join(path);
@@ -4918,7 +4961,12 @@ mod tests {
         files.sort();
         assert_eq!(
             files,
-            [".gaviero/settings.json", ".gaviero/skills/plan/SKILL.md", "notes.md"]
+            [
+                ".gaviero/settings.json",
+                ".gaviero/skills/plan/SKILL.md",
+                "notes.md",
+                "worktrees/guide.md"
+            ]
         );
     }
 
