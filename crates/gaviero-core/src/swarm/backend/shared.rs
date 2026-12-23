@@ -38,21 +38,19 @@ pub const DEEPSEEK_LEGACY_MODELS: &[&str] = &["deepseek-v4-flash"];
 ///
 /// Aliases first, then the concrete ids of the models the Claude Code model
 /// catalog currently promotes (surface `cc`, `~/.claude/cache/model-catalog`;
-/// the cached `cc` surface was fetched 2026-09-28 and already selects
-/// `claude-opus-5-5`). The catalog maps the aliases onto those ids — `fable` →
-/// `claude-fable-5-1`, `sonnet` → `claude-sonnet-5`, `haiku` →
-/// `claude-haiku-4-5-20251001`, and `opus` → `claude-opus-5` in the last
-/// published `provider_alias_targets` (a document still dated 2026-09-12).
-/// Listing the promoted full names lets the picker show Fable 5.2 and Opus 5.5
+/// the `cc` surface cached 2026-12-21 has `claude-opus-5-6`,
+/// `claude-fable-5-2`, `claude-sonnet-5-6` and `claude-haiku-5-5` in its
+/// `main` section, and its `provider_alias_targets` map the aliases onto
+/// them). Listing the promoted full names lets the picker show those versions
 /// explicitly, and [`resolve_claude_cli_model`] independently pins the bare
-/// `fable` alias to Fable 5.2 and `opus` to Opus 5.5, so neither surface
-/// depends on the installed CLI's alias table (which lags the catalog). Sonnet
-/// 5 and Haiku 4.5 stay alias-only: their aliases are unambiguous.
-/// `claude-opus-5-5` carries
-/// `min_claude_code_version` 2.1.280, and its arrival moved `claude-opus-5` to
-/// the catalog's `overflow` section, so the picker lists 5.5 instead — both ids
-/// still validate as explicit pins. [`is_preferred_claude_model`] keeps the
-/// aliases ahead of the full ids when completions are truncated.
+/// `fable`, `opus` and `sonnet` aliases to them, so neither surface depends on
+/// the alias table of whichever CLI is installed (which has lagged the catalog
+/// before). Haiku stays alias-only. `claude-opus-5-5` is `overflow` there by
+/// now; it stays listed so a task can be compared with the previous Opus.
+/// `claude-fable-5-2` carries `min_claude_code_version` 2.1.290; the catalog
+/// names no minimum for the 5.6 models (Claude Code 2.1.354 introduced them).
+/// Older ids still validate as explicit pins. [`is_preferred_claude_model`]
+/// keeps the aliases ahead of the full ids when completions are truncated.
 pub const CLAUDE_MODEL_ALIASES: &[&str] = &[
     "fable",
     "sonnet",
@@ -62,6 +60,8 @@ pub const CLAUDE_MODEL_ALIASES: &[&str] = &[
     "sonnet[1m]",
     "opus[1m]",
     "claude-fable-5-2",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-opus-5-5",
 ];
 
@@ -102,33 +102,35 @@ pub const CODEX_MODEL_ALIASES: &[&str] = &[
 /// The picker, settings, and `backend.name()` display keep storing the
 /// `sonnet` alias (so the provider profiler still recognises the sonnet
 /// family for context sizing); this is only the value handed to the CLI so
-/// "sonnet" pins to Sonnet 5 instead of whatever the installed `claude`
-/// treats as the current "latest sonnet". Follows the CLI's documented
-/// full-name convention (`claude --help` example: `claude-fable-5`).
+/// "sonnet" pins to Sonnet 5.6 — the catalog's `sonnet` target since
+/// 2026-12-21, at the price of Sonnet 5 — instead of whatever the installed
+/// `claude` treats as the current "latest sonnet". Applied unconditionally: a
+/// Claude Code older than 2.1.354 fails at dispatch instead of silently
+/// substituting a model.
 ///
-/// If Anthropic ships a different Sonnet 5 id, this one line is the only
+/// If Anthropic ships a different Sonnet 5.x id, this one line is the only
 /// change needed.
-pub const SONNET_ALIAS_CLI_MODEL: &str = "claude-sonnet-5";
+pub const SONNET_ALIAS_CLI_MODEL: &str = "claude-sonnet-5-6";
 
 /// Concrete Claude CLI `--model` id that the bare `opus` alias resolves to.
 ///
 /// Same rationale as [`SONNET_ALIAS_CLI_MODEL`]: forwarding the alias alone
 /// leaves the choice to the installed CLI, whose `provider_alias_targets`
-/// table lags its own model catalog — the last published document (issued
-/// 2026-09-12) still maps `opus` → `claude-opus-5`, while the CLI's cached
-/// `cc` surface already selects `claude-opus-5-5` as the global default.
-/// Pinning the CLI argument makes `opus` mean Opus 5.5 regardless of which
-/// alias table the installed CLI happens to carry. Host-side display keeps the
-/// `opus` alias, so the provider profiler still recognises the opus family for
-/// context sizing.
+/// table has lagged its own model catalog (in 2026-09 it still mapped `opus`
+/// → `claude-opus-5` while the catalog already selected `claude-opus-5-5`).
+/// Pinning the CLI argument makes `opus` mean Opus 5.6 — the catalog's `opus`
+/// target since 2026-12-21 — regardless of which alias table the installed
+/// CLI happens to carry. Host-side display keeps the `opus` alias, so the
+/// provider profiler still recognises the opus family for context sizing.
 ///
-/// `claude-opus-5-5` carries `min_claude_code_version` 2.1.280. Like the Codex
-/// catalog ids, it is applied unconditionally rather than version-gated: an
-/// older CLI fails at dispatch instead of silently substituting a model.
+/// The catalog names no `min_claude_code_version` for `claude-opus-5-6`
+/// (Opus 5.5 needed 2.1.280). Like the Codex catalog ids, it is applied
+/// unconditionally rather than version-gated: an older CLI fails at dispatch
+/// instead of silently substituting a model.
 ///
 /// If Anthropic ships a different Opus 5.x id, this one line is the only
 /// change needed.
-pub const OPUS_ALIAS_CLI_MODEL: &str = "claude-opus-5-5";
+pub const OPUS_ALIAS_CLI_MODEL: &str = "claude-opus-5-6";
 
 /// Concrete Claude CLI `--model` id that the bare `fable` alias resolves to.
 ///
@@ -561,7 +563,7 @@ fn is_preferred_cursor_model(model: &str) -> bool {
 
 /// Claude's stable aliases (`fable`, `sonnet`, `opus`, `haiku`, `opusplan`,
 /// and the `[1m]` long-context variants) are digit-free, while concrete model
-/// ids (`claude-fable-5-2`, `claude-opus-5-5`, …) always carry a version digit.
+/// ids (`claude-fable-5-2`, `claude-opus-5-6`, …) always carry a version digit.
 /// Ranking aliases first keeps them above [`CLAUDE_MODEL_ALIASES`]'s concrete
 /// entries in the completion popup.
 fn is_preferred_claude_model(model: &str) -> bool {
@@ -1125,8 +1127,9 @@ mod tests {
     }
 
     #[test]
-    fn resolve_claude_cli_model_pins_sonnet_alias_to_sonnet_5() {
+    fn resolve_claude_cli_model_pins_sonnet_alias_to_sonnet_5_6() {
         assert_eq!(resolve_claude_cli_model("sonnet"), SONNET_ALIAS_CLI_MODEL);
+        assert_eq!(SONNET_ALIAS_CLI_MODEL, "claude-sonnet-5-6");
         // The `[1m]` long-context suffix is preserved on the resolved id.
         assert_eq!(
             resolve_claude_cli_model("sonnet[1m]"),
@@ -1140,8 +1143,9 @@ mod tests {
     }
 
     #[test]
-    fn resolve_claude_cli_model_pins_opus_alias_to_opus_5_5() {
+    fn resolve_claude_cli_model_pins_opus_alias_to_opus_5_6() {
         assert_eq!(resolve_claude_cli_model("opus"), OPUS_ALIAS_CLI_MODEL);
+        assert_eq!(OPUS_ALIAS_CLI_MODEL, "claude-opus-5-6");
         // The `[1m]` long-context suffix is preserved on the resolved id.
         assert_eq!(
             resolve_claude_cli_model("opus[1m]"),
@@ -1150,8 +1154,8 @@ mod tests {
         // Surrounding whitespace is trimmed before matching.
         assert_eq!(resolve_claude_cli_model("  opus  "), OPUS_ALIAS_CLI_MODEL);
         // An explicit pin inside the opus family is a deliberate choice — the
-        // alias remap must not drag it forward to Opus 5.5.
-        for pinned in ["claude-opus-5", "claude-opus-4-7", "claude-opus-4-6"] {
+        // alias remap must not drag it forward to Opus 5.6.
+        for pinned in ["claude-opus-5-5", "claude-opus-5", "claude-opus-4-7", "claude-opus-4-6"] {
             assert_eq!(resolve_claude_cli_model(pinned), pinned);
         }
     }
@@ -1181,10 +1185,9 @@ mod tests {
         }
         // An explicit full model id is a deliberate pin — never rewritten,
         // including an explicit older Sonnet.
-        assert_eq!(
-            resolve_claude_cli_model("claude-sonnet-4-6"),
-            "claude-sonnet-4-6"
-        );
+        for pinned in ["claude-sonnet-5-5", "claude-sonnet-5", "claude-sonnet-4-6"] {
+            assert_eq!(resolve_claude_cli_model(pinned), pinned);
+        }
         // Idempotent: each resolved id resolves to itself, with and without
         // the long-context suffix.
         for resolved in [SONNET_ALIAS_CLI_MODEL, OPUS_ALIAS_CLI_MODEL, FABLE_ALIAS_CLI_MODEL] {
@@ -1486,8 +1489,8 @@ mod tests {
     #[test]
     fn test_model_spec_completions_merges_discovered_with_statics() {
         // `claude --help` currently names only `claude-fable-5`; the static
-        // list contributes the newer Fable 5.2 / Opus 5.5 catalog ids. Both are
-        // offered alongside the discovered full name.
+        // list contributes the newer Fable 5.2, Opus 5.6 / 5.5 and Sonnet 5.6
+        // catalog ids. All are offered alongside the discovered full name.
         let discovered = vec!["claude:claude-fable-5".to_string()];
         let hits = model_spec_completions("claude:claude", &discovered);
         assert_eq!(
@@ -1496,6 +1499,8 @@ mod tests {
                 "claude:claude-fable-5".to_string(),
                 "claude:claude-fable-5-2".to_string(),
                 "claude:claude-opus-5-5".to_string(),
+                "claude:claude-opus-5-6".to_string(),
+                "claude:claude-sonnet-5-6".to_string(),
             ]
         );
     }
@@ -1524,7 +1529,7 @@ mod tests {
             "got {hits:?}"
         );
         assert!(
-            hits.contains(&"claude:claude-opus-5-5".to_string()),
+            hits.contains(&"claude:claude-opus-5-6".to_string()),
             "got {hits:?}"
         );
     }
@@ -1584,6 +1589,8 @@ mod tests {
                 "cursor:".to_string(),
                 "claude:claude-fable-5-2".to_string(),
                 "claude:claude-opus-5-5".to_string(),
+                "claude:claude-opus-5-6".to_string(),
+                "claude:claude-sonnet-5-6".to_string(),
                 "cursor:claude-4.6-sonnet".to_string(),
             ]
         );

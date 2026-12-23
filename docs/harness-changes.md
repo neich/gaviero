@@ -14,6 +14,26 @@ How to keep it:
 
 ## Entries
 
+### 2026-12-21 — `claude:sonnet` means Sonnet 5.6
+
+- Area: model alias pin (`SONNET_ALIAS_CLI_MODEL` in `crates/gaviero-core/src/swarm/backend/shared.rs`): new chats without `agent.model`, `gaviero-cli` without `--model`, Overview summaries, and the `sonnet` client of the example profiles (tier `medium`)
+- Problem: the alias still sent `claude-sonnet-5`, two versions behind at the same price ($2 / $10 per million tokens), so no tier could use Sonnet 5.6.
+- Change: the bare `sonnet` alias (and `sonnet[1m]`) is sent as `claude-sonnet-5-6`. The example profiles stay as they are: Sonnet at `medium` for tier `medium`, Opus for tier `high`. Do not answer a weak Sonnet result with `xhigh`: on FrontierCode 2.0 Sonnet 5.6 `xhigh` scores 52.1% at $1.61 per task, Opus 5.6 `medium` 56%, and Opus 5.6 `low` costs $1.28 (Anthropic launch page and system card §8.4). Move the agent to the Opus tier instead.
+- Expected: `claude:sonnet` turns show `model_resolved` `claude:claude-sonnet-5-6` in HISTORY, with no dispatch error on Claude Code 2.1.354.
+- Observed: four read-only questions about this repository, one run each: Sonnet 5.6 `medium` 4 of 4 right for $1.12, Opus 5.5 `xhigh` 4 of 4 for $2.06, Opus 5.6 `medium` 4 of 4 for $2.29, Haiku 5.5 `medium` 3 of 4 for $0.08. No coding task measured yet.
+- Model: Sonnet 5.6 (was Sonnet 5)
+- Status: open
+
+### 2026-12-21 — `claude:opus` means Opus 5.6
+
+- Area: model alias pin (`OPUS_ALIAS_CLI_MODEL` in `crates/gaviero-core/src/swarm/backend/shared.rs`), so every `claude:opus` chat and every profile tier on the `opus` client (`high` in `default.gaviero`)
+- Problem: Opus 5.6 shipped; the Claude Code model catalog (fetched 2026-12-21) now maps `opus` → `claude-opus-5-6`, while gaviero still pinned `opus` to `claude-opus-5-5`.
+- Change: the bare `opus` alias (and `opus[1m]`) is sent as `claude-opus-5-6`; the picker offers `claude-opus-5-6` and still `claude-opus-5-5`, which stays a valid explicit pin.
+- Expected: new `claude:opus` turns show `model_resolved` `claude:claude-opus-5-6` in HISTORY and `model_reported` `claude-opus-5-6`, with no dispatch error on Claude Code 2.1.354.
+- Observed: not measured yet
+- Model: Opus 5.6 (was Opus 5.5)
+- Status: open
+
 ### 2026-12-20 — The ask tool says the user can type their own answer
 
 - Area: tool description (`ask_user_question` for `dsh:` / `agy:`, `AskUserQuestion` of the in-process loop — `ASK_TOOL_DESCRIPTION` and the `options` schema in `crates/gaviero-core/src/ask_user.rs`)

@@ -503,8 +503,8 @@ impl AcpSession {
             // impose below.
         }
         cmd.arg("--model")
-            // Resolve alias→concrete id (e.g. `opus` → Opus 5.5, `sonnet` →
-            // Sonnet 5) so those aliases pin to a specific model rather than
+            // Resolve alias→concrete id (e.g. `opus` → Opus 5.6, `sonnet` →
+            // Sonnet 5.6) so those aliases pin to a specific model rather than
             // the CLI's drifting "latest" and its lagging alias table. Every
             // one-shot / interactive Claude spawn funnels through here.
             .arg(crate::swarm::backend::shared::resolve_claude_cli_model(
