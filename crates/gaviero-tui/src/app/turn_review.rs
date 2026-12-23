@@ -84,6 +84,8 @@ pub(super) fn on_turn_review_pending(
         }
     }
 
+    // A prompt-queue block: its review is deferred while the queue goes on.
+    let queue_pos = super::queue_run::block_position(app, &turn_id);
     if let Some(conv_id) = conv_id.as_deref()
         && let Some(idx) = app.chat_state.find_conv_idx(conv_id)
     {
@@ -92,21 +94,29 @@ pub(super) fn on_turn_review_pending(
             TurnOutcome::Cancelled => " (turn cancelled)",
             TurnOutcome::Failed => " (turn failed)",
         };
-        app.chat_state.add_system_message_at(
-            idx,
-            &format!(
-                "This turn changed {n} file{}{tag}. Review the changes (keep or revert) \
-                 before sending the next prompt.",
-                if n == 1 { "" } else { "s" }
+        let s = if n == 1 { "" } else { "s" };
+        let line = match queue_pos {
+            Some(pos) => format!(
+                "Queue item #{pos} changed {n} file{s}{tag}. Its review can wait — the queue goes \
+                 on. Review the queue's blocks newest first; rejects wait until no queue item runs."
             ),
-        );
+            None => format!(
+                "This turn changed {n} file{s}{tag}. Review the changes (keep or revert) before \
+                 sending the next prompt."
+            ),
+        };
+        app.chat_state.add_system_message_at(idx, &line);
     }
     let index = app
         .pending_turn_reviews
         .iter()
         .position(|r| r.set.turn_id == turn_id)
         .unwrap_or(0);
-    show(app, index);
+    if queue_pos.is_some() {
+        show_passive(app, index);
+    } else {
+        show(app, index);
+    }
     push_review_frame(app, &turn_id, true);
     for other in &overlapped {
         push_review_frame(app, other, false);
@@ -127,6 +137,13 @@ pub(super) fn open_for_conv(app: &mut App, conv_id: Option<&str>) {
     }
 }
 
+/// Show the pending review at `index` and focus it; out of range does nothing.
+pub(super) fn open_at(app: &mut App, index: usize) {
+    if index < app.pending_turn_reviews.len() {
+        show(app, index);
+    }
+}
+
 fn show(app: &mut App, index: usize) {
     if app.turn_review_view.active != index || app.left_panel != LeftPanelMode::TurnReview {
         app.turn_review_view = TurnReviewView {
@@ -137,6 +154,21 @@ fn show(app: &mut App, index: usize) {
     app.left_panel = LeftPanelMode::TurnReview;
     app.panel_visible.file_tree = true;
     app.focus = Focus::FileTree;
+}
+
+/// Put a queue block's review in the left panel without taking the keyboard:
+/// the user may be typing the next queue item. A review already on screen
+/// stays there; `Tab` reaches this one.
+fn show_passive(app: &mut App, index: usize) {
+    if app.left_panel == LeftPanelMode::TurnReview && active_review(app).is_some() {
+        return;
+    }
+    app.turn_review_view = TurnReviewView {
+        active: index,
+        ..TurnReviewView::default()
+    };
+    app.left_panel = LeftPanelMode::TurnReview;
+    app.panel_visible.file_tree = true;
 }
 
 /// Reopen reviews persisted by a previous session (crash or quit).
@@ -380,6 +412,55 @@ enum RejectError {
     Drifted,
     /// The pre-turn content was not stored (or the revert failed).
     Refused(String),
+    /// Not now ([`reject_blocked`]): the file stays undecided and the reason
+    /// says when it can be rejected.
+    Blocked(String),
+}
+
+/// Why rejecting `change` of the active review has to wait, if it does.
+///
+/// Reviews of prompt-queue blocks are deferred, so several reviews of the
+/// same conversation can be open at once, each turn stacked on the one
+/// before. Two rules keep a reject from destroying other work:
+/// - **Not while a queue item runs.** A reject writes the file, possibly
+///   under the agent that is working; keeping writes nothing and is allowed.
+/// - **Newest first.** When a later open review of the same conversation
+///   changed the same file and has not decided it, that one goes first:
+///   rejecting it there restores this turn's version, after which this
+///   reject restores the file exactly. (If the later review kept it, this
+///   reject meets the usual "changed after the turn" confirmation.)
+fn reject_blocked(app: &App, change: &FileChange) -> Option<String> {
+    let review = active_review(app)?;
+    if super::queue_run::is_queue_turn(app, &review.set.turn_id)
+        && super::queue_run::item_running(app)
+    {
+        return Some(
+            "a queue item is running — reject when the queue is idle (keeping works now)".into(),
+        );
+    }
+    let conv = review.set.conv_id.as_deref()?;
+    let key = change.key();
+    let own = app.turn_review_view.active;
+    // Later = ended later; the list is oldest first, so it breaks a tie.
+    let later = app
+        .pending_turn_reviews
+        .iter()
+        .enumerate()
+        .find(|(i, r)| {
+            r.set.turn_id != review.set.turn_id
+                && r.set.conv_id.as_deref() == Some(conv)
+                && (r.set.ended_at_ms, *i) > (review.set.ended_at_ms, own)
+                && r.set.files.iter().any(|c| c.key() == key)
+                && !r.decisions.contains_key(&key)
+        })
+        .map(|(_, r)| r)?;
+    let place = match super::queue_run::block_position(app, &later.set.turn_id) {
+        Some(pos) => format!("queue item #{pos}'s review"),
+        None => "its later review".to_string(),
+    };
+    Some(format!(
+        "a later turn changed it too — decide it in {place} first (Tab)"
+    ))
 }
 
 fn status(app: &mut App, msg: impl Into<String>) {
@@ -402,6 +483,9 @@ fn revert_one(app: &mut App, idx: usize, force: bool) -> Result<std::path::PathB
     else {
         return Err(RejectError::Refused("no such file".into()));
     };
+    if let Some(why) = reject_blocked(app, &change) {
+        return Err(RejectError::Blocked(why));
+    }
     match revert_file(&app.turn_capture, &change, force) {
         Ok(RevertOutcome::Reverted | RevertOutcome::AlreadyAtBefore) => {
             record_decision(app, change.key(), FileDecision::Revert);
@@ -500,6 +584,7 @@ fn reject_selected(app: &mut App) {
             );
         }
         Err(RejectError::Refused(why)) => status(app, format!("{rel}: cannot reject — {why}")),
+        Err(RejectError::Blocked(why)) => status(app, format!("{rel}: not rejected — {why}")),
     }
 }
 
@@ -534,6 +619,7 @@ fn decide_rest(app: &mut App, reject: bool, interactive: bool) -> Result<(), Str
     let mut reverted = Vec::new();
     let mut drifted = Vec::new();
     let mut refused = Vec::new();
+    let mut blocked: Vec<(String, String)> = Vec::new();
     for idx in undecided {
         let rel = active_review(app)
             .map(|r| r.set.files[idx].rel.clone())
@@ -542,9 +628,22 @@ fn decide_rest(app: &mut App, reject: bool, interactive: bool) -> Result<(), Str
             Ok(path) => reverted.push(path),
             Err(RejectError::Drifted) => drifted.push(rel),
             Err(RejectError::Refused(why)) => refused.push(format!("{rel} ({why})")),
+            Err(RejectError::Blocked(why)) => blocked.push((rel, why)),
         }
     }
     sync_editor(app, reverted.iter().map(std::path::PathBuf::as_path));
+    if let Some((_, why)) = blocked.first() {
+        // The files that could be rejected are; the blocked ones stay
+        // undecided, so the review stays open on them.
+        let names: Vec<&str> = blocked.iter().map(|(rel, _)| rel.as_str()).collect();
+        let msg = format!("Not rejected: {} — {why}", names.join(", "));
+        advance_or_finish(app);
+        if !interactive {
+            return Err(msg);
+        }
+        status(app, msg);
+        return Ok(());
+    }
     if !drifted.is_empty() {
         // The other rejects are already on disk; keep their decisions.
         persist(app);
@@ -767,9 +866,10 @@ fn report(app: &mut App, reviewed: &ReviewedTurn) -> gaviero_remote::envelope::T
 // ── Quick recovery (HISTORY → FILES, `u`) ────────────────────────────
 
 /// Take a *reviewed* turn back to its pre-prompt state. Only the last
-/// [`RETAINED_TURNS`](gaviero_core::turn_capture::RETAINED_TURNS) turns keep
-/// their contents. The first call arms, a second within 5 s runs; a file
-/// changed since (a later turn, the user) is skipped, never overwritten.
+/// [`RETAINED_TURNS`](gaviero_core::turn_capture::RETAINED_TURNS) turns, plus
+/// the blocks of listed prompt-queue items, keep their contents. The first
+/// call arms, a second within 5 s runs; a file changed since (a later turn,
+/// the user) is skipped, never overwritten.
 pub(super) fn undo_reviewed_turn(app: &mut App, turn_id: &str) -> String {
     use gaviero_core::turn_capture::{RETAINED_TURNS, RevertOutcome, revert_file};
 
@@ -1090,7 +1190,7 @@ pub(crate) fn apply_remote_action(
                         "the file changed after the turn ended; reject it on the desktop".into(),
                     );
                 }
-                Err(RejectError::Refused(why)) => return Err(why),
+                Err(RejectError::Refused(why) | RejectError::Blocked(why)) => return Err(why),
             }
         }
         "keep_all" | "finalize" => decide_rest(app, false, false)?,
@@ -2082,6 +2182,166 @@ mod tests {
         f.key('r');
         assert_eq!(f.read("a.txt").as_deref(), Some("v1\n"));
         assert!(!conv_has_pending_review(&f.app, &f.conv()));
+    }
+
+    /// Mark turn `turn_id` as the block of a finished queue item.
+    fn queue_block(f: &mut Fixture, turn_id: &str) -> String {
+        let q = &mut f.app.queue_panel.queue;
+        let id = q.add(&format!("prompt of {turn_id}"), 1).unwrap();
+        q.start_item(&id, Some(turn_id.to_string()), 2);
+        q.finish_item(&id, gaviero_core::prompt_queue::ItemState::Done, None, 3);
+        id
+    }
+
+    #[test]
+    fn v_in_the_queue_panel_opens_the_newest_queue_review() {
+        let mut f = Fixture::new();
+        f.write("a.txt", "v0\n");
+        queue_block(&mut f, "t1");
+        queue_block(&mut f, "t2");
+        f.turn("t1", |f| f.write("a.txt", "v1\n"));
+        f.turn("t2", |f| f.write("a.txt", "v2\n"));
+        assert_eq!(f.app.turn_review_view.active, 0);
+        f.app.focus = Focus::SidePanel;
+        f.app.queue_panel.focus = crate::panels::queue_panel::QueueFocus::List;
+        super::super::queue_run::handle_action(&mut f.app, Action::InsertChar('v'));
+        assert_eq!(f.app.turn_review_view.active, 1, "rejects go newest first, so v starts there");
+        assert_eq!(f.app.left_panel, LeftPanelMode::TurnReview);
+        assert_eq!(f.app.focus, Focus::FileTree);
+    }
+
+    #[test]
+    fn stacked_reviews_of_one_conversation_reject_newest_first() {
+        let mut f = Fixture::new();
+        f.write("a.txt", "v0\n");
+        f.write("b.txt", "b0\n");
+        queue_block(&mut f, "t1");
+        queue_block(&mut f, "t2");
+        // Two deferred reviews of the same conversation, t2 stacked on t1.
+        f.turn("t1", |f| {
+            f.write("a.txt", "v1\n");
+            f.write("b.txt", "b1\n");
+        });
+        f.turn("t2", |f| f.write("a.txt", "v2\n"));
+        assert_eq!(f.app.pending_turn_reviews.len(), 2);
+        assert_eq!(f.app.turn_review_view.active, 0, "a queue review never takes over");
+
+        // t1's a.txt waits for t2's decision; its own b.txt does not.
+        f.select("a.txt");
+        f.key('r');
+        assert_eq!(f.read("a.txt").as_deref(), Some("v2\n"), "nothing written");
+        let (msg, _) = f.app.status_message.clone().unwrap();
+        assert!(msg.contains("decide it in queue item #2's review first"), "{msg}");
+        f.select("b.txt");
+        f.key('r');
+        assert_eq!(f.read("b.txt").as_deref(), Some("b0\n"));
+
+        // Reject in t2 first: back to t1's version, exactly.
+        handle_turn_review_action(&mut f.app, &Action::Tab);
+        assert_eq!(f.app.pending_turn_reviews[f.app.turn_review_view.active].set.turn_id, "t2");
+        f.select("a.txt");
+        f.key('r');
+        assert_eq!(f.read("a.txt").as_deref(), Some("v1\n"));
+
+        // Now t1's reject restores the file with no "changed since" question.
+        assert_eq!(f.app.pending_turn_reviews[f.app.turn_review_view.active].set.turn_id, "t1");
+        f.select("a.txt");
+        f.key('r');
+        assert_eq!(f.read("a.txt").as_deref(), Some("v0\n"));
+        assert!(f.app.pending_turn_reviews.is_empty());
+    }
+
+    #[test]
+    fn bulk_reject_leaves_blocked_files_undecided() {
+        let mut f = Fixture::new();
+        f.write("a.txt", "v0\n");
+        f.write("b.txt", "b0\n");
+        queue_block(&mut f, "t1");
+        queue_block(&mut f, "t2");
+        f.turn("t1", |f| {
+            f.write("a.txt", "v1\n");
+            f.write("b.txt", "b1\n");
+        });
+        f.turn("t2", |f| f.write("a.txt", "v2\n"));
+        f.key('R');
+        assert_eq!(f.read("b.txt").as_deref(), Some("b0\n"), "b.txt rejected");
+        assert_eq!(f.read("a.txt").as_deref(), Some("v2\n"), "a.txt waits");
+        let t1 = &f.app.pending_turn_reviews[0];
+        assert_eq!(t1.set.turn_id, "t1", "t1 stays open on a.txt");
+        assert_eq!(t1.decisions.len(), 1);
+    }
+
+    #[test]
+    fn a_queue_block_can_be_kept_but_not_rejected_while_a_queue_item_runs() {
+        let mut f = Fixture::new();
+        f.write("a.txt", "v0\n");
+        f.write("b.txt", "b0\n");
+        queue_block(&mut f, "t1");
+        f.turn("t1", |f| {
+            f.write("a.txt", "v1\n");
+            f.write("b.txt", "b1\n");
+        });
+        let next = f.app.queue_panel.queue.add("next prompt", 4).unwrap();
+        f.app
+            .queue_panel
+            .queue
+            .start_item(&next, Some("t9".into()), 5);
+
+        f.select("a.txt");
+        f.key('r');
+        assert_eq!(f.read("a.txt").as_deref(), Some("v1\n"), "reject refused");
+        let (msg, _) = f.app.status_message.clone().unwrap();
+        assert!(msg.contains("a queue item is running"), "{msg}");
+        f.select("b.txt");
+        f.key('a');
+        assert_eq!(f.app.pending_turn_reviews[0].decisions.len(), 1, "keep works");
+
+        // The phone gets the same answer.
+        let reject_all = gaviero_remote::envelope::TurnReviewAction {
+            turn_id: "t1".into(),
+            action: gaviero_remote::dto::TurnReviewActionKind::RevertAll,
+            path: None,
+            folder: None,
+        };
+        let err = super::super::remote::apply_turn_review_action(&mut f.app, &reject_all)
+            .unwrap_err();
+        assert!(err.message.contains("a queue item is running"), "{}", err.message);
+        assert_eq!(f.read("a.txt").as_deref(), Some("v1\n"));
+
+        f.app.queue_panel.queue.finish_item(
+            &next,
+            gaviero_core::prompt_queue::ItemState::Done,
+            None,
+            6,
+        );
+        f.select("a.txt");
+        f.key('r');
+        assert_eq!(f.read("a.txt").as_deref(), Some("v0\n"));
+        assert!(f.app.pending_turn_reviews.is_empty());
+    }
+
+    #[test]
+    fn an_ordinary_turn_still_takes_the_keyboard_for_its_review() {
+        let mut f = Fixture::new();
+        f.write("a.txt", "v0\n");
+        f.app.focus = Focus::SidePanel;
+        f.turn("t1", |f| f.write("a.txt", "v1\n"));
+        assert_eq!(f.app.focus, Focus::FileTree);
+        let last = f.app.chat_state.conversations[0].messages.last().unwrap();
+        assert!(last.content.contains("before sending the next prompt"));
+    }
+
+    #[test]
+    fn a_queue_block_review_appears_without_taking_the_keyboard() {
+        let mut f = Fixture::new();
+        f.write("a.txt", "v0\n");
+        f.app.focus = Focus::SidePanel;
+        queue_block(&mut f, "t1");
+        f.turn("t1", |f| f.write("a.txt", "v1\n"));
+        assert_eq!(f.app.left_panel, LeftPanelMode::TurnReview);
+        assert_eq!(f.app.focus, Focus::SidePanel, "still typing in the side panel");
+        let last = f.app.chat_state.conversations[0].messages.last().unwrap();
+        assert!(last.content.contains("Queue item #1 changed 1 file"), "{}", last.content);
     }
 
     #[test]

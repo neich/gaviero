@@ -106,6 +106,9 @@ pub(super) fn handle_event(app: &mut App, event: Event) {
                 KeyRoute::PanelEscape(PanelEscape::Swarm) => {
                     super::swarm_run::handle_escape(app);
                 }
+                KeyRoute::PanelEscape(PanelEscape::Queue) => {
+                    super::queue_run::handle_escape(app);
+                }
                 // Windows: after a clipboard-backed paste, ConPTY may still
                 // inject leftover key events from the same gesture (often a
                 // lone `\` that never reaches the Paste coalescer's length bar).
@@ -916,11 +919,23 @@ pub(super) fn handle_event(app: &mut App, event: Event) {
         }
         Event::AgentTurnFinished {
             conv_id,
+            turn_id: finished_turn_id,
             cancelled,
             error,
             proposal_count,
+            capture_failed,
         } => {
             app.acp_tasks.remove(&conv_id);
+            // A queue item's turn is over: record how, and pause the queue
+            // when it did not end normally. The next item starts from the
+            // per-event pump once the window is idle.
+            super::queue_run::on_turn_finished(
+                app,
+                &finished_turn_id,
+                cancelled,
+                error.as_deref(),
+                capture_failed,
+            );
 
             // Nothing watches the scratch folders: a plot the turn rewrote
             // there has to be read again.
@@ -1847,6 +1862,7 @@ fn editor_only_blocks(action: &Action) -> bool {
             | Action::SetLeftModeChanges
             | Action::SetSideModeChat
             | Action::SetSideModeSwarm
+            | Action::SetSideModeQueue
             | Action::SetSideModeHistory
             | Action::SetSideModeGit
             | Action::SetSideModeMemory
@@ -2043,6 +2059,8 @@ pub(super) fn handle_action(app: &mut App, action: Action) {
         if let Some(resize) = resize {
             if app.side_panel == SidePanelMode::SwarmDashboard {
                 super::swarm_run::resize_prompt(app, resize);
+            } else if app.side_panel == SidePanelMode::Queue {
+                super::queue_run::resize_prompt(app, resize);
             } else {
                 app.chat_state.input_area_rows = resize(app.chat_state.input_area_rows);
             }
@@ -2076,6 +2094,7 @@ pub(super) fn handle_action(app: &mut App, action: Action) {
             app.focus = Focus::SidePanel;
         }
         Action::SetSideModeSwarm => super::swarm_run::open_panel(app),
+        Action::SetSideModeQueue => super::queue_run::open_panel(app),
         Action::SetSideModeHistory => {
             app.panel_visible.side_panel = true;
             app.side_panel = SidePanelMode::HistoryPanel;
@@ -2350,6 +2369,7 @@ pub(super) fn handle_action(app: &mut App, action: Action) {
             SidePanelMode::MemoryPanel => app.handle_memory_panel_action(action),
             SidePanelMode::CodeGraph => app.handle_code_graph_action(action),
             SidePanelMode::SwarmDashboard => super::swarm_run::handle_action(app, action),
+            SidePanelMode::Queue => super::queue_run::handle_action(app, action),
         },
         _ => {}
     }

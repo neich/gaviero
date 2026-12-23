@@ -18,6 +18,7 @@ pub mod memory;
 pub mod observer;
 pub mod overview;
 pub mod path_pattern;
+pub mod prompt_queue;
 pub mod query_loader;
 pub mod repo_map;
 pub mod scope_enforcer;

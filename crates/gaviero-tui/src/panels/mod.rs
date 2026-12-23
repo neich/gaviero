@@ -6,6 +6,7 @@ pub mod file_tree;
 pub mod git_panel;
 pub mod history_panel;
 pub mod memory_panel;
+pub mod queue_panel;
 pub mod search;
 pub mod status_bar;
 pub mod swarm_dashboard;

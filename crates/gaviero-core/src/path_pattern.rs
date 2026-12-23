@@ -178,6 +178,68 @@ pub fn matches(pattern: &str, path: &str) -> bool {
     }
 }
 
+/// A pattern parsed once, for checking many paths against it. Same answers as
+/// [`matches`], which parses its pattern on every call.
+#[derive(Debug, Clone)]
+pub struct Pattern(Form);
+
+#[derive(Debug, Clone)]
+enum Form {
+    /// `.`: every path.
+    Any,
+    /// No wildcard: this path only.
+    Exact(String),
+    /// No wildcard, trailing `/`: this path and everything under it.
+    Dir(String),
+    /// Wildcards, any trailing `/` expanded to `/**`.
+    Glob(Vec<Tok>),
+}
+
+impl Pattern {
+    pub fn new(pattern: &str) -> Self {
+        if pattern.trim() == "." {
+            return Self(Form::Any);
+        }
+        let (mut tokens, dir_trail) = compile(pattern);
+        let literal: Option<String> = tokens
+            .iter()
+            .map(|t| match t {
+                Tok::Lit(c) => Some(*c),
+                _ => None,
+            })
+            .collect();
+        Self(match literal {
+            Some(path) if dir_trail => Form::Dir(path),
+            Some(path) => Form::Exact(path),
+            None => {
+                if dir_trail {
+                    tokens.push(Tok::Lit('/'));
+                    tokens.push(Tok::StarStar);
+                }
+                Form::Glob(tokens)
+            }
+        })
+    }
+
+    /// Does `path` satisfy this pattern?
+    pub fn matches(&self, path: &str) -> bool {
+        // `normalize_path` without its allocation.
+        let path = path.trim();
+        let path = path.strip_prefix("./").unwrap_or(path);
+        match &self.0 {
+            Form::Any => true,
+            Form::Exact(own) => path == own,
+            Form::Dir(own) => path
+                .strip_prefix(own.as_str())
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with('/')),
+            Form::Glob(tokens) => {
+                let target: Vec<Tok> = path.chars().map(Tok::Lit).collect();
+                intersect(tokens, &target)
+            }
+        }
+    }
+}
+
 fn equals_literal(pat: &[Tok], target: &[Tok]) -> bool {
     pat.len() == target.len()
         && pat.iter().zip(target.iter()).all(|(p, t)| match (p, t) {
@@ -256,6 +318,33 @@ mod tests {
         assert!(matches("v?.md", "v1.md"));
         assert!(!matches("v?.md", "v10.md"));
         assert!(!matches("v?.md", "v/.md"));
+    }
+
+    /// Every pattern form against every path form: parsing once must never
+    /// change an answer.
+    #[test]
+    fn a_parsed_pattern_agrees_with_matches() {
+        let patterns = [
+            "", " ", ".", " . ", "/", "//", "./", "./src", "src", "src/", "src//", " src ", "/src",
+            "/src/", "src/main.rs", "src/nested/", "*", "**", "*/", "**/", "?", "*.rs", "**/*.rs",
+            "src/*", "src/**", "src/*/", "s?c/", "v?.md", "plans/*.md", "*.egg-info/", "ñ*", "ñandú",
+        ];
+        let paths = [
+            "", " ", ".", "/", "./", "src", "./src", " src ", "src/", "srcx", "src/main.rs",
+            "srcx/main.rs", "src/nested", "src/nested/mod.rs", "/src", "/src/main.rs", "a/src",
+            "main.rs", ".rs", "v1.md", "v10.md", "plans/a.md", "plans/sub/a.md", "x.egg-info",
+            "x.egg-info/PKG", "ñandú", "ñandú/x", "Src", "././main.rs", "./ main.rs", " ./src",
+        ];
+        for pattern in patterns {
+            let parsed = Pattern::new(pattern);
+            for path in paths {
+                assert_eq!(
+                    parsed.matches(path),
+                    matches(pattern, path),
+                    "pattern {pattern:?}, path {path:?}"
+                );
+            }
+        }
     }
 
     #[test]

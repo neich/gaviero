@@ -46,6 +46,7 @@ fn start(title: &str, prompt: &str) -> HistoryKind {
         after_reset: false,
         model_resolved: None,
         harness: None,
+        queue_item: None,
     })
 }
 

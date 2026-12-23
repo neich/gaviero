@@ -113,7 +113,9 @@ pub(super) fn work_in_progress(app: &App) -> Vec<&'static str> {
 }
 
 fn agent_running(app: &App) -> bool {
-    !app.acp_tasks.is_empty()
+    // A prompt queue with work is an agent running, between items too.
+    super::queue_run::has_work(app)
+        || !app.acp_tasks.is_empty()
         || app
             .chat_state
             .conversations

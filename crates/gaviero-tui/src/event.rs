@@ -7,6 +7,7 @@ use tokio::sync::mpsc;
 // rebuilds the mouse events crossterm's Windows source can no longer deliver.
 use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
+use crate::app::Excludes;
 use gaviero_core::terminal::TerminalEvent;
 use gaviero_core::types::WriteProposal;
 
@@ -131,9 +132,15 @@ pub enum Event {
     /// deferred proposals are drained — model-agnostic completion hook.
     AgentTurnFinished {
         conv_id: String,
+        /// The turn that finished — the conversation may already have
+        /// started its next one, so `pending_turn_id` cannot be trusted here.
+        turn_id: String,
         cancelled: bool,
         error: Option<String>,
         proposal_count: usize,
+        /// Turn capture could not compute the turn's change set: its edits
+        /// are on disk without a review.
+        capture_failed: bool,
     },
 
     /// Claude emitted its session id (first `SystemInit` event of a turn).
@@ -337,7 +344,7 @@ pub(crate) const ALWAYS_SKIP_COMPONENTS: &[&str] = &["target", "node_modules", "
 /// pattern. Paths outside every workspace root pass through unchanged —
 /// notify can deliver `~/.cache/...` events on Linux and we don't want to
 /// silently swallow them.
-fn path_is_excluded(path: &Path, roots: &[PathBuf], exclude_patterns: &[String]) -> bool {
+fn path_is_excluded(path: &Path, roots: &[PathBuf], excludes: &Excludes) -> bool {
     let rel = roots
         .iter()
         .filter_map(|root| path.strip_prefix(root).ok().map(|r| (root, r)))
@@ -362,8 +369,8 @@ fn path_is_excluded(path: &Path, roots: &[PathBuf], exclude_patterns: &[String])
         saw_dot_gaviero = name == ".gaviero";
     }
 
-    if !exclude_patterns.is_empty() {
-        // `matches_exclude` is a leaf matcher: a pattern like `build/` only
+    if !excludes.is_empty() {
+        // `Excludes::matches` is a leaf matcher: a pattern like `build/` only
         // matches the literal `build` path, not `build/output.txt`. Walk
         // every ancestor prefix of the relative path so a watcher event under
         // an excluded directory still gets dropped. Cheap because rel paths
@@ -380,7 +387,7 @@ fn path_is_excluded(path: &Path, roots: &[PathBuf], exclude_patterns: &[String])
             })
             .collect();
         for end in (1..=comps.len()).rev() {
-            if crate::app::matches_exclude(&comps[..end].join("/"), exclude_patterns) {
+            if excludes.matches(&comps[..end].join("/")) {
                 return true;
             }
         }
@@ -1124,6 +1131,7 @@ impl EventLoop {
 
         let tx = self.tx.clone();
         let roots: Vec<PathBuf> = paths.iter().map(|p| p.to_path_buf()).collect();
+        let excludes = Excludes::new(&exclude_patterns);
         let mut watcher = notify::RecommendedWatcher::new(
             move |res: Result<notify::Event, notify::Error>| {
                 let Ok(event) = res else { return };
@@ -1131,7 +1139,7 @@ impl EventLoop {
                     notify::EventKind::Modify(ModifyKind::Data(_))
                     | notify::EventKind::Modify(ModifyKind::Any) => {
                         for path in event.paths {
-                            if path_is_excluded(&path, &roots, &exclude_patterns) {
+                            if path_is_excluded(&path, &roots, &excludes) {
                                 continue;
                             }
                             let _ = tx.send(Event::FileChanged(path));
@@ -1150,7 +1158,7 @@ impl EventLoop {
                         let visible: Vec<PathBuf> = event
                             .paths
                             .into_iter()
-                            .filter(|p| !path_is_excluded(p, &roots, &exclude_patterns))
+                            .filter(|p| !path_is_excluded(p, &roots, &excludes))
                             .collect();
                         if !visible.is_empty() {
                             let _ = tx.send(Event::FileTreeChanged(visible));
@@ -1209,6 +1217,10 @@ impl EventLoop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn path_is_excluded(path: &Path, roots: &[PathBuf], patterns: &[String]) -> bool {
+        super::path_is_excluded(path, roots, &Excludes::new(patterns))
+    }
 
     #[test]
     fn path_is_excluded_skips_target_dir() {

@@ -130,11 +130,13 @@ pub enum SidePanelMode {
     CodeGraph,
     /// Run a DSL script and follow its agents. Activated via `Alt+w`.
     SwarmDashboard,
+    /// The project's prompt queue (`app/queue_run.rs`). Activated via `Alt+u`.
+    Queue,
 }
 
 impl SidePanelMode {
     /// The side-panel header arrow's cycle:
-    /// CHAT → HISTORY → GIT → MEMORY → CODE GRAPH → SWARM → CHAT.
+    /// CHAT → HISTORY → GIT → MEMORY → CODE GRAPH → SWARM → QUEUE → CHAT.
     pub fn next_in_header_cycle(self) -> Self {
         match self {
             SidePanelMode::AgentChat => SidePanelMode::HistoryPanel,
@@ -142,7 +144,8 @@ impl SidePanelMode {
             SidePanelMode::GitPanel => SidePanelMode::MemoryPanel,
             SidePanelMode::MemoryPanel => SidePanelMode::CodeGraph,
             SidePanelMode::CodeGraph => SidePanelMode::SwarmDashboard,
-            SidePanelMode::SwarmDashboard => SidePanelMode::AgentChat,
+            SidePanelMode::SwarmDashboard => SidePanelMode::Queue,
+            SidePanelMode::Queue => SidePanelMode::AgentChat,
         }
     }
 }
@@ -375,7 +378,7 @@ mod tests {
     fn header_cycle_visits_history_between_chat_and_git() {
         let mut mode = SidePanelMode::AgentChat;
         let mut seen = Vec::new();
-        for _ in 0..6 {
+        for _ in 0..7 {
             mode = mode.next_in_header_cycle();
             seen.push(mode);
         }
@@ -387,6 +390,7 @@ mod tests {
                 SidePanelMode::MemoryPanel,
                 SidePanelMode::CodeGraph,
                 SidePanelMode::SwarmDashboard,
+                SidePanelMode::Queue,
                 SidePanelMode::AgentChat,
             ]
         );

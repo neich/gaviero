@@ -259,6 +259,11 @@ pub struct TurnStart {
     /// turn. Missing on lines from older builds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<crate::harness::HarnessStamp>,
+    /// The prompt-queue item this turn ran (`q<n>`, `crate::prompt_queue`):
+    /// the turn is that item's block of work. Missing for turns typed into
+    /// the chat and on lines from older builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_item: Option<String>,
 }
 
 /// One tool call: arguments and result, or an explicit summary-only marker.
@@ -425,6 +430,7 @@ mod tests {
                 after_reset: false,
                 model_resolved: None,
                 harness: None,
+                queue_item: None,
             }),
         };
         let line = serde_json::to_string(&rec).unwrap();
@@ -450,6 +456,7 @@ mod tests {
             after_reset: true,
             model_resolved: None,
             harness: None,
+            queue_item: None,
         };
         let rec = |start: TurnStart| HistoryRecord {
             v: SCHEMA_VERSION,

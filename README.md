@@ -122,6 +122,8 @@ review src/auth/session.rs for race conditions
 /lite
 ```
 
+**Queue prompts** (QUEUE panel, `Alt+U`): type prompts into the panel's box (Enter adds one, `@file` and `$skill` work as in chat) and press `s` to start. They run one at a time in a background chat tab titled `QUEUE`, each on top of the previous one's result, and never alongside another agent turn or SWARM run in that window (they wait). An item that is just `/reset` gives the next ones a fresh agent session. Each item's turn is a block: tagged with its item id in HISTORY, and its TURN REVIEW waits instead of stopping the queue. Keep a block at any time; reject only while no queue item runs, newest block first. A cancelled or failed turn pauses the queue. The queue is saved in `.gaviero/queue.json` and reopens paused.
+
 **Inspect a turn** (history panel, `Alt+H`): the full prompt, the agent's full response, every tool call with arguments and result, every MCP request/response, the memory call and its injected block, and token totals (`~` estimates, `exact` provider usage). `c` copies the focused section's records as NDJSON; `y` copies it as plain text — on PROMPT / RESPONSE, that text verbatim, ready to paste or send again. Headless: `gaviero-cli --history`.
 
 **DSL workflow** (`review.gaviero`):

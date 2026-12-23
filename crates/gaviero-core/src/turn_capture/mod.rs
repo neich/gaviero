@@ -662,6 +662,36 @@ impl TurnCapture {
         self.dir.join("sets")
     }
 
+    fn pinned_dir(&self) -> PathBuf {
+        self.dir.join("pinned")
+    }
+
+    /// Keep turn `turn_id`'s archive and contents past [`RETAINED_TURNS`]
+    /// until [`Self::unpin_turn`]: a prompt-queue block stays rebuildable
+    /// while its item is listed. A marker file per turn, so the pin holds
+    /// across restarts and whichever process collects garbage.
+    pub fn pin_turn(&self, turn_id: &str) -> Result<()> {
+        let dir = self.pinned_dir();
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        atomic_write(&dir.join(file_stem(turn_id)), b"")
+    }
+
+    /// Drop the pin [`Self::pin_turn`] set; normal retention applies again.
+    pub fn unpin_turn(&self, turn_id: &str) {
+        let _ = std::fs::remove_file(self.pinned_dir().join(file_stem(turn_id)));
+    }
+
+    /// File stems of the pinned turns.
+    fn pinned_stems(&self) -> HashSet<String> {
+        std::fs::read_dir(self.pinned_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| !name.starts_with('.'))
+            .collect()
+    }
+
     fn load_baseline(&self) -> Manifest {
         std::fs::read(self.baseline_path())
             .ok()
@@ -791,12 +821,17 @@ impl TurnCapture {
         let _ = done_rx.recv();
     }
 
-    /// Reviewed turns still within retention, newest first.
+    /// Reviewed turns still within retention, newest first: the last
+    /// [`RETAINED_TURNS`] plus pinned ones — the same rule [`Self::gc`] keeps.
     pub fn recent_reviewed(&self) -> Vec<ReviewedTurn> {
         let mut out: Vec<ReviewedTurn> = read_json_dir(&self.sets_dir());
         out.sort_by_key(|r| std::cmp::Reverse(r.set.ended_at_ms));
-        out.truncate(RETAINED_TURNS);
-        out
+        let pinned = self.pinned_stems();
+        out.into_iter()
+            .enumerate()
+            .filter(|(i, r)| retained(*i, &r.set.turn_id, &pinned))
+            .map(|(_, r)| r)
+            .collect()
     }
 
     /// Apply a review's decisions and archive it. Files without a decision
@@ -830,8 +865,9 @@ impl TurnCapture {
         reviewed
     }
 
-    /// Keep blobs referenced by the baseline, pending reviews, and the last
-    /// [`RETAINED_TURNS`] reviewed turns; delete older archives and the rest
+    /// Keep blobs referenced by the baseline, pending reviews, the last
+    /// [`RETAINED_TURNS`] reviewed turns and pinned turns
+    /// ([`Self::pin_turn`]); delete older archives and the rest
     /// (blobs touched within [`store::GC_GRACE`] survive — a concurrent turn
     /// may not have persisted the manifest that references them yet).
     pub fn gc(&self) -> usize {
@@ -854,10 +890,11 @@ impl TurnCapture {
         for review in self.load_pending() {
             pin_set(&mut keep, &review.set);
         }
+        let pinned = self.pinned_stems();
         let mut archived: Vec<(PathBuf, ReviewedTurn)> = read_json_dir_with_paths(&self.sets_dir());
         archived.sort_by_key(|(_, r)| std::cmp::Reverse(r.set.ended_at_ms));
         for (i, (path, reviewed)) in archived.iter().enumerate() {
-            if i < RETAINED_TURNS {
+            if retained(i, &reviewed.set.turn_id, &pinned) {
                 pin_set(&mut keep, &reviewed.set);
             } else {
                 let _ = std::fs::remove_file(path);
@@ -865,6 +902,12 @@ impl TurnCapture {
         }
         self.store.gc_with_grace(&keep, grace)
     }
+}
+
+/// Whether the reviewed turn at `rank` (0 = newest) keeps its archive and
+/// contents: one of the last [`RETAINED_TURNS`], or pinned.
+fn retained(rank: usize, turn_id: &str, pinned: &HashSet<String>) -> bool {
+    rank < RETAINED_TURNS || pinned.contains(&file_stem(turn_id))
 }
 
 fn outcome_of(r: Result<RevertOutcome>, hunks: Option<usize>) -> ResolvedDecision {

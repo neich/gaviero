@@ -25,10 +25,12 @@ pub enum Action {
     SetLeftModeFind,
     SetLeftModeChanges,
 
-    // Side panel modes (Alt+A/H/G/M/R/W)
+    // Side panel modes (Alt+A/H/G/M/R/W/U)
     SetSideModeChat,
     /// Run a DSL script and follow its agents.
     SetSideModeSwarm,
+    /// The project's prompt queue.
+    SetSideModeQueue,
     /// Per-turn history panel.
     SetSideModeHistory,
     SetSideModeGit,
@@ -188,6 +190,7 @@ impl Keymap {
             // ── Side panel modes: Alt+letter ─────────────────────
             KeyCode::Char('a') if alt => Action::SetSideModeChat,
             KeyCode::Char('w') if alt => Action::SetSideModeSwarm,
+            KeyCode::Char('u') | KeyCode::Char('U') if alt => Action::SetSideModeQueue,
             KeyCode::Char('h') if alt => Action::SetSideModeHistory,
             // Alt+Shift+G fallback: another program can hold plain Alt+G as
             // a global hotkey (RegisterHotKey), and the terminal then never
@@ -440,6 +443,10 @@ mod tests {
         assert_eq!(
             Keymap::resolve(&key(KeyCode::Char('w'), KeyModifiers::ALT)),
             Action::SetSideModeSwarm
+        );
+        assert_eq!(
+            Keymap::resolve(&key(KeyCode::Char('u'), KeyModifiers::ALT)),
+            Action::SetSideModeQueue
         );
     }
 

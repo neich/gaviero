@@ -3,6 +3,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use crate::app::Excludes;
 use crate::theme;
 use crate::widgets::scroll_state::ScrollState;
 use crate::widgets::text_input::TextInput;
@@ -83,12 +84,13 @@ struct FileIndex {
 impl FileIndex {
     fn build(roots: &[&Path], excludes: &[String]) -> Self {
         let mut files = Vec::new();
+        let parsed = Excludes::new(excludes);
         for &root in roots {
             // Same label the file tree shows for each root; omitted when
             // there is only one root, where it would be noise.
             let label = (roots.len() > 1).then(|| root.file_name().map(Path::new).unwrap_or(root));
             let git = RootGit::open(root);
-            collect_files(root, root, label, excludes, git.as_ref(), &mut files);
+            collect_files(root, root, label, &parsed, git.as_ref(), &mut files);
         }
         Self {
             roots: roots.iter().map(|r| r.to_path_buf()).collect(),
@@ -139,7 +141,7 @@ fn collect_files(
     root: &Path,
     dir: &Path,
     label: Option<&Path>,
-    excludes: &[String],
+    excludes: &Excludes,
     git: Option<&RootGit>,
     out: &mut Vec<IndexedFile>,
 ) {
@@ -155,7 +157,7 @@ fn collect_files(
         // gitignore-style matcher as the file watcher and file list —
         // search previously had its own weaker equality/prefix variant.
         let rel_str = rel_path_string(rel);
-        if crate::app::matches_exclude(&rel_str, excludes) {
+        if excludes.matches(&rel_str) {
             continue;
         }
 
