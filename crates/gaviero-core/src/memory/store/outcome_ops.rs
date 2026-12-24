@@ -88,6 +88,34 @@ impl MemoryStore {
         }
     }
 
+    /// Ids of the live rows `turn` (a History tag, `history:{session}:{turn}`)
+    /// wrote, leaving out the ones that already have an audit row of
+    /// `audit_kind` for that turn.
+    pub async fn live_ids_of_turn_without_audit(
+        &self,
+        turn: &str,
+        audit_kind: &str,
+    ) -> Result<Vec<i64>> {
+        let conn = self.conn.lock().await;
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.id FROM memories m
+                  WHERE m.source_turn = ?1
+                    AND m.superseded_by IS NULL
+                    AND NOT EXISTS (
+                        SELECT 1 FROM sleeptime_audit a
+                         WHERE a.memory_id = m.id
+                           AND a.kind = ?2
+                           AND json_extract(a.payload, '$.turn') = ?1)
+                  ORDER BY m.id ASC",
+            )
+            .context("preparing the rows of a turn")?;
+        stmt.query_map(rusqlite::params![turn, audit_kind], |r| r.get(0))
+            .context("reading the rows of a turn")?
+            .collect::<Result<Vec<i64>, _>>()
+            .context("reading the rows of a turn")
+    }
+
     /// SQLite's clock with milliseconds, in the format `turn_outcomes`
     /// timestamps use. The pattern maintainer takes its watermark here.
     pub async fn sqlite_now_ms(&self) -> Result<String> {

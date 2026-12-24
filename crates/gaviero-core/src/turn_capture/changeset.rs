@@ -129,6 +129,10 @@ pub struct PendingReview {
     /// Decisions so far, keyed by [`FileChange::key`].
     #[serde(default)]
     pub decisions: BTreeMap<String, FileDecision>,
+    /// How the check after the turn ended (`turnReview.checkCommand`).
+    /// `None`: no check is set, or it has not ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<crate::turn_check::CheckResult>,
 }
 
 impl PendingReview {
@@ -136,6 +140,7 @@ impl PendingReview {
         Self {
             set,
             decisions: BTreeMap::new(),
+            check: None,
         }
     }
 }
@@ -156,4 +161,40 @@ pub struct ReviewedTurn {
     pub set: TurnChangeSet,
     #[serde(default)]
     pub resolved: BTreeMap<String, ResolvedDecision>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::turn_check::CheckResult;
+
+    /// The JSON is what a pending review's file on disk holds.
+    #[test]
+    fn a_saved_review_keeps_its_check_and_an_older_file_still_loads() {
+        let mut review = PendingReview::new(TurnChangeSet {
+            turn_id: "t1".into(),
+            conv_id: Some("c1".into()),
+            started_at_ms: 1,
+            ended_at_ms: 2,
+            outcome: TurnOutcome::Completed,
+            files: vec![],
+            warnings: vec![],
+            auto_reverted: vec![],
+            left_out: vec![],
+        });
+        // Without a check the file is what older builds write.
+        let older = serde_json::to_string(&review).unwrap();
+        assert!(!older.contains("\"check\""), "{older}");
+        assert_eq!(serde_json::from_str::<PendingReview>(&older).unwrap(), review);
+
+        review.check = Some(CheckResult {
+            command: "cargo test".into(),
+            passed: false,
+            status: "exit status: 101".into(),
+            output: "1 failed\n".into(),
+            duration_ms: 12,
+        });
+        let saved = serde_json::to_string_pretty(&review).unwrap();
+        assert_eq!(serde_json::from_str::<PendingReview>(&saved).unwrap(), review);
+    }
 }
