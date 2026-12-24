@@ -75,6 +75,7 @@ fn command_loop(agent_ids: &[&str], max_iterations: u32) -> LoopConfig {
         verdict_output_dir: None,
         irreconcilable_after: 2,
         baseline_units: Vec::new(),
+        on_exhausted: Default::default(),
     }
 }
 

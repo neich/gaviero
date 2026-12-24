@@ -98,6 +98,7 @@ fn command_loop(agent_ids: &[&str], max_iterations: u32) -> LoopConfig {
         verdict_output_dir: None,
         irreconcilable_after: 2,
         baseline_units: Vec::new(),
+        on_exhausted: Default::default(),
     }
 }
 
@@ -301,6 +302,44 @@ async fn wall_budget_stops_before_later_tiers() {
     assert_eq!(count_containing(&prompts, "MARK-A1"), 1, "a ran");
     assert_eq!(count_containing(&prompts, "MARK-B1"), 0, "b must not start");
     assert_eq!(count_containing(&prompts, "MARK-C1"), 0, "c must not start");
+}
+
+#[tokio::test]
+async fn a_budget_stop_fails_the_run_and_names_the_budget() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("out")).unwrap();
+    let server = MockServer::start().await;
+    for (m, f) in [("MARK-A1", "out/a.md"), ("MARK-B1", "out/b.md"), ("MARK-C1", "out/c.md")] {
+        mount_delayed(&server, m, f, 1500).await;
+    }
+    let mut plan = chain_plan();
+    plan.budget = Some(RunBudget {
+        wall_secs: Some(1),
+        usd: None,
+    });
+    let result = execute(
+        &plan,
+        &config_for(tmp.path(), &server.uri(), 1),
+        None,
+        None,
+        &QuietObserver,
+        make_obs,
+    )
+    .await
+    .expect("a spent budget stops the run without an error");
+
+    assert!(
+        result.manifests.iter().all(|m| m.status == AgentStatus::Completed),
+        "only `a` ran, and it completed"
+    );
+    assert!(!result.success, "b and c never ran");
+    assert_eq!(result.incomplete.len(), 1, "{:?}", result.incomplete);
+    assert!(
+        result.incomplete[0].contains("stopped by its budget: wall budget of 1s spent"),
+        "{:?}",
+        result.incomplete
+    );
+    assert!(tmp.path().join("out/a.md").is_file(), "finished work stays");
 }
 
 #[tokio::test]

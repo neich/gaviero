@@ -74,6 +74,7 @@ fn one_pass_loop() -> LoopConfig {
         verdict_output_dir: Some("out".to_string()),
         irreconcilable_after: 2,
         baseline_units: Vec::new(),
+        on_exhausted: Default::default(),
     }
 }
 

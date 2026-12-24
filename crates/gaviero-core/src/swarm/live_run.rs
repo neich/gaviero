@@ -428,6 +428,9 @@ impl LiveRun {
         } else {
             "completed with failures".to_string()
         };
+        if !result.incomplete.is_empty() {
+            self.message = result.incomplete.join("\n");
+        }
         for manifest in &result.manifests {
             let Some(agent) = self
                 .agents
@@ -1056,9 +1059,11 @@ mod tests {
             merge_results: vec![],
             success: false,
             pre_swarm_sha: String::new(),
+            incomplete: vec!["the loop of a did not pass: x".into()],
         })));
         assert!(!run.running);
         assert_eq!(run.phase, "completed with failures");
+        assert_eq!(run.message, "the loop of a did not pass: x");
         assert_eq!(run.agents[0].detail, "Modified 1 file");
         assert_eq!(run.agents[1].status, AgentStatus::Failed("not run".into()));
         assert!(run.agents[0].elapsed_ms.is_some());

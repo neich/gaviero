@@ -428,6 +428,7 @@ mod tests {
             verdict_output_dir: Some(out_dir.to_string()),
             irreconcilable_after: 2,
             baseline_units: Vec::new(),
+            on_exhausted: Default::default(),
         }
     }
 
