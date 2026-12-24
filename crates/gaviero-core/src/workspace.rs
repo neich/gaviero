@@ -38,6 +38,13 @@ pub mod settings {
     /// ([`crate::write_claims`]). Default `true`; `false` = every change in
     /// every review, as before. Writers publish claims either way.
     pub const TURN_REVIEW_ATTRIBUTION: &str = "turnReview.attribution";
+    /// A shell command to run after a chat turn that changed files, in the
+    /// first workspace folder; its result shows in the TURN REVIEW
+    /// ([`crate::turn_check`]). Default `""`: nothing is run.
+    pub const TURN_REVIEW_CHECK_COMMAND: &str = "turnReview.checkCommand";
+    /// Seconds before that command is stopped and counts as failed. Default
+    /// 300.
+    pub const TURN_REVIEW_CHECK_TIMEOUT_SECS: &str = "turnReview.checkTimeoutSecs";
     /// Let a model write the session host Overview's plain-language
     /// summaries of a project's recent work ([`crate::overview::summary`]).
     /// Default `true`; `false` = the cards keep the literal activity lines
@@ -1627,6 +1634,10 @@ fn hardcoded_default(key: &str) -> serde_json::Value {
         settings::FILES_EXCLUDE => serde_json::json!({}),
         settings::TURN_REVIEW_INCLUDE_IGNORED => serde_json::json!([]),
         settings::TURN_REVIEW_ATTRIBUTION => serde_json::json!(true),
+        settings::TURN_REVIEW_CHECK_COMMAND => serde_json::json!(""),
+        settings::TURN_REVIEW_CHECK_TIMEOUT_SECS => {
+            serde_json::json!(crate::turn_check::DEFAULT_TIMEOUT_SECS)
+        }
         settings::OVERVIEW_SUMMARY_ENABLED => serde_json::json!(true),
         settings::OVERVIEW_SUMMARY_MODEL => {
             serde_json::json!(crate::overview::DEFAULT_SUMMARY_MODEL)

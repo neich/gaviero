@@ -2273,7 +2273,8 @@ pub(super) fn send_chat_message(app: &mut App) {
     if super::turn_review::conv_has_pending_review(app, &conv_id) {
         super::turn_review::open_for_conv(app, Some(&conv_id));
         app.status_message = Some((
-            "Review the previous turn's file changes first (f to finalize)".to_string(),
+            "Review the previous turn's file changes first (a / r per file, A / R for all)"
+                .to_string(),
             std::time::Instant::now(),
         ));
         return;
@@ -2338,6 +2339,7 @@ pub(crate) fn dispatch_prompt_with(
     {
         return Err("Codex requires a one-time trust consent on the desktop first".to_string());
     }
+    super::turn_check::cancel_for_conv(app, &conv_id);
     let root = app
         .workspace
         .roots()
@@ -2527,6 +2529,8 @@ pub(crate) fn dispatch_prompt_with(
         }
     }
 
+    // Path rules only add skills behind the ones the prompt called.
+    let called_skills = resolved_skills_buf.len();
     {
         let mut candidate_paths: Vec<String> = Vec::new();
         if let (Some(folder), Some(buf)) = (focused_folder.as_ref(), active_buffer_path.as_ref())
@@ -2608,6 +2612,7 @@ pub(crate) fn dispatch_prompt_with(
                 &additional_roots,
             )),
             queue_item,
+            skills: skills_used(&resolved_skills_buf, called_skills),
         },
         false,
     );
@@ -3039,6 +3044,11 @@ pub(crate) fn dispatch_prompt_with(
         )
         .as_bool()
         .unwrap_or(true);
+    // The command to run on this turn's result, as it is set now.
+    let check = super::turn_check::for_turn(app).unwrap_or_else(|why| {
+        app.chat_state.add_system_message_at(conv_idx, &why);
+        None
+    });
     // The project's card dir (beside a workspace file, else the first
     // folder): its pinned follow-ups go into the turn with the memory arm.
     let follow_ups_dir = app.workspace.gaviero_dir().parent().map(|p| p.to_path_buf());
@@ -3600,6 +3610,7 @@ pub(crate) fn dispatch_prompt_with(
                         let _ = tx.send(Event::TurnReviewPending {
                             review: gaviero_core::turn_capture::PendingReview::new(end.set),
                             overlapped: end.overlapped_reviews,
+                            check: super::turn_check::after(outcome, check),
                         });
                     }
                 }
@@ -3693,6 +3704,22 @@ pub(crate) fn dispatch_prompt_with(
         },
     );
     Ok(turn_id)
+}
+
+/// The skills in a turn's prompt for its history record: the first `called`
+/// were named by the user, the rest attached by their path rule.
+fn skills_used(
+    resolved: &[gaviero_core::skills::ResolvedSkill],
+    called: usize,
+) -> Vec<gaviero_core::history::SkillUse> {
+    resolved
+        .iter()
+        .enumerate()
+        .map(|(i, skill)| gaviero_core::history::SkillUse {
+            name: skill.name.clone(),
+            by_path: i >= called,
+        })
+        .collect()
 }
 
 /// The conversation's system line for the changes left out of a turn's
@@ -4513,6 +4540,22 @@ mod tests {
             gaviero_core::workspace::Workspace::single_folder(dir.to_path_buf()),
             tx,
         )
+    }
+
+    #[test]
+    fn skills_used_tells_called_from_attached() {
+        let skill = |name: &str| gaviero_core::skills::ResolvedSkill {
+            name: name.into(),
+            scope_level: 0,
+            rendered_body: String::new(),
+            folder: None,
+        };
+        let used = super::skills_used(&[skill("gated-batch"), skill("lint")], 1);
+        assert_eq!(
+            gaviero_core::history::SkillUse::list(&used),
+            "gated-batch, lint (by path)"
+        );
+        assert!(super::skills_used(&[], 0).is_empty());
     }
 
     #[test]

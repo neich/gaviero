@@ -44,6 +44,9 @@ pub(crate) struct TurnReviewView {
     /// A reject was refused because the file changed after the turn ended;
     /// repeating the same key (`r:<file key>` or `R`) confirms overwriting.
     pub confirm_force: Option<String>,
+    /// Rows above the file list as last drawn, for mouse clicks. The check's
+    /// lines come and go, so they are not worked out a second time.
+    pub header_rows: Option<usize>,
 }
 
 // ── Entry points ─────────────────────────────────────────────────────
@@ -387,6 +390,17 @@ pub(super) fn handle_turn_review_action(app: &mut App, action: &Action) -> bool 
         }
         Action::InsertChar('R') => {
             let _ = decide_rest(app, true, true);
+            true
+        }
+        // The failed check's output goes into the chat box, unsent.
+        Action::InsertChar('f') if super::turn_check::in_active_review(app) => {
+            let said = match super::turn_check::put_failure_in_chat(app) {
+                Ok(()) => "The check's output is in the chat box — finish this review, then \
+                           Enter there sends it"
+                    .to_string(),
+                Err(why) => why,
+            };
+            status(app, said);
             true
         }
         Action::CycleTabForward | Action::Tab => {
@@ -882,7 +896,7 @@ pub(super) fn undo_reviewed_turn(app: &mut App, turn_id: &str) -> String {
     }
     // The archive of a just-finished review may still be queued.
     app.turn_capture.flush();
-    let Some(reviewed) = app
+    let Some(mut reviewed) = app
         .turn_capture
         .recent_reviewed()
         .into_iter()
@@ -909,7 +923,10 @@ pub(super) fn undo_reviewed_turn(app: &mut App, turn_id: &str) -> String {
     let mut skipped = Vec::new();
     for c in &reviewed.set.files {
         match revert_file(&app.turn_capture, c, false) {
-            Ok(RevertOutcome::Reverted) => restored.push(c.path.clone()),
+            Ok(RevertOutcome::Reverted) => {
+                restored.push(c.path.clone());
+                reviewed.resolved.insert(c.key(), ResolvedDecision::Reverted);
+            }
             Ok(RevertOutcome::AlreadyAtBefore) => {}
             Ok(RevertOutcome::Drifted) => skipped.push(format!("{} (changed since)", c.rel)),
             Ok(RevertOutcome::NotRevertible(why)) => skipped.push(format!("{} ({why})", c.rel)),
@@ -924,6 +941,8 @@ pub(super) fn undo_reviewed_turn(app: &mut App, turn_id: &str) -> String {
                 source: "turn undo",
             },
         );
+        // A second review record: readers take the last decision per file.
+        record_history(app, &reviewed);
         if let (Some(writer), Some(conv)) = (&app.memory_writer, reviewed.set.conv_id.as_deref()) {
             use gaviero_core::memory::{OutcomeLabel, OutcomeOrigin, OutcomeReview};
             let _ = writer.outcome_label(OutcomeLabel::review(
@@ -1267,6 +1286,9 @@ pub(super) fn render_turn_review_list(app: &mut App, frame: &mut Frame, area: Re
             Style::default().fg(theme::WARNING),
         )));
     }
+    // A failure's output leaves the list at least half of the panel.
+    let room = (inner.height as usize / 2).saturating_sub(header.len() + 1);
+    header.extend(super::turn_check::header_lines(app, review, room));
     let header_h = (header.len() as u16).min(inner.height);
     for (i, line) in header.into_iter().take(header_h as usize).enumerate() {
         line.render(
@@ -1297,6 +1319,7 @@ pub(super) fn render_turn_review_list(app: &mut App, frame: &mut Frame, area: Re
         _ => selected_row,
     };
     let view = &mut app.turn_review_view;
+    view.header_rows = Some(header_h as usize);
     if visible > 0 {
         if top_row < view.scroll_offset {
             view.scroll_offset = top_row;
@@ -1419,9 +1442,13 @@ pub(super) fn status_hint(app: &App) -> String {
             (r.set.files.len(), left)
         })
         .unwrap_or((0, 0));
+    let check = match active_review(app).and_then(super::turn_check::failed) {
+        Some(_) => "f: failed check into the chat box  ",
+        None => "",
+    };
     format!(
         "TURN REVIEW ({left} of {n} left)  a / r: accept / reject file  \
-         A / R: accept / reject whole turn  Enter (or click the row again): \
+         A / R: accept / reject whole turn  {check}Enter (or click the row again): \
          read the whole file's diff"
     )
 }
@@ -1434,9 +1461,11 @@ pub(super) fn status_hint(app: &App) -> String {
 /// row); clicking the selected row again opens its diff, which is the same
 /// "click to view" contract the git and history panels offer.
 pub(super) fn click_row(app: &mut App, relative_row: usize) -> Option<(usize, bool)> {
-    let header = 2 + active_review(app)
-        .map(|r| r.set.warnings.len())
-        .unwrap_or(0);
+    let header = app.turn_review_view.header_rows.unwrap_or_else(|| {
+        2 + active_review(app)
+            .map(|r| r.set.warnings.len())
+            .unwrap_or(0)
+    });
     let row = relative_row.checked_sub(header)?;
     // A folder header is not selectable.
     let ListRow::File(idx) = *list_rows(active_review(app)?)
@@ -2362,6 +2391,11 @@ mod tests {
         let second = undo_reviewed_turn(&mut f.app, "t1");
         assert!(second.contains("1 file(s) restored"), "{second}");
         assert_eq!(f.read("a.txt").as_deref(), Some("v1\n"));
+
+        // HISTORY counts the file as reverted from now on.
+        let log = f.app.history.path().to_path_buf();
+        let turn = gaviero_core::history::read_turn(&log, "t1", false).expect("the turn's records");
+        assert_eq!((turn.summary.files_kept, turn.summary.files_reverted), (0, 1));
     }
 
     #[test]

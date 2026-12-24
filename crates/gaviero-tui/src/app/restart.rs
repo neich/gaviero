@@ -97,7 +97,8 @@ pub(super) fn running_task(app: &App) -> Option<&'static str> {
 /// `agent`, `swarm`, `terminal` (a command running in a shell), `unsaved`.
 pub(super) fn work_in_progress(app: &App) -> Vec<&'static str> {
     let mut work = Vec::new();
-    if agent_running(app) {
+    // The check after a turn still belongs to that turn.
+    if agent_running(app) || super::turn_check::any_running(app) {
         work.push("agent");
     }
     if app.swarm_dashboard.running {
@@ -148,6 +149,10 @@ fn transient_blocker(app: &App, now: Instant) -> Option<&'static str> {
     }
     if app.diff_review.is_some() || app.batch_review.is_some() {
         return Some("a review is open");
+    }
+    // It ends by itself, at the latest at its time limit.
+    if super::turn_check::any_running(app) {
+        return Some("the check after a turn is running");
     }
     // The dialogs that own the keyboard (one list, `key_route`), plus the
     // explorer's move / bulk-move picking, which is half-way through an edit.

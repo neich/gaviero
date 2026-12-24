@@ -130,6 +130,9 @@ pub(super) fn window_busy(app: &App) -> bool {
         || app.swarm_dashboard.running
         || app.batch_review.is_some()
         || app.codex_trust_dialog.is_some()
+        // The check after a turn decides whether the queue goes on, and the
+        // next item would change the files under it.
+        || super::turn_check::any_running(app)
 }
 
 /// The queue's chat tab, opened (without switching to it) when missing.
@@ -271,10 +274,45 @@ pub(super) fn on_turn_finished(
         let why = why.unwrap_or_default();
         app.queue_panel
             .set_notice(format!("Queue paused after #{pos}: {why}"), true);
-    } else if !pause {
+    } else if !pause && !check_failed(app, turn_id) {
         let left = app.queue_panel.queue.waiting_count();
+        let check = if app.turn_checks.contains_key(turn_id) {
+            " · its check is running"
+        } else {
+            ""
+        };
         app.queue_panel
-            .set_notice(format!("#{pos} done · {left} waiting"), false);
+            .set_notice(format!("#{pos} done{check} · {left} waiting"), false);
+    }
+    save(app);
+}
+
+/// A quick check can fail before its turn's end arrives here; the notice that
+/// says so stays.
+fn check_failed(app: &App, turn_id: &str) -> bool {
+    app.pending_turn_reviews
+        .iter()
+        .any(|r| r.set.turn_id == turn_id && super::turn_check::failed(r).is_some())
+}
+
+/// The check after turn `turn_id` is over. `problem` says why it did not
+/// pass; for a queue item the queue then pauses, so nothing is built on
+/// broken work.
+pub(super) fn on_check_ended(app: &mut App, turn_id: &str, problem: Option<&str>) {
+    let Some(pos) = block_position(app, turn_id) else {
+        return;
+    };
+    let left = app.queue_panel.queue.waiting_count();
+    match problem {
+        Some(why) if app.queue_panel.queue.running => {
+            app.queue_panel.queue.running = false;
+            app.queue_panel
+                .set_notice(format!("Queue paused after #{pos}: {why}"), true);
+        }
+        Some(why) => app.queue_panel.set_notice(format!("#{pos}: {why}"), true),
+        None => app
+            .queue_panel
+            .set_notice(format!("#{pos} done, check passed · {left} waiting"), false),
     }
     save(app);
 }

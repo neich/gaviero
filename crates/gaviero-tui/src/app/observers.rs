@@ -380,6 +380,7 @@ mod tests {
             model_resolved: None,
             harness: None,
             queue_item: None,
+            skills: Vec::new(),
         }
     }
 
