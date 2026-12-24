@@ -47,6 +47,7 @@ fn start(title: &str, prompt: &str) -> HistoryKind {
         model_resolved: None,
         harness: None,
         queue_item: None,
+        skills: Vec::new(),
     })
 }
 

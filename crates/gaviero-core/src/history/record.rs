@@ -264,6 +264,35 @@ pub struct TurnStart {
     /// the chat and on lines from older builds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_item: Option<String>,
+    /// The skills gaviero put into the prompt, in prompt order. Missing when
+    /// there were none and on lines from older builds. A skill the provider
+    /// loads by itself is not seen here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<SkillUse>,
+}
+
+/// One skill a turn's prompt carried.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillUse {
+    pub name: String,
+    /// Attached by the skill's own `paths:` rule; otherwise the user called
+    /// it with `$name`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_path: bool,
+}
+
+impl SkillUse {
+    /// `gated-batch, lint (by path)`: a turn's skills in one line.
+    pub fn list(skills: &[SkillUse]) -> String {
+        skills
+            .iter()
+            .map(|s| match s.by_path {
+                true => format!("{} (by path)", s.name),
+                false => s.name.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 /// One tool call: arguments and result, or an explicit summary-only marker.
@@ -431,6 +460,7 @@ mod tests {
                 model_resolved: None,
                 harness: None,
                 queue_item: None,
+                skills: Vec::new(),
             }),
         };
         let line = serde_json::to_string(&rec).unwrap();
@@ -457,6 +487,7 @@ mod tests {
             model_resolved: None,
             harness: None,
             queue_item: None,
+            skills: Vec::new(),
         };
         let rec = |start: TurnStart| HistoryRecord {
             v: SCHEMA_VERSION,
@@ -481,6 +512,31 @@ mod tests {
             panic!("not a turn start");
         };
         assert!(!parsed.after_reset);
+    }
+
+    #[test]
+    fn skills_round_trip_and_a_line_without_them_still_parses() {
+        let old = r#"{"v":1,"ts":"t","conv_id":"c","turn_id":"c-1","seq":0,"kind":"turn_start",
+            "provider":"claude","model":"m","workspace_root":"/w","prompt":"p","prompt_bytes":1}"#;
+        let mut rec: HistoryRecord = serde_json::from_str(old).unwrap();
+        let HistoryKind::TurnStart(start) = &mut rec.payload else {
+            panic!("not a turn start");
+        };
+        assert!(start.skills.is_empty());
+        start.skills = vec![
+            SkillUse { name: "gated-batch".into(), by_path: false },
+            SkillUse { name: "lint".into(), by_path: true },
+        ];
+        assert_eq!(SkillUse::list(&start.skills), "gated-batch, lint (by path)");
+        let line = serde_json::to_string(&rec).unwrap();
+        assert!(
+            line.contains(r#""skills":[{"name":"gated-batch"},{"name":"lint","by_path":true}]"#),
+            "{line}"
+        );
+        assert_eq!(serde_json::from_str::<HistoryRecord>(&line).unwrap(), rec);
+        // A turn without skills writes no key.
+        let bare: HistoryRecord = serde_json::from_str(old).unwrap();
+        assert!(!serde_json::to_string(&bare).unwrap().contains("skills"));
     }
 
     #[test]

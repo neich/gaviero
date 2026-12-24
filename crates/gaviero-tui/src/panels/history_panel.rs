@@ -35,7 +35,7 @@ use ratatui::widgets::{Block, Borders, Paragraph, Widget, Wrap};
 
 use gaviero_core::history::{
     CaptureMode, ChangedFile, Estimator, FilesChanged, HistoryKind, HistoryRecord, McpCall,
-    MemoryInjection, ToolCall, ToolOutput, TurnEnd, TurnRecords, TurnStart, TurnStatus,
+    MemoryInjection, SkillUse, ToolCall, ToolOutput, TurnEnd, TurnRecords, TurnStart, TurnStatus,
     compact_count, grouped_count,
 };
 
@@ -1216,7 +1216,8 @@ fn files_lines(
     heading: &dyn Fn(String) -> Line<'static>,
     muted: &dyn Fn(String) -> Line<'static>,
 ) {
-    let review = turn.records.iter().find_map(|e| match &e.record.payload {
+    // The newest one: undoing a reviewed turn records its files again.
+    let review = turn.records.iter().rev().find_map(|e| match &e.record.payload {
         HistoryKind::TurnReview(r) => Some(r),
         _ => None,
     });
@@ -1765,6 +1766,12 @@ fn totals_lines(
             )));
         }
     }
+    if !s.skills.is_empty() {
+        out.push(Line::from(format!(
+            "skills              {}",
+            SkillUse::list(&s.skills)
+        )));
+    }
     out.push(Line::from(""));
 
     out.push(heading("Outcome".into()));
@@ -1819,6 +1826,7 @@ mod tests {
             model_resolved: None,
             harness: None,
             queue_item: None,
+            skills: Vec::new(),
         }
     }
 
@@ -2334,6 +2342,7 @@ mod tests {
                 editor_prompt: "0123456789ab".into(),
                 instructions: Some("ba9876543210".into()),
             }),
+            skills: vec![SkillUse { name: "lint".into(), by_path: true }],
             ..start("which model", "models")
         };
         r.begin_turn("c1", "c1-1", stamped(), false);
@@ -2365,6 +2374,7 @@ mod tests {
         at("provider reported   claude-sonnet-5\n");
         at("harness             build f7ae50a2 · editor prompt 0123456789ab");
         at("GAVIERO.md ba9876543210");
+        at("skills              lint (by path)\n");
         assert!(!totals.contains("not recorded"), "{totals}");
     }
 
@@ -2377,6 +2387,7 @@ mod tests {
             "{totals}"
         );
         assert!(!totals.contains("sent as") && !totals.contains("provider reported "), "{totals}");
+        assert!(!totals.contains("skills "), "{totals}");
     }
 
     #[test]

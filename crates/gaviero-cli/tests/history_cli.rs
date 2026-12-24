@@ -31,6 +31,7 @@ fn start(prompt: &str) -> TurnStart {
         model_resolved: None,
         harness: None,
         queue_item: None,
+        skills: Vec::new(),
     }
 }
 
@@ -141,10 +142,26 @@ fn summary_shows_the_model_sent_and_the_harness() {
         "{out}"
     );
 
+    assert!(!out.contains("  skills  "), "a turn without skills names none: {out}");
+
     // A turn from an older build renders as before.
     let older = fixture();
     let out = stdout_of(&run(older.path(), &[]));
     assert!(!out.contains("  model   ") && !out.contains("  harness "), "{out}");
+}
+
+#[test]
+fn summary_names_the_skills_of_a_turn() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let r = HistoryRecorder::for_workspace(tmp.path());
+    let mut begin = start("$gated-batch go");
+    let skill = |name: &str, by_path| gaviero_core::history::SkillUse { name: name.into(), by_path };
+    begin.skills = vec![skill("gated-batch", false), skill("lint", true)];
+    r.begin_turn("c1", "c1-100", begin, false);
+    r.end_turn("c1-100", TurnEnd::new(false, None, 0));
+
+    let out = stdout_of(&run(tmp.path(), &[]));
+    assert!(out.contains("  skills  gated-batch, lint (by path)\n"), "{out}");
 }
 
 #[test]
@@ -181,6 +198,76 @@ fn stats_aggregate_by_provider() {
     assert!(out.contains("History stats — 2 turn(s)"), "{out}");
     assert!(out.contains("1 complete · 1 cancelled"), "{out}");
     assert!(out.lines().any(|l| l.starts_with("claude")), "{out}");
+}
+
+/// Two builds and a turn from before the stamps. The newer build has one
+/// reverted file and one failed tool call.
+#[test]
+fn stats_group_by_harness_and_model() {
+    use gaviero_core::history::{ReviewDecision, TurnReview};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let r = HistoryRecorder::for_workspace(tmp.path());
+    let turn = |id: &str, build: Option<&str>, tool_errors: &[bool], files: &[&str]| {
+        let mut begin = start("do it");
+        if let Some(build) = build {
+            begin.model_resolved = Some("claude:claude-opus-5-6".into());
+            begin.harness = Some(gaviero_core::harness::HarnessStamp {
+                build: build.into(),
+                editor_prompt: "0123456789ab".into(),
+                instructions: None,
+            });
+        }
+        r.begin_turn("c1", id, begin, false);
+        for &is_error in tool_errors {
+            let output = ToolOutput::Full {
+                content: "text".into(),
+                is_error,
+            };
+            r.tool_completed(id, tool_call_record("Bash", None, None, None, output, None));
+        }
+        r.end_turn(id, TurnEnd::new(false, None, 0));
+        let decisions = files
+            .iter()
+            .enumerate()
+            .map(|(i, result)| ReviewDecision {
+                path: format!("f{i}.rs"),
+                result: result.to_string(),
+                detail: None,
+            })
+            .collect();
+        r.push_after_turn(Some("c1"), id, HistoryKind::TurnReview(TurnReview { decisions }));
+    };
+    turn("t0", None, &[true], &["kept"]);
+    turn("t1", Some("aaaa1111"), &[], &["kept", "kept"]);
+    turn("t2", Some("bbbb2222"), &[false, true, false, false], &["kept", "reverted"]);
+    turn("t3", Some("bbbb2222"), &[], &["reverted_hunks"]);
+
+    let out = stdout_of(&run(tmp.path(), &["--history-stats"]));
+    let row = |build: &str| -> Vec<String> {
+        out.lines()
+            .find(|l| l.starts_with(build))
+            .unwrap_or_else(|| panic!("no row {build}: {out}"))
+            .split_whitespace()
+            .map(str::to_string)
+            .collect()
+    };
+    let model = "claude:claude-opus-5-6";
+    // turns, kept, reverted, partly, errors/known, rate
+    assert_eq!(
+        row("aaaa1111"),
+        ["aaaa1111", "0123456789ab", "none", model, "1", "2", "0", "0", "0/0", "—"],
+        "{out}"
+    );
+    assert_eq!(
+        row("bbbb2222"),
+        ["bbbb2222", "0123456789ab", "none", model, "2", "1", "1", "1", "1/4", "25.0%"],
+        "{out}"
+    );
+    assert!(row("(before stamps)").ends_with(&["1/1".into(), "100.0%".into()]), "{out}");
+    assert!(out.contains("observational"), "{out}");
+    // The table by provider is still there, and comes first.
+    assert!(out.find("provider").unwrap() < out.find("aaaa1111").unwrap(), "{out}");
 }
 
 #[test]
