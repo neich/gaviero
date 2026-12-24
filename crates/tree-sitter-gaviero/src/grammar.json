@@ -1097,6 +1097,19 @@
               "name": "branch_chain_value"
             }
           ]
+        },
+        {
+          "type": "SEQ",
+          "members": [
+            {
+              "type": "STRING",
+              "value": "on_exhausted"
+            },
+            {
+              "type": "SYMBOL",
+              "name": "on_exhausted_value"
+            }
+          ]
         }
       ]
     },
@@ -1329,6 +1342,19 @@
         {
           "type": "STRING",
           "value": "none"
+        }
+      ]
+    },
+    "on_exhausted_value": {
+      "type": "CHOICE",
+      "members": [
+        {
+          "type": "STRING",
+          "value": "fail"
+        },
+        {
+          "type": "STRING",
+          "value": "accept"
         }
       ]
     },

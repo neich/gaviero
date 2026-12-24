@@ -104,6 +104,7 @@ enum LoopField {
     TemplateInit(String, Span),
     TemplateRefine(String, Span),
     ConsensusMode(ConsensusModeLit),
+    OnExhausted(OnExhaustedLit),
     For(Box<ForBlock>),
 }
 
@@ -1071,6 +1072,18 @@ where
                 Token::Ident(s) if s == "explore"     => ConsensusModeLit::Explore,
             })
             .map(LoopField::ConsensusMode),
+        // on_exhausted <fail|accept> — soft keywords, so the three words stay
+        // usable as names.
+        select! { Token::Ident(s) if s == "on_exhausted" => () }
+            .ignore_then(ident.try_map(|s, span| match s.as_str() {
+                "fail" => Ok(OnExhaustedLit::Fail),
+                "accept" => Ok(OnExhaustedLit::Accept),
+                other => Err(Rich::custom(
+                    span,
+                    format!("`on_exhausted` takes `fail` or `accept`, not `{other}`"),
+                )),
+            }))
+            .map(LoopField::OnExhausted),
     ));
 
     let loop_block = just(Token::KwLoop)
@@ -1094,6 +1107,7 @@ where
             let mut template_init = None;
             let mut template_refine = None;
             let mut consensus_mode = ConsensusModeLit::Strict;
+            let mut on_exhausted = None;
             let mut fors: Vec<ForBlock> = Vec::new();
             for f in fields {
                 match f {
@@ -1131,6 +1145,9 @@ where
                         template_refine.get_or_insert((n, s));
                     }
                     LoopField::ConsensusMode(m) => consensus_mode = m,
+                    LoopField::OnExhausted(v) => {
+                        on_exhausted.get_or_insert(v);
+                    }
                 }
             }
             LoopBlock {
@@ -1155,6 +1172,7 @@ where
                 fors,
                 baseline_units: Vec::new(),
                 consensus_mode,
+                on_exhausted: on_exhausted.unwrap_or_default(),
                 span: e.span(),
             }
         });

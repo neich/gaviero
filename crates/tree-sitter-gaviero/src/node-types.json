@@ -425,6 +425,10 @@
           "named": true
         },
         {
+          "type": "on_exhausted_value",
+          "named": true
+        },
+        {
           "type": "reviewer_list",
           "named": true
         },
@@ -499,6 +503,11 @@
         }
       ]
     }
+  },
+  {
+    "type": "on_exhausted_value",
+    "named": true,
+    "fields": {}
   },
   {
     "type": "param_declaration",
@@ -1059,6 +1068,10 @@
     "named": false
   },
   {
+    "type": "accept",
+    "named": false
+  },
+  {
     "type": "agent",
     "named": false
   },
@@ -1180,6 +1193,10 @@
     "named": false
   },
   {
+    "type": "fail",
+    "named": false
+  },
+  {
     "type": "false",
     "named": false
   },
@@ -1285,6 +1302,10 @@
   },
   {
     "type": "none",
+    "named": false
+  },
+  {
+    "type": "on_exhausted",
     "named": false
   },
   {

@@ -231,7 +231,7 @@ let mode: ExecutionMode = workflow_execution_mode(path, Some("my-workflow"))?;
 
 - **Client** (model profiles only) — model + effort + privacy + optional `extra {}` provider pairs, bound to a tier with `tier <name> <client>`
 - **Agent** — `tier` (required), scope, prompt, dependencies, `produces []`, `context {}`, `memory {}`, `tools []`
-- **Workflow** — steps, `tiers {}`, `verify {}`, iteration strategy, explicit `loop {}` blocks, `for … parallel|sequential` over list params
+- **Workflow** — steps, `tiers {}`, `verify {}`, iteration strategy (`single_pass`, `refine`, [`best_of_N`](#several-attempts-one-kept-strategy-best_of_n)), explicit `loop {}` blocks, `for … parallel|sequential` over list params
 - **Include** — splice shared declarations; cycles rejected; requires `compile_file`
 - **Scope** — `owned`, `read_only`, `impact_scope` with glob patterns
 - **Produces** — exact artefact paths the agent must have written when its turn
@@ -392,6 +392,49 @@ missing — same corrective retry, same per-pass delivery gate. Use it for files
 another step reads, such as the list of a `for … in json`. Schemas stay in a
 `until command "…"` check.
 
+### Several attempts, one kept (`strategy best_of_N`)
+
+```
+workflow w {
+    steps [impl]
+    strategy best_of_3
+    max_parallel 2
+    verify { compile true }
+}
+```
+
+Every agent of the workflow does its task N times (2 to 5; `best_of_1` is a
+normal run) and one result is kept. `gaviero-cli --attempts N` does the same for
+one run. Without either, an agent runs once.
+
+- **Apart from each other.** Each attempt starts from the same commit in a git
+  worktree of its own. It sees neither the files of another attempt nor what
+  that one posted for the other agents. The attempts of one agent run one after
+  another and take one `max_parallel` slot.
+- **What drops an attempt:** the agent failed, its work could not be committed,
+  or the workflow's `verify` checks fail in its worktree. Without a `verify`
+  block only the first two count, so give one.
+- **Who picks:** with one attempt left, or when all that are left made the same
+  change, nobody has to. Otherwise the agent's own model picks in a new session
+  that can only read. It gets the task and the diffs (at most 20 KB each) under
+  the labels A, B, C in a mixed order. It is not told which attempt is which,
+  what one cost or what an agent said about its work. When its answer cannot be
+  used, the first attempt that passed is taken. The agent's summary names the
+  attempt taken, the reason and why others were dropped.
+- **When none passes,** the agent fails and its summary says why for each
+  attempt. Attempts with commits stay on the branches `gaviero/<agent>.try<k>`
+  until that agent runs again or `gaviero-cli --cleanup-branches --force`.
+- **In a `loop`,** each agent makes one attempt per pass: the loop itself is the
+  repetition.
+- **What it needs:** `execution_mode repo`, `max_parallel` of at least 2 and a
+  git repository with a commit, because only then agents work in worktrees.
+  Otherwise the run stops with an error before any agent starts.
+- **What it costs:** N full runs of every agent outside loops, plus one judge
+  call each. All of it counts toward `budget { usd }`, which is not checked
+  between the attempts of one agent. In a Rust project each agent also builds
+  the dependencies once more: its attempts use a cargo target folder of their
+  own, deleted afterwards, so that a check never gets another agent's build.
+
 ### Budgets (`budget`)
 
 ```
@@ -409,8 +452,9 @@ workflow w {
   a `usd` budget names the units whose spend it cannot see when it starts.
   Spend includes every retry and every `best_of_N` attempt, and judges.
 - Both are checked before every dispatch — each agent, clone, worker, loop
-  pass and judge. A spent budget stops the run like `--run-timeout` does (no
-  error; the phase reads `run budget exhausted: …`). Spend is known only when a
+  pass and judge. A spent budget stops the run like `--run-timeout` does: no
+  further agent starts, finished work is kept, and the run ends as "completed
+  with failures" and names the budget. Spend is known only when a
   dispatch returns, so agents already running in parallel can carry the total
   past `usd`.
 
@@ -422,9 +466,16 @@ of its judge, once per pass. Outside a loop they are left as they are.
 | Placeholder | Becomes |
 |---|---|
 | `{{ITER}}` / `{{PREV_ITER}}` | The number of this pass and of the one before. |
-| `{{ITER_EVIDENCE}}` | Judge prompts: what the loop's agents did in this pass. |
+| `{{ITER_EVIDENCE}}` | Judge prompts: what the loop's agents did in this pass (status, summary, changed files), then the diff of every file they changed in the passes so far. See below. |
 | `{{GATE_FEEDBACK}}` | The output of the deterministic condition that failed the previous pass. Appended as a section when the prompt does not place it. |
 | `{{ATTEMPTS}}` | Every earlier pass of this loop that did not pass, and what stopped it: the gate or the judge's reason. `(none)` when there is none. |
+
+The diff in `{{ITER_EVIDENCE}}` goes from the commit the run started at to now, so
+it can also hold edits you had not committed. It is cut at 20 KB. Files the agents
+name in `produces` come last, because what they say about the work is a claim.
+Files an agent may not read are named, not shown. Without a git commit the judge
+gets the list of changed files. Tell the judge to form its view from the diff
+before it reads the worker's note, as `examples/fix_loop.gaviero` does.
 
 `{{ATTEMPTS}}` is opt-in: only a prompt that contains it gets the list. The
 newest entry is shown in full, older ones take one line each, and at most 10 are
@@ -456,11 +507,11 @@ A pass failed by a deterministic condition issues no judge verdict, so it leaves
 the `irreconcilable_after` disagreement counter untouched, and the delivery gate
 does not run — there is no panel to protect when no judge was dispatched.
 
-### Termination (`timeout`, `irreconcilable_after`)
+### Termination (`timeout`, `irreconcilable_after`, `on_exhausted`)
 
 ```
 agent reviewer { timeout 3600 }              # per-dispatch budget, seconds
-workflow w { steps [ loop { irreconcilable_after 2 } ] }
+workflow w { steps [ loop { irreconcilable_after 2 on_exhausted accept } ] }
 ```
 
 `timeout` bounds one dispatch of an agent — every retry included — and defaults
@@ -478,6 +529,18 @@ explicit `"verdict": "irreconcilable"` from the judge stops the loop and writes
 `blockers` array. Repeat detection fingerprints the blockers' agent/criterion
 pairing rather than the prose, so a judge rephrasing itself does not reset the
 count. `0` disables it.
+
+A loop that ends without passing **fails the run**: `max_iterations` used up,
+too few passes in a row for `stability`, an irreconcilable disagreement, or no
+agent delivering anything. Its files stay and later steps still run; the run ends
+as "completed with failures", says which loop it was, and `gaviero-cli` exits with
+an error. `on_exhausted accept` is for a loop that is meant to stop at its limit,
+such as a fixed number of review rounds: it then ends the loop normally. The
+default is `on_exhausted fail`. Two cases are not failures by themselves:
+`consensus_mode explore`, which is never judged, and a `partial` verdict that
+`consensus_mode partial_ok` accepts. A run stopped by its `budget` or by
+`--run-timeout` always fails, whatever the loop says. The three words are soft
+keywords and stay usable as names.
 - **Params** — list `param`s on workflows: `id=tier,…`, bare ids `a,b`, or a DSL list literal `[{id "a" …}]`
 
 Full language reference: see the prior detailed blocks in [ARCHITECTURE.md](ARCHITECTURE.md) or browse `examples/`.

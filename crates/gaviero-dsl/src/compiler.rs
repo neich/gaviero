@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use miette::NamedSource;
 
+use gaviero_core::iteration::MAX_BEST_OF;
 use gaviero_core::swarm::backend::effort::{is_known_effort, known_effort_names};
 use gaviero_core::swarm::models::{AgentBackend, WorkUnit};
 use gaviero_core::swarm::plan::{CompiledPlan, ConsensusMode, LoopConfig, LoopUntilCondition};
@@ -499,6 +500,19 @@ pub fn compile_ast_with_sources(
         );
     }
 
+    if let Some(wf) = selected_workflow
+        && let Some((StrategyLit::BestOfN(n), span)) = &wf.strategy
+        && !(1..=MAX_BEST_OF).contains(n)
+    {
+        errors.push(DslError::Compile {
+            src: src_for(wf.file_id),
+            span: (span.start, span.end.saturating_sub(span.start).max(1)).into(),
+            reason: format!(
+                "`best_of_{n}`: N must be 1 to {MAX_BEST_OF}, as every attempt is a full run of \
+                 each agent"
+            ),
+        });
+    }
     let iteration_config = selected_workflow
         .map(build_iteration_config)
         .unwrap_or_default();
@@ -1480,6 +1494,12 @@ fn extract_loop_configs(
                     },
                     verdict_output_dir: Some(out_dir.clone()),
                     baseline_units: lb.baseline_units.clone(),
+                    on_exhausted: match lb.on_exhausted {
+                        OnExhaustedLit::Fail => gaviero_core::swarm::plan::LoopExhaustion::Fail,
+                        OnExhaustedLit::Accept => {
+                            gaviero_core::swarm::plan::LoopExhaustion::Accept
+                        }
+                    },
                 })
             } else {
                 None
@@ -1728,6 +1748,99 @@ mod tests {
         let by = |id: &str| units.iter().find(|u| u.id == id).unwrap();
         assert_eq!(by("quick").timeout_secs, 90);
         assert_eq!(by("unbounded").timeout_secs, 0);
+    }
+
+    fn judged_loop_script(extra: &str) -> String {
+        format!(
+            r##"
+            client sonnet {{ tier execution model "claude:sonnet" }} tier sonnet sonnet
+            agent worker {{ tier sonnet scope {{ owned ["a/"] }} prompt #"go"# }}
+            agent judge  {{ tier sonnet prompt #"judge"# }}
+            workflow w {{ steps [ loop {{ agents [worker] until agent judge {extra} }} ] }}
+            "##
+        )
+    }
+
+    fn loop_on_exhausted(extra: &str) -> gaviero_core::swarm::plan::LoopExhaustion {
+        let src = judged_loop_script(extra);
+        let (tokens, _) = lexer::lex(&src);
+        let (ast, errs) = parser::parse(&tokens, &src, "test.gaviero");
+        assert!(errs.is_empty(), "parse errors: {errs:?}");
+        compile_ast(&with_test_tier(ast.unwrap()), &src, "test.gaviero", None, None)
+            .expect("compiles")
+            .loop_configs[0]
+            .on_exhausted
+    }
+
+    #[test]
+    fn on_exhausted_defaults_to_fail() {
+        use gaviero_core::swarm::plan::LoopExhaustion;
+        assert_eq!(loop_on_exhausted(""), LoopExhaustion::Fail);
+        assert_eq!(loop_on_exhausted("on_exhausted fail"), LoopExhaustion::Fail);
+    }
+
+    #[test]
+    fn on_exhausted_accept_is_compiled_into_the_loop() {
+        use gaviero_core::swarm::plan::LoopExhaustion;
+        assert_eq!(
+            loop_on_exhausted("on_exhausted accept max_iterations 3"),
+            LoopExhaustion::Accept
+        );
+    }
+
+    #[test]
+    fn on_exhausted_rejects_other_values() {
+        let src = judged_loop_script("on_exhausted ignore");
+        let (tokens, _) = lexer::lex(&src);
+        let (_, errs) = parser::parse(&tokens, &src, "test.gaviero");
+        let text = format!("{errs:?}");
+        assert!(
+            text.contains("takes `fail` or `accept`, not `ignore`"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn best_of_takes_one_to_five_attempts() {
+        use gaviero_core::iteration::Strategy;
+        let compiled = |n: u32| {
+            let src = format!(
+                "agent a {{ tier t description \"task\" }}\n\
+                 workflow w {{ steps [a] strategy best_of_{n} }}\n"
+            );
+            let (tokens, _) = lexer::lex(&src);
+            let (ast, errs) = parser::parse(&tokens, &src, "test.gaviero");
+            assert!(errs.is_empty(), "{errs:?}");
+            let script = with_test_tier(ast.unwrap());
+            let at = src.find("best_of_").unwrap();
+            (compile_ast(&script, &src, "test.gaviero", None, None), at)
+        };
+        for n in [1, 5] {
+            let plan = compiled(n).0.unwrap();
+            assert_eq!(plan.iteration_config.strategy, Strategy::BestOfN { n });
+        }
+        for n in [0, 6] {
+            let (result, at) = compiled(n);
+            let errors = result.unwrap_err();
+            let DslError::Compile { span, reason, .. } = &errors.errors[0] else {
+                panic!("{errors:?}");
+            };
+            assert!(reason.contains(&format!("`best_of_{n}`: N must be 1 to 5")), "{reason}");
+            assert_eq!(span.offset(), at, "the error is at the strategy");
+        }
+    }
+
+    #[test]
+    fn on_exhausted_words_stay_usable_as_names() {
+        let src = r##"
+            client sonnet { tier execution model "claude:sonnet" } tier sonnet sonnet
+            agent accept { tier sonnet prompt #"go"# }
+            agent fail { tier sonnet depends_on [accept] prompt #"go"# }
+            agent on_exhausted { tier sonnet depends_on [fail] prompt #"go"# }
+            workflow w { steps [accept fail on_exhausted] }
+        "##;
+        let units = compile_str(src).expect("the words are not reserved");
+        assert_eq!(units.len(), 3);
     }
 
     #[test]

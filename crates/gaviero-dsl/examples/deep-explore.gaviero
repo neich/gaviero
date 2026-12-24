@@ -123,7 +123,9 @@
 //   gaviero-cli --script crates/gaviero-dsl/examples/deep-explore.gaviero --workflow deep-explore --var OUT_DIR=research/explore-x --tier verifier=medium-codex --prompt "…"
 //
 //   `deep-explore-report` on its own rewrites the report of an existing
-//   OUT_DIR.
+//   OUT_DIR. Run it that way when the first command ended with "stopped by
+//   its budget": that is an error, so `&&` does not go on to the report.
+//   Using up the 6 passes is not an error (`on_exhausted accept`).
 //
 // Artefacts (all under OUT_DIR)
 //
@@ -704,6 +706,9 @@ workflow deep-explore {
             agents [curator verifier]
             for q in json "{{OUT_DIR}}/assignments-v{{ITER}}.json" parallel max 6 { investigator }
             max_iterations 6
+            // The last pass is a normal end: the report is written from
+            // whatever the passes found.
+            on_exhausted accept
             until command "{{PYTHON}} -B {{TOOLS_DIR}}/pass_gate.py {{OUT_DIR}} {{ITER}}"
         }
     ]
