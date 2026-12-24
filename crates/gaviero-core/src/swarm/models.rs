@@ -302,6 +302,12 @@ pub struct SwarmResult {
     /// the repo to its pre-swarm state. Empty string for non-worktree runs.
     #[serde(default)]
     pub pre_swarm_sha: String,
+    /// Why the run did not reach its goal although its agents may all have
+    /// completed: a loop that ended without passing, a budget that ran out.
+    /// One line each, for the user. `success` is false whenever this holds
+    /// something.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete: Vec<String>,
 }
 
 /// Result of merging an agent's changes.

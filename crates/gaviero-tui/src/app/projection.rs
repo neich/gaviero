@@ -547,7 +547,8 @@ pub fn project_hot_event(app: &App, event: &Event) -> Option<ServerFrame> {
         | Event::TurnReviewPending { .. }
         | Event::AgentTurnFinished { .. } => None,
         // Internal / desktop-only events: not mirrored.
-        Event::Key(_)
+        Event::TurnCheckFinished { .. }
+        | Event::Key(_)
         | Event::Mouse(_)
         | Event::Paste(_)
         | Event::Resize(_, _)

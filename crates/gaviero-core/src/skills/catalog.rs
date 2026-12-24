@@ -13,6 +13,7 @@ use crate::scoped_folders::{
 };
 use crate::workspace::Workspace;
 
+use super::scripts_check::missing_scripts;
 use super::{EXTRA_ROOT_WARNING_NAME, Skill, SkillWarning, parse_skill, skill_name_from_path};
 
 /// Directory under `.gaviero/` holding one folder per skill.
@@ -238,6 +239,18 @@ impl SkillCatalog {
                 Ok(mut skill) => {
                     debug_assert_eq!(skill_name_from_path(&skill_md), Some(skill.name.as_str()));
                     skill.scope_level = scope_level;
+                    // The skill still loads: the rest of it may be useful.
+                    let missing = missing_scripts(&folder, &skill.name, &skill.body);
+                    if !missing.is_empty() {
+                        warnings.push(SkillWarning {
+                            name: skill.name.clone(),
+                            message: format!(
+                                "names scripts that do not exist: {} ({})",
+                                missing.join(", "),
+                                skill_md.display()
+                            ),
+                        });
+                    }
                     self.by_name
                         .entry(skill.name.clone())
                         .or_default()
@@ -485,6 +498,42 @@ mod tests {
         let skill = catalog.resolve(None, "lint", None).unwrap();
         assert_eq!(skill.scope_level, SCOPE_REPO);
         assert_eq!(catalog.all_skills().len(), 1, "scanned once, not also as workspace");
+    }
+
+    /// A repo skill `report` whose text runs `scripts/make.py`, with or
+    /// without that script, and what the scan says about it.
+    fn scan_skill_with_script(present: bool) -> (SkillCatalog, Vec<SkillWarning>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join(".gaviero/skills/report");
+        fs::create_dir_all(folder.join("scripts")).unwrap();
+        fs::write(
+            folder.join("SKILL.md"),
+            "---\ndescription: Report\n---\nRun `python3 scripts/make.py`.\n",
+        )
+        .unwrap();
+        if present {
+            fs::write(folder.join("scripts/make.py"), "").unwrap();
+        }
+        let ws = Workspace::single_folder(tmp.path().to_path_buf());
+        SkillCatalog::scan(&ws, Path::new("/nonexistent"))
+    }
+
+    #[test]
+    fn a_missing_script_gives_a_warning_and_the_skill_loads() {
+        let (catalog, warnings) = scan_skill_with_script(false);
+        assert!(catalog.resolve(None, "report", None).is_some());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].name, "report");
+        assert!(warnings[0].message.contains("scripts/make.py"), "{warnings:?}");
+        assert!(warnings[0].message.contains("SKILL.md"), "{warnings:?}");
+        assert!(catalog.report().contains("scripts/make.py"), "{}", catalog.report());
+    }
+
+    #[test]
+    fn an_existing_script_gives_no_warning() {
+        let (catalog, warnings) = scan_skill_with_script(true);
+        assert!(catalog.resolve(None, "report", None).is_some());
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     /// `<tmp>/ws.gaviero-workspace` listing only `<tmp>/app`, with a skill

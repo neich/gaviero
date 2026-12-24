@@ -1885,6 +1885,9 @@ impl SwarmDashboardState {
         } else {
             "completed with failures".to_string()
         };
+        if !result.incomplete.is_empty() {
+            self.status_message = result.incomplete.join("\n");
+        }
         for manifest in &result.manifests {
             let Some(entry) = self
                 .agents

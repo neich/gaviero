@@ -369,6 +369,7 @@ mod tests {
             verdict_output_dir: None,
             irreconcilable_after: 2,
             baseline_units: baseline.iter().map(|s| s.to_string()).collect(),
+            on_exhausted: Default::default(),
         }
     }
 

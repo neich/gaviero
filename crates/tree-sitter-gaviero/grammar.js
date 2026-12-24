@@ -185,6 +185,7 @@ module.exports = grammar({
         seq("irreconcilable_after", $.integer),
         seq("strict_judge", $.boolean),
         seq("branch_chain", $.branch_chain_value),
+        seq("on_exhausted", $.on_exhausted_value),
       ),
 
     reviewer_list: ($) => seq("[", repeat1($.reviewer_entry), "]"),
@@ -227,6 +228,8 @@ module.exports = grammar({
       choice("strict", "partial_ok", "explore"),
 
     branch_chain_value: (_) => choice("stacked", "none"),
+
+    on_exhausted_value: (_) => choice("fail", "accept"),
 
     // ── Until clause (3 variants) ────────────────────────────────
     // `until <cond> and <cond> …` — every condition must pass.

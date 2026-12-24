@@ -26,6 +26,16 @@ Language-specific overrides use bracket syntax: `"[rust]": { "editor.tabSize": 4
 
 **Overview summaries** — the session host's Overview tab (`gaviero --sessions`) has a model summarise each project's recent work in plain language: the latest stretch since a `/reset` and up to four earlier ones from the 48 h before it. Each project's own settings decide, under `overview.summary`: `enabled` (default `true`; `false` sends nothing from that project's history to any model, and its card keeps the literal activity lines) and `model` (default `claude:sonnet`, any `provider:model`). The calls run only while the Overview is on screen, once per stretch of work; secrets are redacted from the prompt, and the model runs outside the project, in the summary cache folder, with read-only tools.
 
+**A check after each turn** — `"turnReview": { "checkCommand": "cargo test", "checkTimeoutSecs": 300 }` runs that command after every chat turn that changed files, and shows in the TURN REVIEW whether it passed. Both keys are optional: `checkCommand` is empty by default, which runs nothing, and `checkTimeoutSecs` is 300. What to know before you set it:
+
+- It is **your** command: it runs with your rights in the first workspace folder, through `sh -c` (Git Bash on Windows, else `pwsh`), outside the agent's sandbox and permission rules. It has no terminal, so it cannot ask you anything. Do not put a command there that you would not run on code an agent just wrote.
+- It runs once per turn, after turns that ended normally. A turn that was stopped, failed or changed nothing gets no check. Swarm runs and `gaviero-cli` do not use it.
+- The command is the one set when the turn started, so a turn cannot change its own check. While a review holds a change to `.gaviero/settings.json` you have not decided on, no check starts, and the conversation says so.
+- At the time limit, when you send the next prompt in that conversation, and when you quit, the command and everything it started are stopped (on Windows only the shell itself). A stop at the limit counts as failed.
+- Files the command writes come after the turn, so they are not part of its review. When another conversation's turn is running at that moment, that turn's review may list them. Gitignored files, such as build output, are listed in neither.
+- The last 8 KB of the output are saved with the open review under `.gaviero/turns/pending/`, with secret-looking values redacted.
+- The prompt queue waits for the check and pauses when it fails.
+
 **Multi-folder workspaces** — create a `.gaviero-workspace` file:
 
 ```json

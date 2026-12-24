@@ -359,6 +359,16 @@ pub enum ConsensusModeLit {
     Explore,
 }
 
+/// What a loop that ends without passing does to the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OnExhaustedLit {
+    /// The run fails; its files stay and later steps still run.
+    #[default]
+    Fail,
+    /// The loop is meant to stop at its limit; the run can still succeed.
+    Accept,
+}
+
 /// The `context { ... }` block inside an agent declaration.
 ///
 /// Explicit graph queries injected into the agent's prompt context.
@@ -437,7 +447,8 @@ pub struct MemoryBlock {
 pub enum StrategyLit {
     SinglePass,
     Refine,
-    /// `best_of_N` where N is parsed from an identifier like `best_of_3`.
+    /// `best_of_N` where N is parsed from an identifier like `best_of_3`. The
+    /// compiler refuses 0 and more than `MAX_BEST_OF`.
     BestOfN(u32),
 }
 
@@ -614,6 +625,9 @@ pub struct LoopBlock {
     /// emitted as `LoopConfig::baseline_units`.
     pub baseline_units: Vec<String>,
     pub consensus_mode: ConsensusModeLit,
+    /// `on_exhausted fail|accept`: whether the run fails when the loop ends
+    /// without passing. Defaults to `fail`.
+    pub on_exhausted: OnExhaustedLit,
     pub span: Span,
 }
 

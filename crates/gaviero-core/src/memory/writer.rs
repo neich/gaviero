@@ -24,6 +24,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::consolidation_llm::ConsolidationLlm;
 use super::observer::{ManifestObserver, MemoryObserver};
+use super::outcome::{OutcomeLabel, OutcomeReview};
 use super::scope::{StoreResult, WriteMeta, WriteScope, store_kind_for_scope};
 use super::store::{MemoryStore, StoreOptions};
 use super::stores::MemoryStores;
@@ -1144,6 +1145,14 @@ async fn process_message(
                 .upsert_outcome_label(&label)
                 .await
                 .map_err(|e| anyhow!("persist turn_outcomes: {e}"))?;
+            // The turn's memories were stored before this message: they are
+            // enqueued when the answer completes, the review ends later.
+            if matches!(
+                label.review,
+                Some(OutcomeReview::Reverted | OutcomeReview::Undone)
+            ) {
+                demote_rejected_turn(stores, &label).await;
+            }
             Ok(WriteResult::Skipped)
         }
         WriterMessage::Sleeptime { payload } => {
@@ -1480,6 +1489,10 @@ async fn rewrite_panel_row(
 /// `memory/sleeptime.rs` sets for every trust-changing path.
 const AGENT_FLAG_AUDIT_KIND: &str = "agent_flag";
 
+/// Audit `kind` for a memory demoted because the user rejected every change
+/// of the turn that wrote it, or undid that turn.
+const TURN_REJECTED_AUDIT_KIND: &str = "turn_rejected";
+
 /// D1: demote one memory's trust in response to an agent flag.
 ///
 /// Refuses user-authored and History rows (returns `accepted: false`,
@@ -1524,10 +1537,6 @@ async fn process_agent_flag(
 
     let prior = row.trust_score;
     let next = flagged_trust(row.source, prior);
-    store.set_trust_score(memory_id, next).await?;
-
-    // Without an audit row a flag would be an unreversible mutation,
-    // which no other trust-changing path in the codebase is.
     let payload = serde_json::json!({
         "memory_id": memory_id,
         "scope_level": scope_level,
@@ -1536,39 +1545,116 @@ async fn process_agent_flag(
         "trust_before": prior,
         "trust_after": next,
         "reason": reason,
-    })
-    .to_string();
-    if let Err(e) = store
-        .log_sleeptime_audit(
-            AGENT_FLAG_AUDIT_KIND,
-            AGENT_FLAG_AUDIT_KIND,
-            Some(memory_id),
-            None,
-            &payload,
-            false,
-        )
-        .await
-    {
-        tracing::warn!(
-            target: "memory_writer",
-            memory_id = memory_id,
-            error = %e,
-            "agent flag audit row write failed"
-        );
-    }
-
-    tracing::info!(
-        target: "memory_writer",
-        memory_id = memory_id,
-        source = row.source.as_str(),
-        trust_before = prior,
-        trust_after = next,
-        "agent flag applied"
-    );
+    });
+    set_trust_with_audit(&store, &row, next, AGENT_FLAG_AUDIT_KIND, &payload).await?;
     Ok(AgentFlagOutcome {
         accepted: true,
         detail: format!("trust {prior:.2} → {next:.2}"),
     })
+}
+
+/// Set one row's trust and write the `kind` audit row that holds the value
+/// from before. Without that row the change could not be reversed, which no
+/// other trust-changing path in the codebase allows.
+async fn set_trust_with_audit(
+    store: &MemoryStore,
+    row: &super::store::MemoryRow,
+    next: f32,
+    kind: &str,
+    payload: &JsonValue,
+) -> Result<()> {
+    store.set_trust_score(row.id, next).await?;
+    if let Err(e) = store
+        .log_sleeptime_audit(kind, kind, Some(row.id), None, &payload.to_string(), false)
+        .await
+    {
+        tracing::warn!(
+            target: "memory_writer",
+            memory_id = row.id,
+            kind = kind,
+            error = %e,
+            "trust change audit row write failed"
+        );
+    }
+    tracing::info!(
+        target: "memory_writer",
+        memory_id = row.id,
+        kind = kind,
+        source = row.source.as_str(),
+        trust_before = row.trust_score,
+        trust_after = next,
+        "memory trust lowered"
+    );
+    Ok(())
+}
+
+/// The user rejected every file of a turn, or undid it: lower the trust of
+/// the memories that turn wrote, as `memory_flag` does.
+///
+/// A flag picks its own scope, so the rows can be in any store. Rows the user
+/// wrote, preferences and History are left alone (a preference says something
+/// about the user, not about the rejected change). A row is demoted at most
+/// once per turn, so an undo after a rejection changes nothing, and neither
+/// does a later label on a row whose trust the user raised again. Best effort:
+/// the label is stored already, and a store that fails is only logged.
+async fn demote_rejected_turn(stores: &Arc<MemoryStores>, label: &OutcomeLabel) {
+    let turn = history_tag(&label.session_id, &label.turn_id);
+    if let Err(e) = stores.open_all_folders().await {
+        tracing::warn!(
+            target: "memory_writer",
+            turn = %turn,
+            error = %e,
+            "rejected turn: not every folder store could be opened"
+        );
+    }
+    for store in stores.opened_stores().await {
+        if let Err(e) = demote_rejected_turn_in(&store, &turn, label).await {
+            tracing::warn!(
+                target: "memory_writer",
+                turn = %turn,
+                error = %e,
+                "rejected turn: its memories keep their trust in one store"
+            );
+        }
+    }
+}
+
+async fn demote_rejected_turn_in(
+    store: &MemoryStore,
+    turn: &str,
+    label: &OutcomeLabel,
+) -> Result<()> {
+    use super::trust_defaults::{flagged_trust, is_agent_flaggable};
+
+    for id in store
+        .live_ids_of_turn_without_audit(turn, TURN_REJECTED_AUDIT_KIND)
+        .await?
+    {
+        let Some(row) = store.get_memory_row(id).await? else {
+            continue;
+        };
+        if !is_agent_flaggable(row.source)
+            || row.kind == super::kind::MemoryKind::History
+            || row.memory_type == super::scope::MemoryType::Preference
+        {
+            continue;
+        }
+        let next = flagged_trust(row.source, row.trust_score);
+        if next >= row.trust_score {
+            continue;
+        }
+        let payload = serde_json::json!({
+            "memory_id": id,
+            "scope_level": row.scope_level,
+            "source": row.source.as_str(),
+            "trust_before": row.trust_score,
+            "trust_after": next,
+            "turn": turn,
+            "review": label.review.map(OutcomeReview::as_str),
+        });
+        set_trust_with_audit(store, &row, next, TURN_REJECTED_AUDIT_KIND, &payload).await?;
+    }
+    Ok(())
 }
 
 /// Per-turn memory path (Tier S / S3).
@@ -2442,6 +2528,219 @@ mod tests {
         assert_eq!(row.status.as_deref(), Some("completed"));
         assert_eq!(row.review.as_deref(), Some("reverted"));
         assert_eq!(row.files_reverted, Some(2));
+    }
+
+    /// Stores a turn's rows straight through the registry, then sends the
+    /// review label the TUI would send. Global and workspace are separate
+    /// databases, so a demotion that looks in one store only is noticed.
+    struct RejectedTurn {
+        stores: Arc<MemoryStores>,
+        handle: WriterHandle,
+    }
+
+    impl RejectedTurn {
+        fn new() -> Self {
+            let embedder = Arc::new(MockEmbedder) as Arc<dyn Embedder>;
+            let stores = MemoryStores::for_tests_split_in_memory(embedder).unwrap();
+            let handle = spawn_writer_task(WriterConfig {
+                stores: stores.clone(),
+                llm: None,
+                observer: None,
+                manifest_observer: None,
+            });
+            Self { stores, handle }
+        }
+
+        async fn row(&self, scope: WriteScope, text: &str, turn: &str, meta: WriteMeta) -> i64 {
+            let meta = meta.with_source_turn(history_tag("conv-r", turn));
+            match self.stores.store_scoped(&scope, text, &meta).await.unwrap() {
+                StoreResult::Inserted(id) => id,
+                other => panic!("expected a new row for {text:?}, got {other:?}"),
+            }
+        }
+
+        async fn review(&self, turn: &str, review: OutcomeReview) {
+            use crate::memory::outcome::OutcomeOrigin;
+            let label =
+                OutcomeLabel::review(OutcomeOrigin::Chat, "conv-r", turn, review, None, None);
+            self.handle.outcome_label(label).unwrap();
+            self.handle.flush().await.unwrap();
+        }
+
+        async fn trust(&self, store: &MemoryStore, id: i64) -> f32 {
+            store.get_memory_row(id).await.unwrap().expect("row").trust_score
+        }
+
+        async fn audits(&self, store: &MemoryStore, id: i64) -> Vec<JsonValue> {
+            store
+                .audit_payloads_for_test("turn_rejected", id)
+                .await
+                .unwrap()
+                .iter()
+                .map(|p| serde_json::from_str(p).unwrap())
+                .collect()
+        }
+    }
+
+    fn annotated() -> WriteMeta {
+        WriteMeta::for_source(MemorySource::LlmAnnotated)
+    }
+
+    fn near(a: f64, b: f32) -> bool {
+        (a - f64::from(b)).abs() < 1e-4
+    }
+
+    #[tokio::test]
+    async fn a_rejected_turn_demotes_its_memories_and_writes_an_audit_row() {
+        let t = RejectedTurn::new();
+        let (workspace, global) = (t.stores.workspace().clone(), t.stores.global().clone());
+        let here = t
+            .row(WriteScope::Workspace, "aaaa", "t1", annotated())
+            .await;
+        let everywhere = t.row(WriteScope::Global, "bbbbb", "t1", annotated()).await;
+        let other_turn = t
+            .row(WriteScope::Workspace, "cccccc", "t2", annotated())
+            .await;
+        let before = MemorySource::LlmAnnotated.default_trust();
+        let after = super::super::trust_defaults::flagged_trust(MemorySource::LlmAnnotated, before);
+        assert!(after < before);
+
+        t.review("t1", OutcomeReview::Reverted).await;
+
+        assert_eq!(t.trust(&workspace, here).await, after);
+        assert_eq!(t.trust(&global, everywhere).await, after);
+        assert_eq!(t.trust(&workspace, other_turn).await, before);
+        for (store, id) in [(&workspace, here), (&global, everywhere)] {
+            let audits = t.audits(store, id).await;
+            assert_eq!(audits.len(), 1);
+            assert!(near(audits[0]["trust_before"].as_f64().unwrap(), before));
+            assert!(near(audits[0]["trust_after"].as_f64().unwrap(), after));
+            assert_eq!(audits[0]["turn"], "history:conv-r:t1");
+            assert_eq!(audits[0]["review"], "reverted");
+        }
+        let label = workspace.outcome_label("conv-r", "t1").await.unwrap();
+        assert_eq!(label.unwrap().review.as_deref(), Some("reverted"));
+    }
+
+    /// The whole way of a real turn: the annotation block's flags become
+    /// memories of the turn, and undoing the turn lowers them.
+    #[tokio::test]
+    async fn an_undone_turn_demotes_its_memories() {
+        let t = RejectedTurn::new();
+        let workspace = t.stores.workspace().clone();
+        t.handle
+            .turn_complete(
+                "conv-r",
+                "t1",
+                "repo-r",
+                None,
+                "conv-r",
+                "USER: q\nASSISTANT: a",
+                Some(serde_json::json!({
+                    "v": 1,
+                    "flags": [{
+                        "type": "decision", "importance": 0.8, "scope": "workspace",
+                        "text": "the cache key is the sha256 of the file"
+                    }]
+                })),
+            )
+            .unwrap();
+        t.review("t1", OutcomeReview::Undone).await;
+
+        let (id, _, _) = workspace
+            .find_memory_by_tag("llm_annotated:decision")
+            .await
+            .unwrap()
+            .expect("the flag's row");
+        assert!(t.trust(&workspace, id).await < MemorySource::LlmAnnotated.default_trust());
+        assert_eq!(t.audits(&workspace, id).await[0]["review"], "undone");
+        let (history, _, _) = workspace
+            .find_memory_by_tag("history:conv-r:t1")
+            .await
+            .unwrap()
+            .expect("the History row");
+        assert_eq!(t.trust(&workspace, history).await, 1.0);
+    }
+
+    #[tokio::test]
+    async fn a_partly_rejected_turn_changes_nothing() {
+        let t = RejectedTurn::new();
+        let workspace = t.stores.workspace().clone();
+        let id = t
+            .row(WriteScope::Workspace, "aaaa", "t1", annotated())
+            .await;
+        for review in [
+            OutcomeReview::Partial,
+            OutcomeReview::Kept,
+            OutcomeReview::NoChanges,
+        ] {
+            t.review("t1", review).await;
+        }
+        assert_eq!(
+            t.trust(&workspace, id).await,
+            MemorySource::LlmAnnotated.default_trust()
+        );
+        assert!(t.audits(&workspace, id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rejected_turn_leaves_user_rows_and_preferences() {
+        use super::super::scope::MemoryType;
+        let t = RejectedTurn::new();
+        let workspace = t.stores.workspace().clone();
+        let user = t
+            .row(
+                WriteScope::Workspace,
+                "aaaa",
+                "t1",
+                WriteMeta::for_source(MemorySource::UserRemember),
+            )
+            .await;
+        let preference = t
+            .row(
+                WriteScope::Workspace,
+                "bbbbb",
+                "t1",
+                annotated().with_type(MemoryType::Preference),
+            )
+            .await;
+        let superseded = t
+            .row(WriteScope::Workspace, "cccccc", "t1", annotated())
+            .await;
+        let live = t
+            .row(WriteScope::Workspace, "ddddddd", "t1", annotated())
+            .await;
+        workspace.supersede_memory(superseded, live).await.unwrap();
+
+        t.review("t1", OutcomeReview::Reverted).await;
+
+        let default = MemorySource::LlmAnnotated.default_trust();
+        assert_eq!(t.trust(&workspace, user).await, 1.0);
+        assert_eq!(t.trust(&workspace, preference).await, default);
+        assert_eq!(t.trust(&workspace, superseded).await, default);
+        assert!(t.trust(&workspace, live).await < default);
+        for id in [user, preference, superseded] {
+            assert!(t.audits(&workspace, id).await.is_empty());
+        }
+    }
+
+    /// An undo after a rejection is the same verdict; and a row the user
+    /// raised again (the panel's pin) stays where the user put it.
+    #[tokio::test]
+    async fn a_rejected_turn_is_applied_once() {
+        let t = RejectedTurn::new();
+        let workspace = t.stores.workspace().clone();
+        let id = t
+            .row(WriteScope::Workspace, "aaaa", "t1", annotated())
+            .await;
+        t.review("t1", OutcomeReview::Reverted).await;
+        t.review("t1", OutcomeReview::Undone).await;
+        assert_eq!(t.audits(&workspace, id).await.len(), 1);
+
+        workspace.set_trust_score(id, 1.0).await.unwrap();
+        t.review("t1", OutcomeReview::Undone).await;
+        assert_eq!(t.trust(&workspace, id).await, 1.0);
+        assert_eq!(t.audits(&workspace, id).await.len(), 1);
     }
 
     #[tokio::test]

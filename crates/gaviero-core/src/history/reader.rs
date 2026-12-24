@@ -20,7 +20,9 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use super::record::{CaptureMode, HistoryKind, HistoryRecord, ProviderUsage};
+use super::record::{
+    CaptureMode, HistoryKind, HistoryRecord, ProviderUsage, SkillUse, ToolOutput,
+};
 use crate::util::ndjson::rotated_path;
 
 /// One parsed line plus its 1-based physical line number across the
@@ -89,6 +91,8 @@ pub struct TurnSummary {
     pub model_reported: Option<String>,
     /// The gaviero behind the turn; `None` on turns from older builds.
     pub harness: Option<crate::harness::HarnessStamp>,
+    /// The skills in the prompt; empty on turns from older builds.
+    pub skills: Vec<SkillUse>,
     pub prompt_preview: String,
     pub prompt_bytes: usize,
     pub tool_count: usize,
@@ -113,6 +117,17 @@ pub struct TurnSummary {
     pub status: TurnStatus,
     /// Files the turn changed on disk (`files_changed` record), 0 if none.
     pub files_changed: usize,
+    /// What the user decided about those files, the last decision per file: an
+    /// undo after a review counts as reverted. All 0 while no review ended.
+    pub files_kept: usize,
+    /// Includes a revert that could not be applied: the user rejected the file.
+    pub files_reverted: usize,
+    /// Files of which only some hunks were reverted.
+    pub files_partly_reverted: usize,
+    /// Tool calls whose result the provider reported, and how many of them
+    /// were errors.
+    pub tool_results_known: usize,
+    pub tool_errors: usize,
 }
 
 impl TurnSummary {
@@ -204,6 +219,7 @@ pub fn group_turns(records: Vec<HistoryEvent>) -> Vec<TurnRecords> {
         if turn.attributed {
             // Stable: equal seqs keep file order.
             turn.records.sort_by_key(|e| e.record.seq);
+            count_reviewed_files(turn);
         }
     }
     turns
@@ -234,6 +250,7 @@ fn empty_summary(record: &HistoryRecord, turn_id: Option<String>, attributed: bo
         model_resolved: None,
         model_reported: None,
         harness: None,
+        skills: Vec::new(),
         prompt_preview: String::new(),
         prompt_bytes: 0,
         tool_count: 0,
@@ -251,6 +268,11 @@ fn empty_summary(record: &HistoryRecord, turn_id: Option<String>, attributed: bo
         exact_usage: None,
         status: TurnStatus::Incomplete,
         files_changed: 0,
+        files_kept: 0,
+        files_reverted: 0,
+        files_partly_reverted: 0,
+        tool_results_known: 0,
+        tool_errors: 0,
     }
 }
 
@@ -263,6 +285,7 @@ fn apply_to_summary(summary: &mut TurnSummary, record: &HistoryRecord) {
             summary.model = Some(s.model.clone());
             summary.model_resolved = s.model_resolved.clone();
             summary.harness = s.harness.clone();
+            summary.skills = s.skills.clone();
             summary.prompt_preview = preview(&s.prompt);
             summary.prompt_bytes = s.prompt_bytes;
             summary.in_tokens_est = s.input_tokens_est.unwrap_or(0);
@@ -271,6 +294,10 @@ fn apply_to_summary(summary: &mut TurnSummary, record: &HistoryRecord) {
             summary.tool_count += 1;
             if c.capture == CaptureMode::SummaryOnly {
                 summary.summary_only_tools += 1;
+            }
+            if let ToolOutput::Full { is_error, .. } = c.output {
+                summary.tool_results_known += 1;
+                summary.tool_errors += usize::from(is_error);
             }
             summary.tool_in_tokens_est = summary
                 .tool_in_tokens_est
@@ -307,8 +334,31 @@ fn apply_to_summary(summary: &mut TurnSummary, record: &HistoryRecord) {
         HistoryKind::FilesChanged(f) => {
             summary.files_changed = f.files.len();
         }
+        // Counted over the whole turn: see `count_reviewed_files`.
         HistoryKind::TurnReview(_) => {}
     }
+}
+
+/// Count the turn's files by the last decision taken on each.
+fn count_reviewed_files(turn: &mut TurnRecords) {
+    let mut last: HashMap<&str, &str> = HashMap::new();
+    for event in &turn.records {
+        if let HistoryKind::TurnReview(review) = &event.record.payload {
+            last.extend(
+                review
+                    .decisions
+                    .iter()
+                    .map(|d| (d.path.as_str(), d.result.as_str())),
+            );
+        }
+    }
+    let count = |results: &[&str]| last.values().filter(|r| results.contains(r)).count();
+    let kept = count(&["kept"]);
+    let reverted = count(&["reverted", "failed"]);
+    let partly = count(&["reverted_hunks"]);
+    turn.summary.files_kept = kept;
+    turn.summary.files_reverted = reverted;
+    turn.summary.files_partly_reverted = partly;
 }
 
 /// One-line, whitespace-collapsed head of a prompt for the turns column.
@@ -327,7 +377,7 @@ fn preview(prompt: &str) -> String {
 mod tests {
     use super::*;
     use crate::history::record::{
-        Attribution, McpCall, SCHEMA_VERSION, ToolOutput, TurnEnd, TurnStart,
+        Attribution, McpCall, SCHEMA_VERSION, TurnEnd, TurnStart,
     };
     use crate::history::tokens::Estimator;
 
@@ -358,6 +408,7 @@ mod tests {
             model_resolved: None,
             harness: None,
             queue_item: None,
+            skills: Vec::new(),
         })
     }
 
@@ -417,6 +468,83 @@ mod tests {
         assert_eq!((s.tool_in_tokens_est, s.tool_out_tokens_est), (7, 11));
     }
 
+    fn failed_tool() -> HistoryKind {
+        HistoryKind::ToolCall(crate::history::writer::tool_call_record(
+            "Bash",
+            None,
+            Some(5),
+            None,
+            ToolOutput::Full {
+                content: "exit 1".into(),
+                is_error: true,
+            },
+            None,
+        ))
+    }
+
+    fn unanswered_tool() -> HistoryKind {
+        HistoryKind::ToolCall(crate::history::writer::tool_call_record(
+            "Bash",
+            None,
+            None,
+            None,
+            ToolOutput::None,
+            None,
+        ))
+    }
+
+    fn review(decisions: &[(&str, &str)]) -> HistoryKind {
+        HistoryKind::TurnReview(crate::history::record::TurnReview {
+            decisions: decisions
+                .iter()
+                .map(|(path, result)| crate::history::record::ReviewDecision {
+                    path: path.to_string(),
+                    result: result.to_string(),
+                    detail: None,
+                })
+                .collect(),
+        })
+    }
+
+    #[test]
+    fn the_summary_counts_reviewed_files_and_tool_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("turns.ndjson");
+        let first = review(&[
+            ("a.rs", "kept"),
+            ("b.rs", "reverted"),
+            ("c.rs", "reverted_hunks"),
+            ("d.rs", "failed"),
+            ("e.rs", "kept"),
+        ]);
+        let body = [
+            line("c1", "c1-1", 0, start()),
+            line("c1", "c1-1", 1, tool(1, 1)),
+            line("c1", "c1-1", 2, failed_tool()),
+            line("c1", "c1-1", 3, unanswered_tool()),
+            line("c1", "c1-1", 4, end(false, None)),
+            line("c1", "c1-1", u32::MAX, first),
+            line("c1", "c1-2", 0, start()),
+        ]
+        .join("\n");
+        std::fs::write(&path, format!("{body}\n")).unwrap();
+        let turns = group_turns(read_records(&path, false).records);
+        let s = &turns[0].summary;
+        assert_eq!((s.tool_count, s.tool_results_known, s.tool_errors), (3, 2, 1));
+        // `failed` is a rejected file whose revert could not be applied.
+        assert_eq!((s.files_kept, s.files_reverted, s.files_partly_reverted), (2, 2, 1));
+        let unreviewed = &turns[1].summary;
+        assert_eq!((unreviewed.files_kept, unreviewed.files_reverted), (0, 0));
+
+        // The turn is undone later; `e.rs` had changed since and stayed.
+        let undo = review(&[("a.rs", "reverted"), ("c.rs", "reverted")]);
+        let body = format!("{body}\n{}\n", line("c1", "c1-1", u32::MAX, undo));
+        std::fs::write(&path, body).unwrap();
+        let turns = group_turns(read_records(&path, false).records);
+        let s = &turns[0].summary;
+        assert_eq!((s.files_kept, s.files_reverted, s.files_partly_reverted), (1, 4, 0));
+    }
+
     #[test]
     fn the_summary_carries_model_and_harness() {
         let dir = tempfile::tempdir().unwrap();
@@ -431,6 +559,7 @@ mod tests {
         };
         begin.model_resolved = Some("claude:claude-sonnet-5".into());
         begin.harness = Some(stamp.clone());
+        begin.skills = vec![SkillUse { name: "lint".into(), by_path: true }];
         let mut finish = TurnEnd::new(false, None, 0);
         finish.model_reported = Some("claude-sonnet-5".into());
         let body = [
@@ -447,8 +576,10 @@ mod tests {
         assert_eq!(s.model_resolved.as_deref(), Some("claude:claude-sonnet-5"));
         assert_eq!(s.model_reported.as_deref(), Some("claude-sonnet-5"));
         assert_eq!(s.harness.as_ref(), Some(&stamp));
+        assert_eq!(SkillUse::list(&s.skills), "lint (by path)");
         let older = &turns[1].summary;
         assert!(older.model_resolved.is_none() && older.harness.is_none());
+        assert!(older.skills.is_empty());
     }
 
     #[test]
@@ -581,6 +712,7 @@ mod tests {
             model_resolved: None,
             harness: None,
             queue_item: None,
+            skills: Vec::new(),
         };
         r.begin_turn("c1", "c1-1", start("first"), false);
         r.begin_turn("c1", "c1-2", start("second"), false);

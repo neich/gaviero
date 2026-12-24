@@ -895,8 +895,16 @@ pub(super) fn handle_event(app: &mut App, event: Event) {
                 super::agent_writes::WriteOrigin::AgentTurn { source: "agent" },
             );
         }
-        Event::TurnReviewPending { review, overlapped } => {
+        Event::TurnReviewPending { review, overlapped, check } => {
+            let turn_id = review.set.turn_id.clone();
+            let conv_id = review.set.conv_id.clone();
             super::turn_review::on_turn_review_pending(app, review, overlapped);
+            if let Some(spec) = check {
+                super::turn_check::start(app, turn_id, conv_id, spec);
+            }
+        }
+        Event::TurnCheckFinished { turn_id, result } => {
+            super::turn_check::on_finished(app, &turn_id, result);
         }
         Event::AcpTaskCompleted { conv_id, proposals } => {
             tracing::info!(

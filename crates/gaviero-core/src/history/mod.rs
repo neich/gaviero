@@ -56,8 +56,8 @@ pub use reader::{
 };
 pub use record::{
     Attribution, CaptureMode, ChangedFile, FilesChanged, HistoryKind, HistoryRecord, LeftOutFile,
-    McpCall, MemoryInjection, ProviderUsage, ReviewDecision, SCHEMA_VERSION, ToolCall, ToolOutput,
-    TurnEnd, TurnReview, TurnStart, truncate_bytes,
+    McpCall, MemoryInjection, ProviderUsage, ReviewDecision, SCHEMA_VERSION, SkillUse, ToolCall,
+    ToolOutput, TurnEnd, TurnReview, TurnStart, truncate_bytes,
 };
 pub use tokens::{
     Estimator, compact_count, count_words, estimate_json_text_tokens, estimate_json_tokens,

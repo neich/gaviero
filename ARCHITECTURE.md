@@ -110,7 +110,7 @@ Agent stream (ACP / Codex / Cursor / Ollama / DeepSeek tool_agent / dsh + agy AC
 ### Swarm — [`pipeline::execute`](crates/gaviero-core/src/swarm/pipeline.rs)
 
 `VALIDATE → EXECUTE → MERGE → VERIFY → CLEANUP → CONSOLIDATE`
-Per unit: git worktree + MCP config synth → `ContextPlanner` → `AgentSession` → Write Gate → validation retries. Detail: [core ARCHITECTURE](crates/gaviero-core/ARCHITECTURE.md).
+Per unit: git worktree + MCP config synth → `ContextPlanner` → `AgentSession` → Write Gate → validation retries. With `strategy best_of_N`, N times in separate worktrees; one result that passes the workflow's checks goes on to MERGE ([`best_of.rs`](crates/gaviero-core/src/swarm/best_of.rs)). Detail: [core ARCHITECTURE](crates/gaviero-core/ARCHITECTURE.md).
 
 ### Memory
 

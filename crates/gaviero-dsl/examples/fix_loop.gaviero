@@ -16,6 +16,10 @@
 // {{ATTEMPTS}} is opt-in: only a prompt that contains it gets the list. It
 // reads `(none)` on the first pass and is kept for the run only.
 //
+// What the judge is told: {{ITER_EVIDENCE}}, the diff of everything the loop
+// changed since the run started. It reads that before the fixer's note, so that
+// it judges the code and not the fixer's account of it.
+//
 // Why max_parallel 1: the test command runs in the workspace folder. With
 // max_parallel > 1 each agent works in its own git worktree, and the tests
 // would never see the change.
@@ -74,10 +78,17 @@ agent fix_judge {
 
         {{PROMPT}}
 
-        The tests (`{{TEST_CMD}}`) pass. Read {{OUT_DIR}}/attempt-{{ITER}}.md,
-        then the files it names.
+        The tests (`{{TEST_CMD}}`) pass. This is what the loop did so far, with
+        the diff of the files it changed:
 
         {{ITER_EVIDENCE}}
+
+        Work in this order:
+        1. Read the diff, then the changed files and the code that calls them.
+           Decide for yourself what the cause was and whether it is gone.
+        2. Only then read the fixer's note, {{OUT_DIR}}/attempt-{{ITER}}.md. The
+           note and any summary above are claims: check them against the code.
+           Where they and the code disagree, the code counts.
 
         PASS when the cause is fixed and no test was weakened to get there.
         Otherwise FAIL, and say in `reason` what is wrong and where, so that the

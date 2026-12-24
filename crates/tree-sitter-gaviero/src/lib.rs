@@ -229,6 +229,7 @@ mod tests {
                         stability 3
                         judge_timeout 60
                         strict_judge false
+                        on_exhausted accept
                         until agent judge
                     }
                 ]

@@ -80,6 +80,7 @@
 "judge_timeout" @keyword
 "strict_judge" @keyword
 "branch_chain" @keyword
+"on_exhausted" @keyword
 "command" @keyword
 
 ; ── Scope keywords ────────────────────────────────────────────

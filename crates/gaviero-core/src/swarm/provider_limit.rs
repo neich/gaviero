@@ -174,6 +174,7 @@ mod tests {
             merge_results: vec![],
             success: false,
             pre_swarm_sha: String::new(),
+            incomplete: vec![],
         };
         assert_eq!(limited_unit_ids(&result), vec!["limited".to_string()]);
     }

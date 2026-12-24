@@ -276,6 +276,22 @@ pub struct LoopConfig {
     /// satisfied when the loop resumes past its first pass.
     #[serde(default)]
     pub baseline_units: Vec<String>,
+    /// What it means for the run when this loop ends without passing.
+    #[serde(default)]
+    pub on_exhausted: LoopExhaustion,
+}
+
+/// What a loop that ends without passing does to the run: out of attempts,
+/// an irreconcilable disagreement, or no progress. Its files stay and later
+/// steps run either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LoopExhaustion {
+    /// The run fails.
+    #[default]
+    Fail,
+    /// The loop is meant to stop at its limit; the run can still succeed.
+    Accept,
 }
 
 fn default_irreconcilable_after() -> u32 {

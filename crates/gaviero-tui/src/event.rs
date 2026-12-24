@@ -224,9 +224,17 @@ pub enum Event {
     /// A chat turn changed files on disk (host-side turn capture). Its
     /// review is mandatory before the conversation's next prompt.
     /// `overlapped` lists other pending reviews that gained an overlap mark.
+    /// `check` is the command to run on the result, as it was set when the
+    /// turn started.
     TurnReviewPending {
         review: gaviero_core::turn_capture::PendingReview,
         overlapped: Vec<String>,
+        check: Option<gaviero_core::turn_check::CheckSpec>,
+    },
+    /// The check started for turn `turn_id` ended.
+    TurnCheckFinished {
+        turn_id: String,
+        result: gaviero_core::turn_check::CheckResult,
     },
 
     /// A4: writer task enqueued a write. Panel counts events for the

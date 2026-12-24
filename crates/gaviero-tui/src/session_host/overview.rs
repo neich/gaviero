@@ -2587,6 +2587,7 @@ mod tests {
             model_resolved: None,
             harness: None,
             queue_item: None,
+            skills: Vec::new(),
         });
         let text = record(0, at_ms - 1_000, start) + &record(1, at_ms, HistoryKind::TurnEnd(end));
         let path = dir.path().join(".gaviero").join("history").join("turns.ndjson");

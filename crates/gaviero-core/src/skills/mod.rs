@@ -3,6 +3,7 @@
 pub mod catalog;
 pub mod emit;
 pub mod frontmatter;
+mod scripts_check;
 pub mod template;
 
 use std::path::{Path, PathBuf};

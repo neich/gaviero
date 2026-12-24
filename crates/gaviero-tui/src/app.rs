@@ -60,6 +60,7 @@ pub(crate) mod session;
 mod side_panel;
 mod state;
 mod swarm_run;
+mod turn_check;
 mod turn_review;
 
 #[cfg(test)]
@@ -271,6 +272,8 @@ pub struct App {
     pub pending_turn_reviews: Vec<gaviero_core::turn_capture::PendingReview>,
     /// Cursor state of the review shown in the TURN REVIEW panel.
     pub(crate) turn_review_view: turn_review::TurnReviewView,
+    /// Checks still running after a turn (`turnReview.checkCommand`).
+    pub(crate) turn_checks: turn_check::RunningChecks,
     /// HISTORY → FILES `u`: the turn armed for undo and when (confirm window).
     pub(crate) history_undo_armed: Option<(String, std::time::Instant)>,
 
@@ -635,6 +638,7 @@ impl App {
             },
             pending_turn_reviews: Vec::new(),
             turn_review_view: turn_review::TurnReviewView::default(),
+            turn_checks: turn_check::RunningChecks::new(),
             history_undo_armed: None,
             chat_state: {
                 let mut cs = AgentChatState::new();
@@ -1426,7 +1430,7 @@ impl App {
         let review = !self.pending_turn_reviews.is_empty();
         let status = if waiting {
             "attention"
-        } else if restart::running_task(self).is_some() {
+        } else if restart::running_task(self).is_some() || turn_check::any_running(self) {
             "busy"
         } else {
             "idle"

@@ -4,6 +4,14 @@ What was changed in the parts of gaviero that steer agents, why, and whether it 
 
 Read this before changing one of them. An entry is evidence, not a locked decision: it says what was seen at the time, on the model named.
 
+Before you change something:
+
+- Start from something seen in a run, and name it in `Problem`. When an idea comes from somewhere else, say so there: it has less behind it.
+- Put the change where it costs least. First a skill, which is read only when it is used. Then a script a skill or a workflow calls. Then a hook, a gate or a check. Text that is always in the prompt comes last: every turn pays for it, and each added rule weakens the others.
+- Looking into a run may end without a change. `no lesson` (nothing here would help another run) and `unclear cause` (the failure is real, its reason is not known) are results too. Write one of them in `Observed` rather than inventing a rule.
+- Before you adopt a new ban or block, replay past tool calls through it. Write how many calls it would have stopped and how many of those were fine. The entry "Scratch folders are the only place outside the workspace" (2026-12-17) shows how.
+- `gaviero-cli --history-stats` compares gaviero versions and models by files kept and reverted and by failed tool calls. It shows where to look, not what caused a difference.
+
 How to keep it:
 
 - Newest entry first. One entry per change, at most ten lines.
@@ -13,6 +21,56 @@ How to keep it:
 - A changed editor prompt needs a new entry with an `Editor prompt` line. The test `the_newest_recorded_editor_prompt_is_the_current_one` fails without it and prints the digest to write. HISTORY shows the same digest for every turn (section TOTALS).
 
 ## Entries
+
+### 2026-12-23 — `best_of_N` runs separate attempts and a judge that does not know them picks
+
+- Area: workflow strategy (`strategy best_of_N`, `gaviero-cli --attempts`; `crates/gaviero-core/src/swarm/best_of.rs`)
+- Problem: the attempts ran in the same folder, so each one built on the one before, and "best" meant the most changed files. Found by reading the code, not in a run.
+- Change: every attempt starts from the same commit in its own worktree. One that fails, or does not pass the workflow's `verify` checks, is dropped. The agent's own model picks among the rest from the task and the diffs, without knowing which attempt is which. At most 5 attempts, one per pass in loops, an error without worktrees. Off unless a script or `--attempts` asks for it.
+- Expected: fewer runs that end with a broken result, for N times the cost plus one judge call. It is wrong if the pick is no better than the first attempt that passed: over ten runs, compare the two yourself.
+- Observed: tests with scripted agents only: attempts stay apart, failing ones are dropped, the judge's prompt names no attempt. A first version checked attempts in the cargo folder all worktrees share and gave two agents running side by side each other's results; each agent has its own folder now. Quality of the pick: not measured yet.
+- Model: any
+- Status: open
+
+### 2026-12-23 — A check of your own after each chat turn
+
+- Area: chat turns (`turnReview.checkCommand`; `crates/gaviero-core/src/turn_check.rs`, `crates/gaviero-tui/src/app/turn_check.rs`)
+- Problem: a chat turn ended with the agent's own word that the work is done; whether it builds came out only when the user tried. This comes from the outcome checks of google-research/harness2, not from one of our runs.
+- Change: with a command set (empty by default), gaviero runs it after a completed turn that changed files, for every provider, and shows the result in the TURN REVIEW. `f` types a failure into the chat box and the user sends it. A failed check pauses the prompt queue. The command is the one from when the turn started, never one from an undecided settings change.
+- Expected: broken turns are seen before they are accepted. It is wrong if checks make reviews wait or `f` is never used: look after two weeks with a command set.
+- Observed: tests with scripted agents only; no real use yet.
+- Model: any
+- Status: open
+
+### 2026-12-23 — Loop judges see the diff before the worker's own account
+
+- Area: judge prompts (`{{ITER_EVIDENCE}}`, `crates/gaviero-core/src/swarm/iter_diff.rs`; the judge of `fix_loop.gaviero`)
+- Problem: a judge got the worker's summary and file names, and `fix_loop` sent it to the worker's note first. A judge that starts from the worker's account tends to agree with it.
+- Change: the placeholder adds the diff of every file the loop changed since the run started: at most 20 KB, the workers' `produces` files last, protected files only named, a file list without git. `fix_loop` tells the judge to decide from the diff and the code, then read the note as a claim to check.
+- Expected: fewer passes accepted that a person later rejects. Compare the first verdicts of ten `fix_loop` runs with your own reading of the diff. Judge prompts grow by up to about 6,000 tokens.
+- Observed: mock runs only: the diff reaches the judge from the working tree and from a worktree branch. Verdict quality: not measured yet.
+- Model: any
+- Status: open
+
+### 2026-12-23 — A rejected turn lowers the trust of what it taught
+
+- Area: retrieval (memory trust; `demote_rejected_turn` in `crates/gaviero-core/src/memory/writer.rs`)
+- Problem: when the user threw away every change of a turn, the "decisions" and "lessons" that turn wrote kept full trust and came back in later prompts as project facts.
+- Change: a review that rejects every file, or an undo, lowers the trust of that turn's memories the way `memory_flag` does, with a `turn_rejected` audit row holding the old value. User-written memories and preferences keep theirs; a partly rejected turn changes nothing.
+- Expected: memories of rejected turns appear less often in `<project_memory>`. It is wrong when a good memory sinks because only the edits were bad: look at the `turn_rejected` rows after two weeks.
+- Observed: not measured yet
+- Model: any
+- Status: open
+
+### 2026-12-23 — A loop that does not pass fails the run
+
+- Area: loop gates (`loop { }` in scripts; `SwarmResult::incomplete` in `crates/gaviero-core/src/swarm/pipeline.rs`)
+- Problem: a loop that used up `max_iterations` with a gate or judge that always failed ended as `success`, and `gaviero-cli` exited with 0. A run cut short by its budget did the same. Nobody reading the exit code could tell "fixed" from "gave up".
+- Change: such a run ends as "completed with failures" and names the loop or the budget; files stay and later steps run. `on_exhausted accept` in the loop opts out; the `deep-explore` example uses it.
+- Expected: every run whose loop did not pass shows an `INCOMPLETE` line. Loops written to stop at their limit need `on_exhausted accept`; look for false failures in the SWARM history over two weeks.
+- Observed: mock runs of both gate kinds, an irreconcilable judge, a repeated refusal and a spent budget all fail now. Real use: not measured yet.
+- Model: any
+- Status: open
 
 ### 2026-12-21 — `claude:sonnet` means Sonnet 5.6
 
