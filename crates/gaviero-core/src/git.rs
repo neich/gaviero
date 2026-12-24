@@ -615,6 +615,124 @@ pub fn diff_branch_vs_sha(repo_dir: &Path, base_sha: &str, branch: &str) -> Resu
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+/// Paths given to one `git diff` call; Windows limits a command line to 32 KB.
+const DIFF_PATHS_PER_CALL: usize = 100;
+
+/// Unified diff of `paths` (relative to `root`) from `base_sha` to `branch`,
+/// or to the working tree when `branch` is `None`. A file git does not track,
+/// ignored ones included, is shown as added; a binary file takes one line.
+///
+/// At most `cap` bytes are returned, cut between two characters; the flag says
+/// that something was cut. Git is stopped once the cap is reached, so a huge
+/// file costs nothing. The user's diff settings (external tool, colours,
+/// prefixes) do not count.
+pub fn capped_diff(
+    root: &Path,
+    base_sha: &str,
+    branch: Option<&str>,
+    paths: &[String],
+    cap: usize,
+) -> Result<(String, bool)> {
+    // One byte more than `cap` tells "exactly full" from "cut".
+    let limit = cap + 1;
+    let mut diff = Vec::new();
+    for chunk in paths.chunks(DIFF_PATHS_PER_CALL) {
+        if diff.len() >= limit {
+            break;
+        }
+        let mut cmd = diff_command(root);
+        cmd.arg(base_sha).args(branch).arg("--").args(chunk);
+        read_diff(cmd, limit, &[0], &mut diff)?;
+    }
+    if branch.is_none() {
+        for path in untracked_of(root, paths)? {
+            if diff.len() >= limit {
+                break;
+            }
+            let mut cmd = diff_command(root);
+            cmd.args(["--no-index", "--", "/dev/null", path.as_str()]);
+            // `--no-index` exits with 1 when the two sides differ.
+            read_diff(cmd, limit, &[0, 1], &mut diff)?;
+        }
+    }
+    let cut = diff.len() > cap;
+    let mut text = String::from_utf8_lossy(&diff).into_owned();
+    // After the lossy conversion, which can make the text longer.
+    text.truncate(text.floor_char_boundary(cap));
+    Ok((text, cut))
+}
+
+fn diff_command(root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root)
+        .arg("--literal-pathspecs")
+        .args(["-c", "core.quotePath=false"])
+        .args(["-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false"])
+        .args(["diff", "--relative", "--no-color", "--no-ext-diff"])
+        .args(["--no-textconv", "--no-renames"]);
+    cmd
+}
+
+/// Append the command's output to `out` until `out` holds `limit` bytes.
+fn read_diff(mut cmd: Command, limit: usize, ok_codes: &[i32], out: &mut Vec<u8>) -> Result<()> {
+    use std::io::Read;
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("git diff")?;
+    let stdout = child.stdout.take().context("git diff: no output")?;
+    let read = stdout
+        .take(limit.saturating_sub(out.len()) as u64)
+        .read_to_end(out);
+    let full = out.len() >= limit;
+    if full || read.is_err() {
+        let _ = child.kill();
+    }
+    let end = child.wait_with_output().context("git diff")?;
+    read.context("reading git diff")?;
+    anyhow::ensure!(
+        full || end.status.code().is_some_and(|code| ok_codes.contains(&code)),
+        "git diff failed: {}",
+        String::from_utf8_lossy(&end.stderr).trim()
+    );
+    Ok(())
+}
+
+/// The `paths` that are regular files on disk and not in git's index.
+fn untracked_of(root: &Path, paths: &[String]) -> Result<Vec<String>> {
+    let mut tracked = std::collections::HashSet::new();
+    for chunk in paths.chunks(DIFF_PATHS_PER_CALL) {
+        let out = Command::new("git")
+            .args(["--literal-pathspecs", "ls-files", "-z", "--"])
+            .args(chunk)
+            .current_dir(root)
+            .output()
+            .context("git ls-files")?;
+        anyhow::ensure!(
+            out.status.success(),
+            "git ls-files failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        tracked.extend(
+            out.stdout
+                .split(|b| *b == 0)
+                .filter(|name| !name.is_empty())
+                .map(path_from_bytes),
+        );
+    }
+    Ok(paths
+        .iter()
+        .filter(|path| !tracked.contains(Path::new(path)))
+        // A symbolic link is left out: it can point at any file.
+        .filter(|path| {
+            std::fs::symlink_metadata(root.join(path)).is_ok_and(|meta| meta.is_file())
+        })
+        .cloned()
+        .collect())
+}
+
 /// Hard-reset `repo_dir` to `sha` (`git reset --hard <sha>`).
 pub fn reset_hard(repo_dir: &Path, sha: &str) -> Result<()> {
     let status = Command::new("git")
@@ -685,6 +803,8 @@ pub struct WorktreeManager {
     repo_dir: PathBuf,
     /// Base directory for worktrees (e.g., `/tmp/gaviero-worktrees/`).
     worktree_base: PathBuf,
+    /// Where cargo builds in the worktrees; see [`Self::cargo_target_dir`].
+    cargo_target: PathBuf,
     /// Active worktrees that will be cleaned up on drop.
     active: Vec<WorktreeHandle>,
     /// Cached Windows long-path probe (Tier W1 / PR-6); computed on
@@ -801,6 +921,7 @@ impl WorktreeManager {
         let worktree_base = base_root.join(repo_name);
         Self {
             repo_dir,
+            cargo_target: worktree_base.join(".cargo-target"),
             worktree_base,
             active: Vec::new(),
             #[cfg(windows)]
@@ -1021,12 +1142,26 @@ impl WorktreeManager {
         Ok(handle)
     }
 
-    /// Absolute path to the per-repo shared cargo target directory.
+    /// Absolute path to the cargo target directory of this manager's
+    /// worktrees: the per-repo shared one, or its own after
+    /// [`Self::use_own_cargo_target`].
     ///
     /// Lives next to the worktrees (under `worktree_base`) so cleaning up
     /// `worktree_base` also reclaims the build cache for that repo.
     pub fn cargo_target_dir(&self) -> PathBuf {
-        self.worktree_base.join(".cargo-target")
+        self.cargo_target.clone()
+    }
+
+    /// Give the worktrees made from now on a target directory that no other
+    /// worktree builds into, and return it. The caller deletes it.
+    ///
+    /// For results that decide something. Cargo identifies a crate by its path
+    /// *inside* the checkout and calls a build up to date by file times alone,
+    /// so of two worktrees that build into one directory at the same time, one
+    /// can be told the result of the other's code.
+    pub fn use_own_cargo_target(&mut self, name: &str) -> PathBuf {
+        self.cargo_target = self.worktree_base.join(format!(".cargo-target.{name}"));
+        self.cargo_target.clone()
     }
 
     /// Write `<wt_path>/.cargo/config.toml` so any cargo invocation rooted
@@ -1262,6 +1397,125 @@ mod tests {
         names.sort();
         assert_eq!(names, vec![PathBuf::from("a.txt"), PathBuf::from("b/c.txt")]);
         assert!(diff_names(dir.path(), "HEAD", "no-such-branch").is_err());
+    }
+
+    /// A repository whose newest commit holds `a.txt`, and that commit's id.
+    fn diff_repo() -> (TempDir, String) {
+        let (dir, _repo) = init_test_repo();
+        std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
+        diff_git(dir.path(), &["add", "-A"]);
+        diff_git(dir.path(), &["commit", "-q", "-m", "start"]);
+        let base = current_head_sha(dir.path()).unwrap();
+        (dir, base)
+    }
+
+    fn diff_git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn names(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|p| p.to_string()).collect()
+    }
+
+    #[test]
+    fn capped_diff_shows_a_modified_file_and_only_the_paths_asked_for() {
+        let (dir, base) = diff_repo();
+        std::fs::write(dir.path().join("a.txt"), "one\nTWO\n").unwrap();
+        std::fs::write(dir.path().join("README.md"), "changed\n").unwrap();
+        // The user's own settings must not change what the reader gets.
+        diff_git(dir.path(), &["config", "color.ui", "always"]);
+        diff_git(dir.path(), &["config", "diff.noprefix", "true"]);
+        diff_git(dir.path(), &["config", "diff.external", "false"]);
+
+        let (diff, cut) = capped_diff(dir.path(), &base, None, &names(&["a.txt"]), 4096).unwrap();
+        assert!(diff.starts_with("diff --git a/a.txt b/a.txt\n"), "{diff}");
+        assert!(diff.contains("\n-two\n+TWO\n"), "{diff}");
+        assert!(!diff.contains("README"), "{diff}");
+        assert!(!cut);
+
+        // Committed since then: still a change from `base_sha`.
+        diff_git(dir.path(), &["commit", "-q", "-am", "agent"]);
+        let (committed, _) =
+            capped_diff(dir.path(), &base, None, &names(&["a.txt"]), 4096).unwrap();
+        assert_eq!(committed, diff);
+        assert!(capped_diff(dir.path(), "no-such-commit", None, &names(&["a.txt"]), 99).is_err());
+    }
+
+    #[test]
+    fn capped_diff_shows_untracked_and_ignored_files_as_added() {
+        let (dir, base) = diff_repo();
+        std::fs::write(dir.path().join(".gitignore"), "out/\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("out")).unwrap();
+        std::fs::write(dir.path().join("out/[note].md"), "report\n").unwrap();
+        std::fs::write(dir.path().join("né w.txt"), "fresh\n").unwrap();
+        let asked = names(&["né w.txt", "out/[note].md", "never-written.txt"]);
+        let (diff, cut) = capped_diff(dir.path(), &base, None, &asked, 4096).unwrap();
+        assert!(diff.contains("+++ b/né w.txt"), "{diff}");
+        assert!(diff.contains("+fresh"), "{diff}");
+        assert!(diff.contains("+++ b/out/[note].md"), "{diff}");
+        assert!(diff.contains("+report"), "{diff}");
+        assert_eq!(diff.matches("--- /dev/null").count(), 2, "{diff}");
+        assert!(!cut);
+    }
+
+    #[test]
+    fn capped_diff_reads_a_branch_instead_of_the_working_tree() {
+        let (dir, base) = diff_repo();
+        diff_git(dir.path(), &["checkout", "-q", "-b", "gaviero/fixer"]);
+        std::fs::write(dir.path().join("a.txt"), "one\nbranch\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "added there\n").unwrap();
+        diff_git(dir.path(), &["add", "-A"]);
+        diff_git(dir.path(), &["commit", "-q", "-m", "agent"]);
+        diff_git(dir.path(), &["checkout", "-q", "-"]);
+        std::fs::write(dir.path().join("a.txt"), "one\nworking tree\n").unwrap();
+
+        let asked = names(&["a.txt", "b.txt"]);
+        let (diff, _) =
+            capped_diff(dir.path(), &base, Some("gaviero/fixer"), &asked, 4096).unwrap();
+        assert!(diff.contains("+branch"), "{diff}");
+        assert!(diff.contains("+added there"), "{diff}");
+        assert!(!diff.contains("working tree"), "{diff}");
+        assert!(capped_diff(dir.path(), &base, Some("no/such"), &asked, 4096).is_err());
+    }
+
+    #[test]
+    fn capped_diff_gives_a_binary_file_one_line() {
+        let (dir, base) = diff_repo();
+        std::fs::write(dir.path().join("a.txt"), [0u8, 159, 146, 150].repeat(500)).unwrap();
+        std::fs::write(dir.path().join("new.bin"), [0u8, 1, 2, 3].repeat(500)).unwrap();
+        let asked = names(&["a.txt", "new.bin"]);
+        let (diff, cut) = capped_diff(dir.path(), &base, None, &asked, 4096).unwrap();
+        assert_eq!(diff.matches("Binary files").count(), 2, "{diff}");
+        assert!(diff.len() < 500, "{diff}");
+        assert!(!cut);
+    }
+
+    #[test]
+    fn capped_diff_stops_at_the_cap_between_two_characters() {
+        let (dir, base) = diff_repo();
+        // Lines of 3-byte characters, so most cut points fall inside one.
+        let long = "———————————\n".repeat(20_000);
+        std::fs::write(dir.path().join("a.txt"), &long).unwrap();
+        std::fs::write(dir.path().join("later.txt"), "never reached\n").unwrap();
+        let asked = names(&["a.txt", "later.txt"]);
+        for cap in 1000..1006 {
+            let (diff, cut) = capped_diff(dir.path(), &base, None, &asked, cap).unwrap();
+            assert!(cut);
+            assert!(diff.len() <= cap && diff.len() > cap - 3, "{} of {cap}", diff.len());
+            assert!(!diff.contains('\u{fffd}'), "cut inside a character");
+            assert!(!diff.contains("never reached"));
+        }
+        let later = names(&["later.txt"]);
+        let (whole, cut) = capped_diff(dir.path(), &base, None, &later, 4096).unwrap();
+        assert!(!cut);
+        let exact = capped_diff(dir.path(), &base, None, &later, whole.len()).unwrap();
+        assert_eq!(exact, (whole, false));
     }
 
     fn init_test_repo() -> (TempDir, GitRepo) {
@@ -1720,6 +1974,15 @@ mod tests {
             expected_abs.exists(),
             "shared target dir created at provision time"
         );
+
+        // A manager with a target dir of its own shares it with nobody.
+        let mut own = WorktreeManager::new(dir.path().to_path_buf());
+        let own_target = own.use_own_cargo_target("agent_three");
+        assert_ne!(own_target, expected_abs);
+        let h3 = own.provision("agent_three").expect("provision agent_three");
+        let cfg3 = std::fs::read_to_string(h3.path.join(".cargo/config.toml")).unwrap();
+        let own_str = own_target.to_string_lossy().replace('\\', "/");
+        assert!(cfg3.contains(&format!("target-dir = \"{own_str}\"")), "{cfg3}");
 
         // Critical: .cargo/config.toml must be ignored by git so the
         // agent's `git add -A; git commit` step doesn't sweep it into

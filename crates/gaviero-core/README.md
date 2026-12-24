@@ -121,12 +121,12 @@ Both run the same loop guards:
 |---|---|
 | `acp/` | Claude subprocess protocol, file-block routing |
 | `agent_session/` | Per-provider sessions: `claude`, `codex_exec`, `codex_app_server`, `cursor`, `ollama`, `tool_agent` (`deepseek:`, `llamacpp:`), `agent_client_protocol` (`dsh:`, `agy:`), `registry` |
-| `swarm/` | Orchestration, tier routing, DAG execution, backends, verification, git merge |
+| `swarm/` | Orchestration, tier routing, DAG execution, best-of-N, backends, verification, git merge |
 | `mcp/` | In-process MCP server (eleven tools: nine read-only incl. `memory_ping` and `symbol_refs` + write-adjacent `memory_flag` + interactive `ask_user_question`, listed only for a loopback-HTTP connection that names its conversation), config synthesis, stdio + loopback HTTP transport, reach probe |
 | `memory/` | Five-level scoped embeddings, vector retrieval, consolidation, soft-delete |
 | `write_gate/` | Diff review, hunk acceptance, scope enforcement |
 | `validation_gate/` | tree-sitter syntax, cargo compile, test verification |
-| `iteration/` | Retry loops, escalation, best-of-N |
+| `iteration/` | One attempt of an agent: retry loops, escalation |
 | `context_planner/` | Repo-map queries, `callers_of`, `tests_for`, compaction |
 | `repo_map/` | PageRank outline, code graph, `topology.rs`, symbol enrichment |
 | `skills/` | Turn-scoped instruction templates (frontmatter, catalog) |

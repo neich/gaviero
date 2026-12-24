@@ -10,11 +10,13 @@ use tokio::sync::{Mutex, Semaphore};
 
 use super::agent_commit::commit_unit;
 use super::backend::shared;
+use super::best_of;
 use super::board::SharedBoard;
 use super::bus::AgentBus;
 use super::context_bundle::build_bundle;
 use super::coordinator::{Coordinator, CoordinatorConfig};
 use super::execution_state::{ExecutionState, NodeStatus};
+use super::iter_diff::LoopDiff;
 use super::loop_attempts::{ATTEMPTS_PLACEHOLDER, LoopAttempt, NO_ATTEMPTS, render_attempts};
 use super::loop_gate::{
     GATE_FEEDBACK_PLACEHOLDER, GATE_OUTPUT_CAP, GateFailure, ProbeDedup, VERIFY_DEDUP_KEY,
@@ -127,6 +129,9 @@ struct RunLimits {
     start: std::time::Instant,
     wall: Option<std::time::Duration>,
     usd: Option<f64>,
+    /// The first reason [`Self::exhausted`] gave: something was not started,
+    /// so the run is incomplete however its agents ended.
+    stopped_by: std::sync::OnceLock<String>,
 }
 
 impl RunLimits {
@@ -141,22 +146,43 @@ impl RunLimits {
             start: std::time::Instant::now(),
             wall: wall_secs.map(std::time::Duration::from_secs),
             usd: budget.and_then(|b| b.usd),
+            stopped_by: std::sync::OnceLock::new(),
         }
     }
 
-    /// Why no further agent may start, if a limit is spent.
+    /// Why no further agent may start, if a limit is spent. Ask only right
+    /// before starting something: an answer means the run was cut short.
     fn exhausted(&self, spent_usd: f64) -> Option<String> {
-        if let Some(wall) = self.wall
+        let reason = if let Some(wall) = self.wall
             && self.start.elapsed() >= wall
         {
-            return Some(format!("wall budget of {}s spent", wall.as_secs()));
-        }
-        if let Some(usd) = self.usd
+            format!("wall budget of {}s spent", wall.as_secs())
+        } else if let Some(usd) = self.usd
             && spent_usd >= usd
         {
-            return Some(format!("usd budget of ${usd:.2} spent (${spent_usd:.2})"));
-        }
-        None
+            format!("usd budget of ${usd:.2} spent (${spent_usd:.2})")
+        } else {
+            return None;
+        };
+        let _ = self.stopped_by.set(reason.clone());
+        Some(reason)
+    }
+
+    /// Why the budget cut the run short, if it did.
+    fn stopped_by(&self) -> Option<&str> {
+        self.stopped_by.get().map(String::as_str)
+    }
+}
+
+/// What to tell the user about a loop that ended without passing; `None` when
+/// the script accepts that (`on_exhausted accept`).
+fn unconverged_loop(loop_config: &crate::swarm::plan::LoopConfig, why: &str) -> Option<String> {
+    match loop_config.on_exhausted {
+        crate::swarm::plan::LoopExhaustion::Accept => None,
+        crate::swarm::plan::LoopExhaustion::Fail => Some(format!(
+            "the loop of {} did not pass: {why}",
+            loop_config.agent_ids.join(", ")
+        )),
     }
 }
 
@@ -556,6 +582,13 @@ pub async fn execute(
     } else {
         false
     };
+    let best_of_n = best_of::attempts(&plan.iteration_config);
+    best_of::check(
+        best_of_n,
+        config.execution_mode,
+        effective_max_parallel,
+        use_worktrees,
+    )?;
     let tier_router = tier_router_for_model(&config.model, config.ollama_base_url.as_deref());
     let git_coordinator = Arc::new(GitCoordinator::new());
     let memory_writer = config.memory_writer.clone().or_else(|| {
@@ -571,6 +604,7 @@ pub async fn execute(
 
     // Execution state tracks per-node progress (populated as nodes complete)
     let mut exec_state = initial_state.unwrap_or_else(|| ExecutionState::new_from_plan(plan));
+    exec_state.use_inputs_of(plan);
     let plan_hash = plan.hash();
     // On resume, agents the checkpoint shows as completed are skipped, so
     // their branches never reach `all_manifests`. If the earlier run was
@@ -624,6 +658,12 @@ pub async fn execute(
     } else {
         String::new()
     };
+    // What a loop's judge compares the work with (`{{ITER_EVIDENCE}}`).
+    let start_commit = if use_worktrees {
+        Some(pre_swarm_sha.clone()).filter(|sha| !sha.is_empty())
+    } else {
+        crate::git::current_head_sha(&config.workspace_root).ok()
+    };
 
     observer.on_phase_changed("validating");
 
@@ -656,7 +696,9 @@ pub async fn execute(
     // ── Single-agent fast path ────────────────────────────────────────────────
     // One work unit → bypass worktrees, bus, and merge; run directly through
     // the IterationEngine so strategy / retry / model-escalation all apply.
+    // Not for `best_of_N`, whose attempts need worktrees and a merge.
     if work_units.len() == 1
+        && best_of_n == 1
         && plan.loop_configs.is_empty()
         && plan.runtime_fors.is_empty()
         && plan.fanout_ops.is_empty()
@@ -680,6 +722,7 @@ pub async fn execute(
                 merge_results: vec![],
                 success: true,
                 pre_swarm_sha,
+                incomplete: vec![],
             };
             observer.on_phase_changed("completed");
             observer.on_completed(&swarm_result);
@@ -766,6 +809,7 @@ pub async fn execute(
             merge_results: vec![],
             success: agent_completed && verification_passed,
             pre_swarm_sha,
+            incomplete: vec![],
         };
         record_swarm_outcomes(&memory_writer, &run_id, &swarm_result).await;
         observer.on_phase_changed("completed");
@@ -922,6 +966,8 @@ pub async fn execute(
     let mut dynamic_clones: std::collections::HashMap<String, Vec<WorkUnit>> =
         std::collections::HashMap::new();
     let limits = RunLimits::new(config.run_timeout_secs, plan.budget.as_ref());
+    // Loops that ended without passing, for `SwarmResult::incomplete`.
+    let mut incomplete: Vec<String> = Vec::new();
     warn_unreported_budget_costs(plan, observer);
     let dyn_ctx = DynamicCtx {
         config,
@@ -989,6 +1035,15 @@ pub async fn execute(
         .iter()
         .flat_map(|lc| lc.agent_ids.iter().cloned())
         .collect();
+    // `best_of_N` attempts of a unit. The agents of a loop get one per pass:
+    // the loop already repeats their work until it is good.
+    let attempts_of = |unit_id: &str| {
+        let in_loop = loop_body_agents.contains(unit_id)
+            || effective_loop_configs
+                .iter()
+                .any(|lc| lc.baseline_units.iter().any(|id| id == unit_id));
+        if in_loop { 1 } else { best_of_n }
+    };
     let post_loop_units: std::collections::HashSet<String> = {
         let mut deps_of: std::collections::HashMap<&str, Vec<&str>> =
             std::collections::HashMap::new();
@@ -1165,15 +1220,30 @@ pub async fn execute(
                     &analysis,
                     pre_fetched_memory.clone(),
                 );
-                let manifest = run_single_agent(
-                    unit,
-                    worktree_mgr.as_mut(),
-                    &agent_ctx,
-                    &tier_router,
-                    &iteration_config,
-                    make_observer(unit_id),
-                )
-                .await?;
+                let attempts = attempts_of(unit_id);
+                let manifest = if attempts > 1 {
+                    run_best_of(
+                        unit,
+                        attempts,
+                        &plan.verification_config,
+                        config,
+                        &agent_ctx,
+                        &tier_router,
+                        &iteration_config,
+                        make_observer(unit_id),
+                    )
+                    .await
+                } else {
+                    run_single_agent(
+                        unit,
+                        worktree_mgr.as_mut(),
+                        &agent_ctx,
+                        &tier_router,
+                        &iteration_config,
+                        make_observer(unit_id),
+                    )
+                    .await?
+                };
 
                 let failed = matches!(manifest.status, AgentStatus::Failed(_));
                 // Broadcast completion to bus so later tiers can see results
@@ -1312,13 +1382,19 @@ pub async fn execute(
                     observer.on_tier_dispatch(unit_id, unit.tier, backend.name());
                 }
 
+                // `best_of_N` makes its own worktrees, one per attempt.
+                let attempts = attempts_of(unit_id);
+                let checks = plan.verification_config.clone();
+                let excludes = config.excludes.clone();
+                let graph_db = config.graph_db();
+                let mcp_config = config.mcp_config.clone();
+                let context_files = context_files.clone();
+
                 // Provision worktree if enabled
                 let in_worktree = worktree_mgr.is_some();
-                let agent_root = if let Some(ref mut mgr) = worktree_mgr {
-                    let handle = mgr.provision(&unit.id)?;
-                    handle.path.clone()
-                } else {
-                    root.clone()
+                let agent_root = match worktree_mgr {
+                    Some(ref mut mgr) if attempts == 1 => mgr.provision(&unit.id)?.path,
+                    _ => root.clone(),
                 };
 
                 let permit =
@@ -1327,6 +1403,40 @@ pub async fn execute(
                     let _permit = permit;
 
                     invalidate_stale_sources(&mem, &unit, &root).await;
+
+                    if attempts > 1 {
+                        let backend_for =
+                            |candidate: &WorkUnit| resolve_backend_for_unit(&router, candidate);
+                        let outcome = best_of::run(
+                            &unit,
+                            attempts,
+                            &best_of::BestOf {
+                                repo: &root,
+                                git: &git_coord,
+                                config: &iteration_config,
+                                backend_for: &backend_for,
+                                observer: obs.as_ref(),
+                                memory: mem.as_ref(),
+                                read_namespaces: &ns,
+                                validation: val_pipeline.as_deref(),
+                                board: board_ref.as_deref(),
+                                repo_map: (*rm).as_ref(),
+                                impact_text: agent_impact.as_deref(),
+                                pre_fetched_memory: (*pfm).as_deref(),
+                                extra_tools: &swarm_extras,
+                                tool_policy: tool_policy.as_ref(),
+                                exposed_tools: exposed_tools.as_deref(),
+                                skill_catalog: skill_catalog.as_deref(),
+                                mcp_config: mcp_config.as_ref(),
+                                context_files: &context_files,
+                                checks: &checks,
+                                excludes: &excludes,
+                                graph_db: &graph_db,
+                            },
+                        )
+                        .await;
+                        return Ok(outcome);
+                    }
 
                     let write_gate = Arc::new(Mutex::new(WriteGatePipeline::new(
                         WriteMode::AutoAccept,
@@ -1856,6 +1966,10 @@ pub async fn execute(
                         silent.join("; ")
                     );
                     observer.on_phase_changed("loop made no progress");
+                    incomplete.extend(unconverged_loop(
+                        loop_config,
+                        &format!("no agent delivered anything for {silent_streak} attempts in a row"),
+                    ));
                     loop_terminated = true;
                     break;
                 }
@@ -1894,6 +2008,7 @@ pub async fn execute(
                     },
                     attempts: &attempts_text,
                     limits: &limits,
+                    start_commit: start_commit.as_deref(),
                 };
                 evaluate_loop_condition(&loop_config.until, current_iter_abs, &mut loop_ctx).await?
             };
@@ -1952,6 +2067,10 @@ pub async fn execute(
                         &loop_config.agent_ids,
                     );
                     claim_run_writes(run_claims.as_ref(), written);
+                    incomplete.extend(unconverged_loop(
+                        loop_config,
+                        "the judge called the disagreement irreconcilable",
+                    ));
                     loop_terminated = true;
                     break;
                 }
@@ -2018,6 +2137,12 @@ pub async fn execute(
                                 &loop_config.agent_ids,
                             );
                             claim_run_writes(run_claims.as_ref(), written);
+                            incomplete.extend(unconverged_loop(
+                                loop_config,
+                                &format!(
+                                    "the judge reported the same disagreement {repeat_streak} times running"
+                                ),
+                            ));
                             loop_terminated = true;
                             break;
                         }
@@ -2474,6 +2599,7 @@ pub async fn execute(
                     },
                     attempts: &attempts_text,
                     limits: &limits,
+                    start_commit: start_commit.as_deref(),
                 };
                 evaluate_loop_condition(&loop_config.until, final_iter_abs, &mut loop_ctx).await?
             };
@@ -2492,6 +2618,13 @@ pub async fn execute(
                             stability_target,
                             loop_config.agent_ids
                         );
+                        incomplete.extend(unconverged_loop(
+                            loop_config,
+                            &format!(
+                                "its last attempt (max_iterations {}) left it at {consecutive_pass} of the {stability_target} passes in a row it needs",
+                                loop_config.max_iterations
+                            ),
+                        ));
                     }
                 }
                 LoopConditionOutcome::Partial => {
@@ -2516,16 +2649,44 @@ pub async fn execute(
                         &loop_config.agent_ids,
                     );
                     claim_run_writes(run_claims.as_ref(), written);
+                    incomplete.extend(unconverged_loop(
+                        loop_config,
+                        "the judge called the disagreement irreconcilable",
+                    ));
                 }
+                // An Explore loop is never judged and always runs to its
+                // limit.
+                LoopConditionOutcome::Continue(_)
+                    if loop_config.consensus_mode
+                        == crate::swarm::plan::ConsensusMode::Explore => {}
                 LoopConditionOutcome::Continue(_) => {
                     tracing::warn!(
                         "Loop exhausted max_iterations ({}) without condition being met for agents {:?}",
                         loop_config.max_iterations,
                         loop_config.agent_ids
                     );
+                    // A judge the budget kept from running gave no verdict:
+                    // the budget is the reason then.
+                    if limits.stopped_by().is_none() {
+                        incomplete.extend(unconverged_loop(
+                            loop_config,
+                            &format!(
+                                "its `until` condition was still not met after its last attempt (max_iterations {})",
+                                loop_config.max_iterations
+                            ),
+                        ));
+                    }
                 }
             }
         }
+    }
+
+    // The tiers above saved the loops' first pass only. A later pass may have
+    // failed, or been asked something else than the first one.
+    if !effective_loop_configs.is_empty()
+        && let Err(e) = exec_state.save(&config.workspace_root, &plan_hash)
+    {
+        tracing::warn!("Failed to save execution state checkpoint: {}", e);
     }
 
     // 3c. Post-loop tier dispatch.
@@ -2578,15 +2739,30 @@ pub async fn execute(
                     &analysis,
                     pre_fetched_memory.clone(),
                 );
-                let manifest = run_single_agent(
-                    unit,
-                    worktree_mgr.as_mut(),
-                    &agent_ctx,
-                    &tier_router,
-                    &iteration_config,
-                    make_observer(unit_id),
-                )
-                .await?;
+                let attempts = attempts_of(unit_id);
+                let manifest = if attempts > 1 {
+                    run_best_of(
+                        unit,
+                        attempts,
+                        &plan.verification_config,
+                        config,
+                        &agent_ctx,
+                        &tier_router,
+                        &iteration_config,
+                        make_observer(unit_id),
+                    )
+                    .await
+                } else {
+                    run_single_agent(
+                        unit,
+                        worktree_mgr.as_mut(),
+                        &agent_ctx,
+                        &tier_router,
+                        &iteration_config,
+                        make_observer(unit_id),
+                    )
+                    .await?
+                };
 
                 let failed = matches!(manifest.status, AgentStatus::Failed(_));
                 if matches!(manifest.status, AgentStatus::Completed) {
@@ -2796,17 +2972,22 @@ pub async fn execute(
     )
     .await?;
 
+    if let Some(reason) = limits.stopped_by() {
+        incomplete.push(format!("the run was stopped by its budget: {reason}"));
+    }
     let success = all_manifests
         .iter()
         .all(|m| matches!(m.status, AgentStatus::Completed))
         && all_merges.iter().all(|m| m.success)
-        && verification_passed;
+        && verification_passed
+        && incomplete.is_empty();
 
     let result = SwarmResult {
         manifests: all_manifests,
         merge_results: all_merges,
         success,
         pre_swarm_sha,
+        incomplete,
     };
 
     record_swarm_outcomes(&memory_writer, &run_id, &result).await;
@@ -3114,6 +3295,9 @@ struct LoopConditionContext<'a> {
     attempts: &'a str,
     /// Run limits: a spent budget dispatches no judge.
     limits: &'a RunLimits,
+    /// The commit the run started at, for the diff in `{{ITER_EVIDENCE}}`.
+    /// `None` when the workspace has no repository or no commit.
+    start_commit: Option<&'a str>,
 }
 
 /// What the delivery gate needs to decide whether the panel is intact.
@@ -3332,6 +3516,8 @@ fn apply_iter_vars_with_evidence(
 ///
 /// `{{ATTEMPTS}}` is opt-in: it is never appended. It is replaced after the
 /// other placeholders, so a judge's reason that quotes one stays as written.
+/// The evidence is put in after that, for the same reason: its diff may be of
+/// a script full of placeholders.
 fn apply_iter_vars_full(
     unit: &WorkUnit,
     iter_abs: u32,
@@ -3362,11 +3548,10 @@ fn apply_iter_vars_full(
 
     let mut coordinator_instructions = unit
         .coordinator_instructions
-        .replace("{{ITER}}", &iter_str)
-        .replace("{{PREV_ITER}}", &prev_str)
-        .replace("{{ITER_EVIDENCE}}", evidence)
-        .replace(GATE_FEEDBACK_PLACEHOLDER, &feedback)
-        .replace(ATTEMPTS_PLACEHOLDER, attempts);
+        .split("{{ITER_EVIDENCE}}")
+        .map(sub)
+        .collect::<Vec<_>>()
+        .join(evidence);
 
     if let Some(gate) = gate
         && !author_placed_feedback
@@ -3779,12 +3964,12 @@ fn build_iter_evidence(
             let trimmed = summary.trim();
             if !trimmed.is_empty() {
                 out.push_str("  summary: ");
-                // Cap summary at 400 chars to keep the prompt bounded.
-                if trimmed.len() > 400 {
-                    out.push_str(&trimmed[..400]);
+                // Cap the summary at 400 bytes to keep the prompt bounded,
+                // never inside a character.
+                let shown = &trimmed[..trimmed.floor_char_boundary(400)];
+                out.push_str(shown);
+                if shown.len() < trimmed.len() {
                     out.push('…');
-                } else {
-                    out.push_str(trimmed);
                 }
                 out.push('\n');
             }
@@ -3927,7 +4112,6 @@ async fn run_agent_inner(
         (workspace_root.clone(), None)
     };
 
-    // Per-agent git worktrees need their own `.mcp.json` / `.cursor/mcp.json`.
     // Document mode and single-threaded repo runs share `workspace_root` with
     // the root synth done in `prepare_mcp_for_swarm` — re-writing here races
     // when `max_parallel > 1` without worktrees.
@@ -3935,43 +4119,7 @@ async fn run_agent_inner(
         && in_worktree
         && agent_root != base_mcp.worktree
     {
-        let mut synth = base_mcp.clone();
-        crate::mcp::ReachStore::copy_to_worktree(&synth.worktree, &agent_root)?;
-        synth.worktree = agent_root.clone();
-        match crate::mcp::synthesize_for_worktree(&synth) {
-            Ok(paths) if !paths.is_empty() => {
-                tracing::debug!(
-                    agent_id = %unit.id,
-                    files = paths.len(),
-                    "synthesized MCP config for agent worktree"
-                );
-            }
-            Ok(_) => {
-                // Zero files is legitimate intent (synthesis suppressed —
-                // e.g. Codex trust not granted with nothing else to
-                // write), but it must be visible: this agent runs without
-                // per-worktree gaviero MCP wiring.
-                tracing::warn!(
-                    agent_id = %unit.id,
-                    worktree = %agent_root.display(),
-                    "MCP config synthesis wrote no files for this worktree \
-                     (e.g. Codex trust not granted); agent runs without \
-                     per-worktree MCP configs"
-                );
-            }
-            Err(e) => {
-                // F2: an agent silently launched without its MCP configs
-                // violates the runtime-parity contract (no degraded
-                // modes). Fail this work unit with the remedy instead.
-                return Err(anyhow::anyhow!(
-                    "failed to synthesize MCP config for agent `{}` in worktree {}: {e} — \
-                     fix the worktree (permissions / conflicting configs) or disable MCP \
-                     for this run",
-                    unit.id,
-                    agent_root.display(),
-                ));
-            }
-        }
+        prepare_worktree_mcp(base_mcp, &unit.id, &agent_root)?;
     }
 
     let write_mode = if read_only {
@@ -4037,6 +4185,109 @@ async fn run_agent_inner(
     Ok(manifest)
 }
 
+/// Write the MCP configs into an agent's own git worktree: it needs its own
+/// `.mcp.json` / `.cursor/mcp.json`.
+pub(super) fn prepare_worktree_mcp(
+    base_mcp: &crate::mcp::McpConfigSynth,
+    agent_id: &str,
+    agent_root: &Path,
+) -> Result<()> {
+    let mut synth = base_mcp.clone();
+    crate::mcp::ReachStore::copy_to_worktree(&synth.worktree, agent_root)?;
+    synth.worktree = agent_root.to_path_buf();
+    match crate::mcp::synthesize_for_worktree(&synth) {
+        Ok(paths) if !paths.is_empty() => {
+            tracing::debug!(
+                agent_id = %agent_id,
+                files = paths.len(),
+                "synthesized MCP config for agent worktree"
+            );
+            Ok(())
+        }
+        Ok(_) => {
+            // Zero files is legitimate intent (synthesis suppressed —
+            // e.g. Codex trust not granted with nothing else to
+            // write), but it must be visible: this agent runs without
+            // per-worktree gaviero MCP wiring.
+            tracing::warn!(
+                agent_id = %agent_id,
+                worktree = %agent_root.display(),
+                "MCP config synthesis wrote no files for this worktree \
+                 (e.g. Codex trust not granted); agent runs without \
+                 per-worktree MCP configs"
+            );
+            Ok(())
+        }
+        // F2: an agent silently launched without its MCP configs
+        // violates the runtime-parity contract (no degraded
+        // modes). Fail this work unit with the remedy instead.
+        Err(e) => Err(anyhow::anyhow!(
+            "failed to synthesize MCP config for agent `{agent_id}` in worktree {}: {e} — \
+             fix the worktree (permissions / conflicting configs) or disable MCP \
+             for this run",
+            agent_root.display(),
+        )),
+    }
+}
+
+/// Run a unit as `best_of_N`: `attempts` runs in worktrees of their own, one
+/// of them kept on the unit's branch.
+#[allow(clippy::too_many_arguments)]
+async fn run_best_of(
+    unit: &WorkUnit,
+    attempts: u32,
+    checks: &super::plan::VerificationConfig,
+    config: &SwarmConfig,
+    ctx: &AgentRunContext<'_>,
+    tier_router: &TierRouter,
+    iteration_config: &crate::iteration::IterationConfig,
+    acp_observer: Box<dyn AcpObserver>,
+) -> AgentManifest {
+    ctx.swarm_observer
+        .on_agent_state_changed(&unit.id, &AgentStatus::Running, "starting");
+    if let Ok(backend) = resolve_backend_for_unit(tier_router, unit) {
+        ctx.swarm_observer
+            .on_tier_dispatch(&unit.id, unit.tier, backend.name());
+    }
+    let (manifest, notice) = best_of::run(
+        unit,
+        attempts,
+        &best_of::BestOf {
+            repo: ctx.workspace_root,
+            git: &ctx.git_coordinator,
+            config: iteration_config,
+            backend_for: &|candidate| resolve_backend_for_unit(tier_router, candidate),
+            observer: acp_observer.as_ref(),
+            memory: ctx.memory.as_ref(),
+            read_namespaces: ctx.read_namespaces,
+            validation: ctx.validation.as_deref(),
+            board: ctx.board.as_deref(),
+            repo_map: (*ctx.repo_map).as_ref(),
+            impact_text: ctx.impact_texts.get(&unit.id).map(String::as_str),
+            pre_fetched_memory: (*ctx.pre_fetched_memory).as_deref(),
+            extra_tools: ctx.swarm_extras,
+            tool_policy: ctx.tool_policy,
+            exposed_tools: ctx.exposed_tools,
+            skill_catalog: ctx.skill_catalog.as_deref(),
+            mcp_config: ctx.mcp_config.as_ref(),
+            context_files: ctx.context_files,
+            checks,
+            excludes: &config.excludes,
+            graph_db: &config.graph_db(),
+        },
+    )
+    .await;
+    if let Some(notice) = notice {
+        ctx.swarm_observer.on_unit_notice(&unit.id, &notice);
+    }
+    ctx.swarm_observer.on_agent_state_changed(
+        &unit.id,
+        &manifest.status,
+        manifest.summary.as_deref().unwrap_or(""),
+    );
+    manifest
+}
+
 fn resolve_backend_for_unit(
     router: &TierRouter,
     unit: &WorkUnit,
@@ -4068,6 +4319,7 @@ async fn run_post_execution_verification(
         excludes,
         graph_db,
         Some(modified_files.as_slice()),
+        None,
     )
     .await?;
     if !outcome.passed() {
@@ -4093,7 +4345,7 @@ fn collect_completed_modified_files(manifests: &[AgentManifest]) -> Vec<std::pat
 /// so a loop gate can tell the next iteration's agents *which* check
 /// blocked them.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum VerificationOutcome {
+pub(super) enum VerificationOutcome {
     Passed,
     /// The failing check and its bounded diagnostic output.
     Failed {
@@ -4108,15 +4360,19 @@ impl VerificationOutcome {
     }
 }
 
-async fn run_verification_checks(
+/// `cargo_target`: a target directory that is used for these checks only
+/// (`WorktreeManager::use_own_cargo_target`); `None` = the one cargo finds.
+pub(super) async fn run_verification_checks(
     config: &super::plan::VerificationConfig,
     workspace_root: &std::path::Path,
     excludes: &[String],
     graph_db: &std::path::Path,
     modified_files: Option<&[std::path::PathBuf]>,
+    cargo_target: Option<&std::path::Path>,
 ) -> Result<VerificationOutcome> {
+    let cargo = |args| run_verification_command(workspace_root, "cargo", args, cargo_target);
     if config.compile
-        && let Some(output) = run_verification_command(workspace_root, "cargo", &["check"]).await?
+        && let Some(output) = cargo(&["check"]).await?
     {
         return Ok(VerificationOutcome::Failed {
             check: "cargo check".into(),
@@ -4124,8 +4380,21 @@ async fn run_verification_checks(
         });
     }
 
+    // A directory of its own starts empty. Build into it first, so that the
+    // dependencies do not use up the time limit of the tests.
+    if (config.test || config.impact_tests)
+        && cargo_target.is_some()
+        && workspace_root.join("Cargo.toml").is_file()
+        && let Some(output) = cargo(&["test", "--no-run"]).await?
+    {
+        return Ok(VerificationOutcome::Failed {
+            check: "cargo test".into(),
+            output,
+        });
+    }
+
     if config.test
-        && let Some(output) = run_test_verification(workspace_root, &[], false).await?
+        && let Some(output) = run_test_verification(workspace_root, &[], false, cargo_target).await?
     {
         return Ok(VerificationOutcome::Failed {
             check: "cargo test".into(),
@@ -4135,9 +4404,9 @@ async fn run_verification_checks(
 
     if config.impact_tests {
         let failure = if let Some(files) = modified_files {
-            run_test_verification(workspace_root, files, true).await?
+            run_test_verification(workspace_root, files, true, cargo_target).await?
         } else {
-            run_conservative_impact_tests(workspace_root, excludes, graph_db).await?
+            run_conservative_impact_tests(workspace_root, excludes, graph_db, cargo_target).await?
         };
         if let Some(output) = failure {
             return Ok(VerificationOutcome::Failed {
@@ -4147,10 +4416,8 @@ async fn run_verification_checks(
         }
     }
 
-    let clippy_args = ["clippy", "--", "-D", "warnings"];
     if config.clippy
-        && let Some(output) =
-            run_verification_command(workspace_root, "cargo", &clippy_args).await?
+        && let Some(output) = cargo(&["clippy", "--", "-D", "warnings"]).await?
     {
         return Ok(VerificationOutcome::Failed {
             check: "cargo clippy -- -D warnings".into(),
@@ -4165,10 +4432,12 @@ async fn run_verification_command(
     workspace_root: &std::path::Path,
     program: &str,
     args: &[&str],
+    cargo_target: Option<&std::path::Path>,
 ) -> Result<Option<String>> {
     let output = tokio::process::Command::new(program)
         .args(args)
         .current_dir(workspace_root)
+        .envs(cargo_target.map(|dir| ("CARGO_TARGET_DIR", dir)))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .output()
@@ -4202,11 +4471,16 @@ async fn run_test_verification(
     workspace_root: &std::path::Path,
     modified_files: &[std::path::PathBuf],
     targeted: bool,
+    cargo_target: Option<&std::path::Path>,
 ) -> Result<Option<String>> {
     let report = super::verify::test_runner::run(
         &super::verify::test_runner::TestRunnerConfig {
             command: None,
             targeted,
+            extra_env: cargo_target
+                .map(|dir| ("CARGO_TARGET_DIR".into(), dir.to_string_lossy().into_owned()))
+                .into_iter()
+                .collect(),
             ..Default::default()
         },
         modified_files,
@@ -4246,6 +4520,7 @@ async fn run_conservative_impact_tests(
     workspace_root: &std::path::Path,
     excludes: &[String],
     graph_db: &std::path::Path,
+    cargo_target: Option<&std::path::Path>,
 ) -> Result<Option<String>> {
     match crate::repo_map::graph_builder::build_graph_at(workspace_root, graph_db, excludes) {
         Ok((store, _)) => {
@@ -4264,8 +4539,9 @@ async fn run_conservative_impact_tests(
                     .filter_map(|t| t.strip_suffix(".rs").map(|s| s.replace('/', "::")))
                     .collect();
                 for test_mod in &test_modules {
+                    let args = ["test", test_mod];
                     if let Some(output) =
-                        run_verification_command(workspace_root, "cargo", &["test", test_mod])
+                        run_verification_command(workspace_root, "cargo", &args, cargo_target)
                             .await?
                     {
                         return Ok(Some(output));
@@ -4279,7 +4555,7 @@ async fn run_conservative_impact_tests(
                 "impact_tests: graph build failed, falling back to full test: {}",
                 e
             );
-            run_verification_command(workspace_root, "cargo", &["test"]).await
+            run_verification_command(workspace_root, "cargo", &["test"], cargo_target).await
         }
     }
 }
@@ -5225,6 +5501,7 @@ mod tests {
             merge_results: vec![merge("a", true), merge("b", false)],
             success: false,
             pre_swarm_sha: String::new(),
+            incomplete: vec![],
         };
         let labels = swarm_outcome_labels("run9", &result);
         assert_eq!(labels.len(), 3);
@@ -5713,6 +5990,38 @@ mod tests {
     }
 
     #[test]
+    fn iter_evidence_cuts_a_long_summary_on_a_character_boundary() {
+        // Byte 400 is the second byte of `—` (bytes 399..402).
+        let summary = format!("{}—{}", "x".repeat(399), "q".repeat(200));
+        assert!(!summary.is_char_boundary(400));
+        let manifest = AgentManifest {
+            work_unit_id: "a".into(),
+            status: AgentStatus::Failed("boom".into()),
+            modified_files: vec![],
+            branch: None,
+            summary: Some(summary),
+            output: None,
+            cost_usd: 0.0,
+        };
+        let ev = build_iter_evidence(&[manifest], &["a".into()], 1);
+        assert!(ev.contains(&format!("summary: {}…\n", "x".repeat(399))), "{ev}");
+        assert!(!ev.contains("qq"), "{ev}");
+
+        // Exactly 400 bytes is shown whole.
+        let manifest = AgentManifest {
+            work_unit_id: "a".into(),
+            status: AgentStatus::Completed,
+            modified_files: vec![],
+            branch: None,
+            summary: Some("z".repeat(400)),
+            output: None,
+            cost_usd: 0.0,
+        };
+        let ev = build_iter_evidence(&[manifest], &["a".into()], 1);
+        assert!(ev.contains(&format!("summary: {}\n", "z".repeat(400))), "{ev}");
+    }
+
+    #[test]
     fn iter_evidence_empty_when_no_matching_manifests() {
         let ev = build_iter_evidence(&[], &["a".into()], 1);
         assert!(ev.contains("No completed worker manifests"));
@@ -5944,7 +6253,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (program, args) = shell("exit 0");
 
-        let result = run_verification_command(dir.path(), program, &args)
+        let result = run_verification_command(dir.path(), program, &args, None)
             .await
             .unwrap();
 
@@ -5958,7 +6267,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (program, args) = shell("echo compiler-diagnostic && exit 3");
 
-        let output = run_verification_command(dir.path(), program, &args)
+        let output = run_verification_command(dir.path(), program, &args, None)
             .await
             .unwrap()
             .expect("non-zero exit is a failing check");
@@ -5975,7 +6284,7 @@ mod tests {
         // ordinary failing gate that burned every remaining iteration.
         let dir = tempfile::tempdir().unwrap();
 
-        let err = run_verification_command(dir.path(), "definitely-not-a-real-binary-xyz", &[])
+        let err = run_verification_command(dir.path(), "definitely-not-a-real-binary-xyz", &[], None)
             .await
             .expect_err("an unspawnable verification command must be a hard error");
 
@@ -6918,6 +7227,7 @@ async fn evaluate_verify_condition(
                 &cfg.excludes,
                 &cfg.graph_db(),
                 None,
+                None,
             )
             .await
             .context("loop `until` verification checks could not be run")?;
@@ -7121,7 +7431,16 @@ async fn evaluate_agent_condition(
         .coordinator_instructions
         .contains("{{ITER_EVIDENCE}}")
     {
-        build_iter_evidence(ctx.all_manifests, ctx.loop_agent_ids, current_iter_abs)
+        let digest = build_iter_evidence(ctx.all_manifests, ctx.loop_agent_ids, current_iter_abs);
+        let diff = LoopDiff::collect(
+            ctx.all_manifests,
+            ctx.loop_agent_ids,
+            ctx.delivery.unit_map,
+            &ctx.config.workspace_root,
+            ctx.start_commit,
+        );
+        let diff = tokio::task::spawn_blocking(move || diff.render()).await;
+        digest + &diff.unwrap_or_else(|e| format!("\nThe diff of this loop is missing: {e}\n"))
     } else {
         String::new()
     };
@@ -7610,7 +7929,7 @@ fn parse_judge_verdict(text: &str) -> Option<JudgeVerdict> {
 /// returning a borrowed view when nothing was stripped and an owned `String`
 /// when at least one block was present. The sidecar is editor metadata, not
 /// part of the verdict the judge prompt asked for.
-fn strip_turn_annotations(text: &str) -> std::borrow::Cow<'_, str> {
+pub(super) fn strip_turn_annotations(text: &str) -> std::borrow::Cow<'_, str> {
     if !text.contains("<turn_annotations>") {
         return std::borrow::Cow::Borrowed(text);
     }
@@ -7767,7 +8086,7 @@ fn parse_judge_report(text: &str) -> JudgeReport {
 }
 
 /// No-op write gate observer for parallel agents (AutoAccept mode).
-struct NoopWriteGateObserver;
+pub(super) struct NoopWriteGateObserver;
 
 impl crate::observer::WriteGateObserver for NoopWriteGateObserver {
     fn on_proposal_created(&self, _proposal: &crate::types::WriteProposal) {}

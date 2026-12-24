@@ -1,5 +1,6 @@
 pub(crate) mod agent_commit;
 pub mod backend;
+pub(crate) mod best_of;
 pub mod board;
 pub mod bus;
 pub mod calibration;
@@ -7,6 +8,7 @@ pub mod context_bundle;
 pub mod coordinator;
 pub mod execution_state;
 pub mod live_run;
+pub(crate) mod iter_diff;
 pub(crate) mod loop_attempts;
 pub(crate) mod loop_gate;
 pub mod loop_resume;

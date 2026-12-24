@@ -105,6 +105,7 @@ gaviero-core/src/
 │  └─ observer.rs         McpToolCallObserver
 ├─ memory/                Multi-DB store, writer task, vector retrieval, eval
 ├─ swarm/                 Six-phase pipeline + backends
+│  ├─ best_of.rs          `strategy best_of_N`: N attempts in worktrees, checks, blind pick
 │  └─ backend/            AgentBackend + UnifiedStreamEvent
 │     ├─ claude_code.rs / codex.rs / cursor.rs / ollama.rs
 │     ├─ deepseek.rs      DeepseekBackend → tool_agent
@@ -112,7 +113,7 @@ gaviero-core/src/
 │     ├─ agy.rs           AgyBackend → AcpClientSession
 │     ├─ mock.rs / executor.rs / runner.rs / shared.rs
 │     └─ mod.rs           BackendConfig (incl. Deepseek)
-├─ iteration/             IterationEngine (retry, BestOfN, TDD)
+├─ iteration/             IterationEngine: one attempt (retry, escalation, TDD)
 └─ validation_gate/       TreeSitterGate + CargoCheckGate
 ```
 
