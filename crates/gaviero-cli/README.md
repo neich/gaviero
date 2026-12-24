@@ -79,7 +79,7 @@ gaviero-cli --script examples/scientific_research.gaviero \
 gaviero-cli --remember "Auth uses bcrypt" --remember-scope repo
 
 # Capture JSON results
-gaviero-cli --task "Refactor schema" --attempts 3 --format json > results.json 2> progress.log
+gaviero-cli --task "Refactor schema" --attempts 3 --max-parallel 2 --format json > results.json 2> progress.log
 ```
 
 ## Workspace state
@@ -179,10 +179,10 @@ No public library API. The `Cli` struct in `src/main.rs` is authoritative; this 
 | `--auto-accept` | — | Skip interactive review; apply through Write Gate in `AutoAccept` mode |
 | `--max-parallel` | `<n>` | Parallel-agent cap (default `1`) |
 | `--max-retries` | `<n>` | Inner validation-feedback retries (default `5`) |
-| `--attempts` | `<n>` | Independent attempts for best-of-N (default `1`) |
+| `--attempts` | `<n>` | Do each agent's task `<n>` times (at most 5), each time in its own git worktree, and keep the best result (default `1`). The same as [`strategy best_of_N`](../gaviero-dsl/README.md#several-attempts-one-kept-strategy-best_of_n) in a script; it needs a git repository with a commit and `--max-parallel` of at least 2 |
 | `--test-first` | — | Generate failing tests before the edit loop (TDD) |
 | `--no-iterate` | — | Single pass only (overrides `--max-retries`) |
-| `--resume` | — | Resume from `.gaviero/state/<plan-hash>.json` |
+| `--resume` | — | Resume from `.gaviero/state/<plan-hash>.json`. The checkpoint is found by the agents' names and descriptions, so it still applies after you edit a prompt or a model: finished agents keep their results, and a warning names the ones whose prompt, model, effort or tier changed since they ran |
 | `--wait-on-limit` | — | When a provider usage/rate limit stops agents, send each limited model a one-line test prompt every `--limit-check-minutes` and resume from the checkpoint once none still reports a limit (no cap; Ctrl+C stops) |
 | `--limit-check-minutes` | `<n>` | Minutes between those limit checks (default `15`, minimum `1`) |
 | `--fresh` | — | Ignore artefacts in a `loop` block's `OUT_DIR`; restart every loop at its script `iter_start` |
@@ -200,6 +200,15 @@ provider sessions only give up when their process *exits*, not when it goes quie
 `--run-timeout` is the outer cap for cost and latency. It is checked between
 agents, so the run stops cleanly and keeps every artefact written so far;
 re-running the same command resumes from them.
+
+### When a run counts as failed
+
+`gaviero-cli` exits with an error when an agent, a merge or the workflow's
+`verify` block failed, and also when every agent finished but the goal was not
+reached: a loop ended without passing (unless its script says `on_exhausted
+accept`), or a budget or `--run-timeout` stopped the run. Those two print an
+`INCOMPLETE: …` line that names the loop or the budget (`incomplete` in
+`--format json`). Files written so far stay, and the steps after a loop still run.
 
 ### Resuming a consensus loop
 
@@ -286,12 +295,12 @@ Reads `.gaviero/history/turns.ndjson` of the discovered workspace (else the run 
 
 | Flag | Argument | Purpose |
 |---|---|---|
-| `--history` | — | Summarize the newest turns: prompt, tool calls, MCP calls, memory call, token totals |
+| `--history` | — | Summarize the newest turns: prompt, the skills in it, tool calls, MCP calls, memory call, token totals |
 | `--history-last` | `<n>` | Newest N turns (default 20) |
 | `--history-conv` | `<conv_id>` | Only turns of one conversation |
 | `--history-turn` | `<turn_id>` | Dump every record of one turn (fails if the turn is absent) |
 | `--history-json` | — | Raw NDJSON of the selected records |
-| `--history-stats` | — | Per-provider aggregates: turns, tools, MCP, memory, ~estimated vs exact tokens |
+| `--history-stats` | — | Per-provider aggregates: turns, tools, MCP, memory, ~estimated vs exact tokens. Then one row per gaviero version (build, editor prompt, `GAVIERO.md`) and model: files kept, reverted and partly reverted in the turn reviews (the last decision counts, so an undo is a revert), and failed tool calls of those whose result was recorded. Turns from before these stamps share one row. The comparison is observational: tasks and days differ between rows |
 | `--history-path` | `<path>` | Override the log path |
 | `--mcp-register-user` | `[claude,codex]` | Register gaviero MCP in the user-scope vendor config |
 | `--mcp-unregister-user` | `[claude,codex]` | Remove that user-scope registration |

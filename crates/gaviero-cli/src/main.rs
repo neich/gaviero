@@ -874,7 +874,9 @@ impl SwarmObserver for CliSwarmObserver {
             .filter(|m| matches!(m.status, AgentStatus::Completed))
             .count();
         let n_fail = result.manifests.len() - n_ok;
-        if n_fail == 0 {
+        if n_fail == 0 && !result.incomplete.is_empty() {
+            eprintln!("[done] all {n_ok} agent(s) finished, but the run is incomplete");
+        } else if n_fail == 0 {
             eprintln!("[done] all {} agent(s) succeeded", n_ok);
         } else {
             eprintln!("[done] {}/{} failed", n_fail, result.manifests.len());
@@ -2845,6 +2847,10 @@ fn render_history_turn_summary(turn: &gaviero_core::history::TurnRecords) -> Str
     if let Some(harness) = &s.harness {
         let _ = writeln!(out, "  harness {}", harness.describe());
     }
+    if !s.skills.is_empty() {
+        let skills = gaviero_core::history::SkillUse::list(&s.skills);
+        let _ = writeln!(out, "  skills  {skills}");
+    }
     let _ = writeln!(
         out,
         "  prompt  {} B · ~{} tok · {}",
@@ -3024,6 +3030,106 @@ fn render_history_stats(
             exact_out,
         );
     }
+    out.push_str(&render_stats_by_harness(turns));
+    out
+}
+
+/// One row per gaviero version and model: what became of the files its turns
+/// changed, and how often its tool calls failed. Rows come in the order the
+/// versions were first used; turns from before the harness stamp share one.
+fn render_stats_by_harness(turns: &[gaviero_core::history::TurnRecords]) -> String {
+    use std::fmt::Write as _;
+
+    #[derive(Default)]
+    struct Row {
+        turns: usize,
+        kept: usize,
+        reverted: usize,
+        partly: usize,
+        results_known: usize,
+        errors: usize,
+    }
+    /// Build, editor prompt, GAVIERO.md, model.
+    type Version = [String; 4];
+
+    let mut rows: Vec<(Version, Row)> = Vec::new();
+    for turn in turns.iter().filter(|t| t.attributed) {
+        let s = &turn.summary;
+        let version = match &s.harness {
+            Some(stamp) => [
+                stamp.build.clone(),
+                stamp.editor_prompt.clone(),
+                stamp.instructions.clone().unwrap_or_else(|| "none".into()),
+                match (&s.model_resolved, &s.model) {
+                    (Some(resolved), _) => resolved.clone(),
+                    (None, Some(requested)) => format!("{requested} (as requested)"),
+                    (None, None) => "?".into(),
+                },
+            ],
+            None => ["(before stamps)", "—", "—", "(all models)"].map(String::from),
+        };
+        let index = match rows.iter().position(|(v, _)| *v == version) {
+            Some(index) => index,
+            None => {
+                rows.push((version, Row::default()));
+                rows.len() - 1
+            }
+        };
+        let row = &mut rows[index].1;
+        row.turns += 1;
+        row.kept += s.files_kept;
+        row.reverted += s.files_reverted;
+        row.partly += s.files_partly_reverted;
+        row.results_known += s.tool_results_known;
+        row.errors += s.tool_errors;
+    }
+    if rows.is_empty() {
+        return String::new();
+    }
+
+    let mut out = String::from("\nBy gaviero version and model\n");
+    let _ = writeln!(
+        out,
+        "{:<18} {:<13} {:<13} {:<34} {:>6} {:>6} {:>9} {:>7} {:>13} {:>7}",
+        "build",
+        "editor-prompt",
+        "GAVIERO.md",
+        "model",
+        "turns",
+        "kept",
+        "reverted",
+        "partly",
+        "tool-errors",
+        "rate"
+    );
+    for ([build, prompt, instructions, model], r) in &rows {
+        let rate = if r.results_known == 0 {
+            "—".to_string()
+        } else {
+            format!("{:.1}%", 100.0 * r.errors as f64 / r.results_known as f64)
+        };
+        let _ = writeln!(
+            out,
+            "{:<18} {:<13} {:<13} {:<34} {:>6} {:>6} {:>9} {:>7} {:>13} {:>7}",
+            build,
+            prompt,
+            instructions,
+            model,
+            r.turns,
+            r.kept,
+            r.reverted,
+            r.partly,
+            format!("{}/{}", r.errors, r.results_known),
+            rate,
+        );
+    }
+    out.push_str(
+        "kept / reverted / partly: files by the last decision in the turn's review. \
+         tool-errors: failed calls of those whose result was recorded.\n\
+         This comparison is observational: turns were not assigned to a version or a model \
+         at random, so the tasks and the days differ between rows. A difference is a \
+         question to look into, not a result.\n",
+    );
     out
 }
 
@@ -4145,6 +4251,9 @@ async fn main() -> Result<()> {
                     completed,
                     state.node_states.len()
                 );
+                if let Some(warning) = changed_inputs_warning(&state.changed_inputs(&plan), &plan) {
+                    eprintln!("{warning}");
+                }
                 Some(state)
             }
             Ok(None) => {
@@ -4271,14 +4380,55 @@ async fn main() -> Result<()> {
                         .join(", ")
                 );
             }
+            for reason in &result.incomplete {
+                println!("INCOMPLETE: {reason}");
+            }
         }
     }
 
     if result.success {
         Ok(())
-    } else {
+    } else if result.incomplete.is_empty() {
         anyhow::bail!("swarm execution reported failure")
+    } else {
+        anyhow::bail!(
+            "swarm execution reported failure: {}",
+            result.incomplete.join("; ")
+        )
     }
+}
+
+/// `--resume`: what to say when finished agents were asked something else, or
+/// ran on another model, than the script says now. Their results are reused;
+/// only a loop that has not passed runs its agents again.
+fn changed_inputs_warning(
+    agents: &[String],
+    plan: &gaviero_core::swarm::plan::CompiledPlan,
+) -> Option<String> {
+    if agents.is_empty() {
+        return None;
+    }
+    let in_loop = agents.iter().any(|id| {
+        let unit = id.split_once('@').map_or(id.as_str(), |(template, _)| template);
+        plan.loop_configs
+            .iter()
+            .any(|l| l.agent_ids.iter().any(|a| a == id || a == unit))
+    });
+    let mut text = format!(
+        "[resume] WARNING: the prompt or model of {} finished agent(s) changed since the \
+         checkpoint: {}\n\
+         [resume]          their earlier results are reused as they are; run without --resume \
+         to run every agent again",
+        agents.len(),
+        agents.join(", ")
+    );
+    if in_loop {
+        text.push_str(
+            "\n[resume]          agents of a loop that has not passed yet do run again, with \
+             the new prompt",
+        );
+    }
+    Some(text)
 }
 
 /// `--wait-on-limit`: the number of agents a provider usage/rate limit
@@ -4536,6 +4686,18 @@ mod tests {
         fs::create_dir_all(base.join(".gaviero")).unwrap();
         fs::write(base.join(".gaviero/settings.json"), settings_json).unwrap();
         base
+    }
+
+    #[test]
+    fn resume_warning_names_the_agents_and_the_way_out() {
+        let plan = gaviero_core::swarm::plan::CompiledPlan::from_work_units(vec![], None);
+        assert_eq!(changed_inputs_warning(&[], &plan), None);
+        let text = changed_inputs_warning(&["writer".into(), "judge".into()], &plan).unwrap();
+        assert!(!text.contains("loop"), "{text}");
+        assert!(text.contains("2 finished agent(s) changed"), "{text}");
+        assert!(text.contains("writer, judge"), "{text}");
+        assert!(text.contains("run without --resume"), "{text}");
+        assert!(text.lines().all(|l| l.starts_with("[resume]")), "{text}");
     }
 
     #[test]
@@ -4901,6 +5063,7 @@ mod tests {
                     model_resolved: None,
                     harness: None,
                     queue_item: None,
+                    skills: Vec::new(),
                 },
                 false,
             );
