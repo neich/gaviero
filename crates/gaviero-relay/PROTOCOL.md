@@ -69,7 +69,9 @@ This endpoint is opened by the host after a `dial`. The nonce is single-use, and
 2. Every stored notification with `id > since`, oldest first. Notifications are kept for 6 h (`--note-ttl-hours`), up to 200.
 3. New notifications as they arrive:
    `{"type":"notify","id":7,"ts":1760000000,"machine":"…","workspace_id":"…","conv":"…","kind":"agent_waiting"}`
-4. `{"type":"keepalive"}` every 25 s. Clients should treat 75 s of silence as a dead connection.
+4. `{"type":"keepalive"}` after 25 s without any other line. A phone can ask for a longer period with `&keepalive=<seconds>`; the relay honours 25–480 s (nginx drops a stream that is silent for 10 min). Each line wakes the phone's radio, so the Gaviero Remote app asks for 210 s, just under the shortest idle timeouts measured on mobile carriers (240–255 s). A relay that does not know the parameter ignores it and keeps sending every 25 s.
+
+A client should treat a line overdue by more than about 30 s as a dead connection, and reconnect with its last id. On a phone that check has to be an alarm: socket timeouts and thread sleeps stop while the CPU sleeps.
 
 `id`s are monotonic within one relay **epoch**: a random value chosen at every process start and sent in each `presence`. The phone persists `(epoch, last id)` and reconnects with `since=<id>&epoch=<epoch>`.
 - **A different epoch** means the relay restarted and ids began again at 1. The relay then ignores `since` and replays everything it has stored.

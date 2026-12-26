@@ -27,7 +27,8 @@ pub struct Config {
     /// Spliced session with no bytes either way (the protocol pings every
     /// 20 s, so this only fires on a dead peer).
     pub idle_timeout: Duration,
-    /// Control-channel pings and phone-stream keepalive lines.
+    /// Control-channel pings, and phone-stream keepalive lines for a phone
+    /// that does not ask for a longer period.
     pub keepalive: Duration,
     pub max_hello_bytes: usize,
     pub max_sessions_per_ip: usize,

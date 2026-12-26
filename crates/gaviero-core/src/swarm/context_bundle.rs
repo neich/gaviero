@@ -16,7 +16,8 @@ use std::path::Path;
 use crate::context_planner::types::MemoryCandidate;
 use crate::memory::{
     CONSTITUTION_ARCHIVE_HINT, ChatInjectionConfig, MemoryScope, MemoryStores, RetrievalConfig,
-    admit_auto_injection, admit_constitution, retrieve_ranked,
+    ScoredMemory, admit_auto_injection, admit_constitution, near_duplicates::outdated,
+    retrieval::embeddings_or_none, retrieve_ranked,
 };
 use crate::repo_map::store::ImpactSummary;
 
@@ -117,13 +118,20 @@ pub async fn build_bundle(
             )
             .await
             {
-                Ok(out) => out
-                    .items
-                    .iter()
-                    .filter(|m| admit_auto_injection(m) && admit_constitution(m, injection))
-                    .take(memory_limit)
-                    .map(MemoryCandidate::from_scored)
-                    .collect(),
+                Ok(out) => {
+                    let embeddings = embeddings_or_none(mem, &out.items).await;
+                    let records: Vec<&ScoredMemory> =
+                        out.items.iter().filter(|m| admit_auto_injection(m)).collect();
+                    let outdated = outdated(&records, &embeddings);
+                    records
+                        .into_iter()
+                        .filter(|m| {
+                            admit_constitution(m, injection) && !outdated.contains(&m.memory_key())
+                        })
+                        .take(memory_limit)
+                        .map(MemoryCandidate::from_scored)
+                        .collect()
+                }
                 Err(e) => {
                     tracing::warn!("swarm bundle retrieval failed: {e}");
                     Vec::new()

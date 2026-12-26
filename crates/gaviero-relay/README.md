@@ -451,7 +451,8 @@ If `/remote` reports that `remote.relay.secret` is empty, step 2 didn't take eff
 
 **The alert service:** when a relay machine is paired, Gaviero Remote starts a `specialUse` foreground service that:
 - holds `/v1/phone/stream` and posts alerts;
-- reconnects on network/VPN changes and restarts after a reboot.
+- reconnects on network/VPN changes and restarts after a reboot;
+- asks for a keepalive line every 210 s instead of the relay's 25 s, to save battery. A relay built before the `keepalive` parameter ignores that, so update the relay to get the saving.
 
 Tapping an alert opens that conversation.
 

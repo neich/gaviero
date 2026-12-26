@@ -15,10 +15,11 @@
 //!   backup path, and the Phase 2 sleeptime scheduler).
 //! - **Source-staleness helpers**: `check_staleness`, `mark_stale`.
 //! - **Scoped write**: `has_content_hash`, `store_scoped` — the
-//!   modern hot path with SHA-256 + semantic dedup.
+//!   modern hot path: exact duplicates are reinforced, near-duplicates
+//!   replaced by the newer text.
 //!
 //! Private helpers (`reinforce_memory`, `broader_scope_paths`,
-//!   `find_semantic_duplicate`, `lexical_overlap`) live here too;
+//!   `near_duplicates`, `lexical_overlap`) live here too;
 //!   `store_scoped` is their only caller.
 //!
 //! Unrelated reads (`recent_memories*`, `get_memory_kind`,
@@ -29,7 +30,7 @@
 use std::collections::HashSet;
 
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use super::{
     MemoryEntry, MemoryStore, SEMANTIC_DEDUP_THRESHOLD, StoreOptions, blob_to_embedding,
@@ -37,6 +38,7 @@ use super::{
 };
 use crate::memory::schema;
 use crate::memory::scope::{StoreResult, WriteMeta, WriteScope};
+use crate::memory::trust_defaults::{MemorySource, is_user_written};
 
 impl MemoryStore {
     // ── Legacy namespace writes ────────────────────────────────────
@@ -477,30 +479,37 @@ impl MemoryStore {
         Ok(ids.iter().any(|id| !except.contains(id)))
     }
 
-    /// Store a memory at a specific scope level with SHA-256 dedup.
+    /// Store a memory at a specific scope level. The newest text wins.
     ///
-    /// Dedup rules:
-    /// - Same content_hash at same scope_path → reinforce (bump access_count).
-    ///   A superseded row restated word for word is put back in play.
-    /// - Same content_hash at a broader scope → skip (already covered).
-    /// - Same content_hash at a narrower scope → insert (may carry local nuance).
+    /// - Same text at the same scope → reinforce (bump access_count) and
+    ///   date it today. A superseded row restated word for word is put back
+    ///   in play.
+    /// - Same text at a broader scope → skip (already covered).
+    /// - Nearly the same text at the same scope (same type and kind, word
+    ///   overlap ≥ 0.75, cosine ≥ 0.95) → insert, and mark the older rows
+    ///   superseded by it. Two exceptions: text that differs only in white
+    ///   space or a final full stop reinforces the old row, and a row the
+    ///   user wrote is never replaced by text from an agent.
+    /// - Nearly the same text at a broader scope → insert beside it, except
+    ///   in those two cases, where the broader row covers it.
     ///
-    /// Superseded rows never cover or semantically absorb a new write.
+    /// Superseded rows never cover or absorb a new write. At run scope
+    /// nothing is replaced.
     pub async fn store_scoped(
         &self,
         scope: &WriteScope,
         content: &str,
         meta: &WriteMeta,
     ) -> Result<StoreResult> {
-        self.store_scoped_inner(scope, content, meta, &[]).await
+        self.store_scoped_inner(scope, content, meta, WriteMode::Statement { ignore: &[] })
+            .await
     }
 
     /// [`Self::store_scoped`] for a fact that replaces the rows in
-    /// `ignore`: the semantic-duplicate checks and the broader-scope
-    /// coverage checks skip them, since a correction is nearly identical
-    /// to the text it corrects and would otherwise be absorbed by it (and
-    /// a row moved to a narrower scope would be "covered" by itself). An
-    /// exact match at the same scope still deduplicates.
+    /// `ignore`, which the caller retires itself: the near-duplicate and
+    /// the broader-scope checks skip them (a row moved to a narrower scope
+    /// would otherwise be "covered" by itself). An exact match at the same
+    /// scope still deduplicates.
     pub async fn store_scoped_replacing(
         &self,
         scope: &WriteScope,
@@ -508,7 +517,22 @@ impl MemoryStore {
         meta: &WriteMeta,
         ignore: &[i64],
     ) -> Result<StoreResult> {
-        self.store_scoped_inner(scope, content, meta, ignore).await
+        self.store_scoped_inner(scope, content, meta, WriteMode::Statement { ignore })
+            .await
+    }
+
+    /// Put a deleted memory back as it was. Only an exact duplicate absorbs
+    /// it, it replaces nothing, and it keeps its `created_at`, so a newer
+    /// near-duplicate still counts as the newer one.
+    pub(super) async fn store_scoped_restored(
+        &self,
+        scope: &WriteScope,
+        content: &str,
+        meta: &WriteMeta,
+        created_at: Option<&str>,
+    ) -> Result<StoreResult> {
+        self.store_scoped_inner(scope, content, meta, WriteMode::Restore { created_at })
+            .await
     }
 
     /// Active, agent-replaceable records a short ref names: rows whose
@@ -563,8 +587,12 @@ impl MemoryStore {
         scope: &WriteScope,
         content: &str,
         meta: &WriteMeta,
-        ignore: &[i64],
+        mode: WriteMode<'_>,
     ) -> Result<StoreResult> {
+        let (ignore, restored_from) = match mode {
+            WriteMode::Statement { ignore } => (ignore, None),
+            WriteMode::Restore { created_at } => (&[][..], Some(created_at)),
+        };
         let hash = schema::content_hash(content);
         let scope_level = scope.level_int();
         let scope_path = scope.to_path_string();
@@ -594,96 +622,94 @@ impl MemoryStore {
         let conn = self.conn.lock().await;
 
         let ancestor_paths = broader_scope_paths(scope);
+        // Near-duplicates the new text replaces.
+        let mut replaced: Vec<i64> = Vec::new();
 
         if !skip_dedup {
-            // Check for exact duplicate at same scope (and same kind). An
-            // active row wins over a superseded one.
-            let existing: Option<(i64, Option<i64>)> = conn
+            // Exact duplicate at the same scope (and same kind). An active
+            // row wins over a superseded one.
+            let existing: Option<i64> = conn
                 .prepare(
-                    "SELECT id, superseded_by FROM memories
+                    "SELECT id FROM memories
                      WHERE content_hash = ?1 AND scope_path = ?2 AND memory_kind = ?3
                      ORDER BY superseded_by IS NOT NULL
                      LIMIT 1",
                 )?
-                .query_row(rusqlite::params![hash, scope_path, kind_str], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })
-                .ok();
+                .query_row(rusqlite::params![hash, scope_path, kind_str], |row| row.get(0))
+                .optional()
+                .context("looking for an exact duplicate")?;
 
-            if let Some((id, superseded_by)) = existing {
-                // Restating a retired fact word for word brings it back
-                // (same SQL as `clear_supersede`).
-                if superseded_by.is_some() {
-                    conn.execute(
-                        "UPDATE memories SET superseded_by = NULL, updated_at = datetime('now')
-                          WHERE id = ?1",
-                        rusqlite::params![id],
-                    )
-                    .context("reinstating a superseded memory")?;
+            if existing.is_none() {
+                for (level, ancestor_path) in &ancestor_paths {
+                    let covered =
+                        matching_active_ids(&conn, &hash, *level, ancestor_path, Some(kind_str))?
+                            .iter()
+                            .any(|id| !ignore.contains(id));
+                    if covered {
+                        tracing::debug!(level, "scoped store: already covered at broader scope");
+                        return Ok(StoreResult::AlreadyCovered);
+                    }
                 }
-                // Reinforce: bump access count and timestamp
+            }
+
+            let by_user = is_user_written(meta.source_kind);
+            if restored_from.is_none() && scope_level != crate::memory::scope::SCOPE_RUN {
+                let skip: Vec<i64> = ignore.iter().copied().chain(existing).collect();
+                let near =
+                    near_duplicates(&conn, content, &embedding, scope_level, &scope_path, meta, &skip)?;
+                if !by_user && let Some(kept) = near.iter().find(|n| is_user_written(n.source)) {
+                    reinforce_memory(&conn, kept.id)?;
+                    tracing::info!(
+                        id = kept.id,
+                        scope_path,
+                        "scoped store: the user's own memory says nearly the same and stays"
+                    );
+                    return Ok(StoreResult::Deduplicated(kept.id));
+                }
+                if existing.is_none()
+                    && let Some(same) = near.iter().find(|n| same_text(content, &n.content))
+                {
+                    reinforce_memory(&conn, same.id)?;
+                    tracing::debug!(id = same.id, scope_path, "scoped store: same text at same scope");
+                    return Ok(StoreResult::Deduplicated(same.id));
+                }
+                replaced = near.iter().map(|n| n.id).collect();
+            }
+
+            if let Some(id) = existing {
+                // Said again word for word: back in play, and as new as this
+                // statement. A restored row brings no new statement.
+                conn.execute(
+                    "UPDATE memories
+                        SET superseded_by = NULL,
+                            created_at = CASE WHEN ?2 THEN created_at ELSE datetime('now') END
+                      WHERE id = ?1",
+                    rusqlite::params![id, restored_from.is_some()],
+                )
+                .context("renewing a restated memory")?;
                 reinforce_memory(&conn, id)?;
+                retire_replaced(&conn, &replaced, id)?;
                 tracing::debug!(id, "scoped store: deduplicated at same scope");
                 return Ok(StoreResult::Deduplicated(id));
             }
 
-            for (level, ancestor_path) in &ancestor_paths {
-                let covered =
-                    matching_active_ids(&conn, &hash, *level, ancestor_path, Some(kind_str))?
-                        .iter()
-                        .any(|id| !ignore.contains(id));
-                if covered {
-                    tracing::debug!(level, "scoped store: already covered at broader scope");
-                    return Ok(StoreResult::AlreadyCovered);
-                }
-            }
-        }
-
-        if !skip_dedup
-            && scope_level != crate::memory::scope::SCOPE_RUN
-            && let Some(id) = find_semantic_duplicate(
-                &conn,
-                content,
-                &embedding,
-                scope_level,
-                &scope_path,
-                meta.memory_type.as_str(),
-                SEMANTIC_DEDUP_THRESHOLD,
-                ignore,
-            )?
-        {
-            reinforce_memory(&conn, id)?;
-            tracing::debug!(
-                id,
-                scope_path,
-                threshold = SEMANTIC_DEDUP_THRESHOLD,
-                "scoped store: semantic duplicate at same scope"
-            );
-            return Ok(StoreResult::Deduplicated(id));
-        }
-
-        // Check for semantic coverage at any broader ancestor scope.
-        if !skip_dedup {
-            for (level, ancestor_path) in ancestor_paths {
-                if find_semantic_duplicate(
-                    &conn,
-                    content,
-                    &embedding,
-                    level,
-                    &ancestor_path,
-                    meta.memory_type.as_str(),
-                    SEMANTIC_DEDUP_THRESHOLD,
-                    ignore,
-                )?
-                .is_some()
-                {
-                    tracing::debug!(
-                        level,
-                        scope_path = %ancestor_path,
-                        threshold = SEMANTIC_DEDUP_THRESHOLD,
-                        "scoped store: semantically covered at broader scope"
-                    );
-                    return Ok(StoreResult::AlreadyCovered);
+            if restored_from.is_none() {
+                for (level, ancestor_path) in &ancestor_paths {
+                    let covered =
+                        near_duplicates(&conn, content, &embedding, *level, ancestor_path, meta, ignore)?
+                            .iter()
+                            .any(|n| {
+                                same_text(content, &n.content)
+                                    || (!by_user && is_user_written(n.source))
+                            });
+                    if covered {
+                        tracing::debug!(
+                            level,
+                            scope_path = %ancestor_path,
+                            "scoped store: covered by a near-duplicate at broader scope"
+                        );
+                        return Ok(StoreResult::AlreadyCovered);
+                    }
                 }
             }
         }
@@ -698,8 +724,9 @@ impl MemoryStore {
                 scope_level, scope_path, repo_id, module_path, run_id,
                 content_hash, memory_type, trust, tag,
                 importance, privacy, source, trust_score, memory_kind,
-                refs_json, source_turn
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'public', ?16, ?17, ?18, ?19, ?20)",
+                refs_json, source_turn, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'public', ?16, ?17, ?18, ?19, ?20,
+                      COALESCE(?21, datetime('now')))",
             rusqlite::params![
                 namespace,
                 key,
@@ -724,6 +751,7 @@ impl MemoryStore {
                 meta.kind.as_str(),
                 refs_json.as_deref(),
                 meta.source_turn.as_deref(),
+                restored_from.flatten(),
             ],
         )
         .context("inserting scoped memory")?;
@@ -753,9 +781,19 @@ impl MemoryStore {
         )
         .context("inserting into legacy vec_memories")?;
 
+        retire_replaced(&conn, &replaced, id)?;
         tracing::debug!(id, scope_path, "scoped store: inserted new memory");
         Ok(StoreResult::Inserted(id))
     }
+}
+
+/// Where the text given to `store_scoped_inner` comes from.
+enum WriteMode<'a> {
+    /// Said now: it replaces its near-duplicates, except the rows in
+    /// `ignore`.
+    Statement { ignore: &'a [i64] },
+    /// A deleted row coming back, with the time it was first written.
+    Restore { created_at: Option<&'a str> },
 }
 
 /// A stored memory a short ref names ([`MemoryStore::find_by_ref`]).
@@ -842,58 +880,82 @@ fn broader_scope_paths(scope: &WriteScope) -> Vec<(i32, String)> {
     }
 }
 
-fn find_semantic_duplicate(
+struct NearDuplicate {
+    id: i64,
+    content: String,
+    source: MemorySource,
+}
+
+/// Active rows at `(scope_level, scope_path)` of `meta`'s type and kind that
+/// say nearly the same as `content`, newest first, leaving out `skip`.
+fn near_duplicates(
     conn: &Connection,
     content: &str,
     embedding: &[f32],
     scope_level: i32,
     scope_path: &str,
-    memory_type: &str,
-    threshold: f32,
-    ignore: &[i64],
-) -> Result<Option<i64>> {
-    // C1: dedup never crosses kinds. Records dedup against records,
-    // Summaries against Summaries, History never enters this path.
-    // (Caller is responsible for routing — this filter is defense.)
+    meta: &WriteMeta,
+    skip: &[i64],
+) -> Result<Vec<NearDuplicate>> {
     let mut stmt = conn.prepare(
-        "SELECT id, content, embedding FROM memories
+        "SELECT id, content, source, embedding FROM memories
          WHERE scope_level = ?1
            AND scope_path = ?2
            AND memory_type = ?3
-           AND memory_kind != 'history'
+           AND memory_kind = ?4
            AND superseded_by IS NULL
            AND embedding IS NOT NULL
-         ORDER BY updated_at DESC
-         LIMIT 128",
+         ORDER BY created_at DESC, id DESC",
     )?;
-    let rows = stmt.query_map(
-        rusqlite::params![scope_level, scope_path, memory_type],
-        |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-            ))
-        },
-    )?;
-
-    for row in rows {
-        let (id, other_content, blob) = row?;
-        if ignore.contains(&id) {
+    let mut rows = stmt.query(rusqlite::params![
+        scope_level,
+        scope_path,
+        meta.memory_type.as_str(),
+        meta.kind.as_str()
+    ])?;
+    let mut near = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let other: String = row.get(1)?;
+        if skip.contains(&id) || lexical_overlap(content, &other) < 0.75 {
             continue;
         }
-        if lexical_overlap(content, &other_content) < 0.75 {
-            continue;
-        }
-        let Some(other) = blob_to_embedding(&blob) else {
-            continue;
-        };
-        if cosine_similarity(embedding, &other) >= threshold {
-            return Ok(Some(id));
+        let blob: Vec<u8> = row.get(3)?;
+        if blob_to_embedding(&blob)
+            .is_some_and(|e| cosine_similarity(embedding, &e) >= SEMANTIC_DEDUP_THRESHOLD)
+        {
+            near.push(NearDuplicate {
+                id,
+                content: other,
+                source: MemorySource::parse_str(
+                    row.get::<_, Option<String>>(2)?.as_deref().unwrap_or(""),
+                ),
+            });
         }
     }
+    Ok(near)
+}
 
-    Ok(None)
+/// Mark `replaced` as superseded by `new`.
+fn retire_replaced(conn: &Connection, replaced: &[i64], new: i64) -> Result<()> {
+    for &old in replaced {
+        conn.execute(
+            "UPDATE memories SET superseded_by = ?1, updated_at = datetime('now') WHERE id = ?2",
+            rusqlite::params![new, old],
+        )
+        .context("retiring a replaced memory")?;
+        tracing::info!(old, new, "scoped store: the newer text replaces a near-duplicate");
+    }
+    Ok(())
+}
+
+/// Whether two texts differ at most in white space and a final full stop.
+/// Other punctuation counts: `Alt+,` and `Alt+-` are different keys.
+fn same_text(a: &str, b: &str) -> bool {
+    fn words(s: &str) -> impl Iterator<Item = &str> {
+        s.trim_end().trim_end_matches('.').split_whitespace()
+    }
+    words(a).eq(words(b))
 }
 
 fn lexical_overlap(a: &str, b: &str) -> f32 {

@@ -579,6 +579,24 @@ impl MemoryStore {
             .context("clearing superseded_by")?;
         Ok(n)
     }
+
+    /// Put back in play every memory that `memory_id` replaced, except those
+    /// `except_turn` (a History tag) wrote itself. For a rollback, and for a
+    /// turn the user rejected: what the replacement hid is shown again.
+    pub async fn reinstate_replaced_by(
+        &self,
+        memory_id: i64,
+        except_turn: Option<&str>,
+    ) -> Result<usize> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "UPDATE memories SET superseded_by = NULL, updated_at = datetime('now')
+              WHERE superseded_by = ?1 AND id <> ?1
+                AND (?2 IS NULL OR source_turn IS NOT ?2)",
+            rusqlite::params![memory_id, except_turn],
+        )
+        .context("reinstating replaced memories")
+    }
 }
 
 /// A memory the consolidator is allowed to reference by id.

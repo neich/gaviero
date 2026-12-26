@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use super::{MemoryStore, days_since_iso, embedding_to_blob};
 use crate::memory::kind::MemoryKind;
@@ -201,8 +201,8 @@ impl MemoryStore {
     /// 1024-dim query vector would either be rejected by sqlite-vec or
     /// return a meaningless distance.
     ///
-    /// The scope's own columns (repo_id, module_path, run_id) are
-    /// conditions on the joined `memories` row. `CROSS JOIN` keeps the
+    /// The scope's own columns (repo_id, module_path, run_id) and "not
+    /// superseded" are conditions on the joined `memories` row. `CROSS JOIN` keeps the
     /// vector table as the outer loop, so the KNN picks the nearest `k`
     /// at the level first and the conditions then filter them — the
     /// same rows the former per-id post-filter kept. Row errors are
@@ -244,7 +244,7 @@ impl MemoryStore {
              FROM vec_memories_scoped v
              CROSS JOIN memories m ON m.id = v.memory_id
              WHERE v.embedding MATCH ?1 AND k = ?2 AND v.scope_level = ?3
-               AND m.model_id = ?4{scope_sql}"
+               AND m.model_id = ?4 AND m.superseded_by IS NULL{scope_sql}"
         );
         let mut stmt = conn.prepare(&sql).context("preparing scoped KNN")?;
         let rows = stmt.query_map(params.as_slice(), |row| {
@@ -255,6 +255,27 @@ impl MemoryStore {
             let (id, distance) = row.context("reading scoped KNN row")?;
             // Convert L2 distance to cosine similarity
             out.push((id, (1.0 - distance * distance / 2.0).max(0.0)));
+        }
+        Ok(out)
+    }
+
+    /// Embeddings of `ids` made by the active embedder, by id. Ids without
+    /// one are left out.
+    pub async fn embeddings_of(&self, ids: &[i64]) -> Result<Vec<(i64, Vec<f32>)>> {
+        let conn = self.conn.lock().await;
+        let mut stmt = conn.prepare(
+            "SELECT embedding FROM memories
+              WHERE id = ?1 AND model_id = ?2 AND embedding IS NOT NULL",
+        )?;
+        let mut out = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let blob: Option<Vec<u8>> = stmt
+                .query_row(rusqlite::params![id, self.embedder.name()], |r| r.get(0))
+                .optional()
+                .context("reading a memory's embedding")?;
+            if let Some(e) = blob.as_deref().and_then(super::blob_to_embedding) {
+                out.push((id, e));
+            }
         }
         Ok(out)
     }
@@ -272,10 +293,8 @@ impl MemoryStore {
         // B5: exclude superseded rows from retrieval. SUPERSEDE soft-
         // deletes by setting `superseded_by`; the row stays in storage
         // for audit (and for retrieval-by-id paths), but it must not
-        // surface through scoped search. The vector search
-        // upstream may still match a superseded row (sqlite-vec carries
-        // no `superseded_by` column); filtering here drops it before
-        // scoring so the upstream cost is the only price paid.
+        // surface through scoped search. The vector search leaves them
+        // out already; this covers the other callers.
         let result = conn
             .prepare(
                 "SELECT id, content, content_hash, scope_level, scope_path,

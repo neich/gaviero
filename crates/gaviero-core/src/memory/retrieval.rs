@@ -27,6 +27,7 @@ use anyhow::Result;
 use super::scope::{
     MemoryScope, MemoryType, SCOPE_GLOBAL, SCOPE_MODULE, SCOPE_REPO, SCOPE_WORKSPACE,
 };
+use super::near_duplicates::outdated;
 use super::scoring::{MemoryKey, ScoredMemory, SearchConfig};
 use super::stores::MemoryStores;
 use super::trust_defaults::MemorySource;
@@ -529,7 +530,8 @@ pub async fn retrieve_for_chat_with_reranker(
         mut pool,
     } = out;
 
-    let (block, items, tokens_used) = apply_chat_filters(ranked, &mut pool, config);
+    let embeddings = embeddings_or_none(stores, &ranked).await;
+    let (block, items, tokens_used) = apply_chat_filters(ranked, &embeddings, &mut pool, config);
 
     Ok(Some(ChatInjection {
         items,
@@ -540,6 +542,19 @@ pub async fn retrieve_for_chat_with_reranker(
     }))
 }
 
+/// Embeddings for [`outdated`]. When they cannot be read the rule is skipped:
+/// an outdated memory in the prompt is better than none at all.
+pub(crate) async fn embeddings_or_none(
+    stores: &Arc<MemoryStores>,
+    rows: &[ScoredMemory],
+) -> HashMap<MemoryKey, Vec<f32>> {
+    stores.embeddings_for(rows).await.unwrap_or_else(|e| {
+        tracing::warn!(target: "memory_retrieval", error = %format!("{e:#}"),
+            "embeddings not read; outdated near-duplicates are not dropped");
+        HashMap::new()
+    })
+}
+
 /// Chat-side filtering (kind, scope mix, similarity and rerank floors,
 /// constitution), then `max_items` and the token budget. Marks every
 /// excluded entry in `pool` so the S4 manifest matches what the caller
@@ -547,12 +562,18 @@ pub async fn retrieve_for_chat_with_reranker(
 /// several stores. Returns the block, the emitted items and the tokens used.
 fn apply_chat_filters(
     ranked: Vec<ScoredMemory>,
+    embeddings: &HashMap<MemoryKey, Vec<f32>>,
     pool: &mut [CandidatePoolEntry],
     config: &ChatInjectionConfig,
 ) -> (String, Vec<ScoredMemory>, usize) {
     // Chat-side filtering: scope mix, min-similarity floor, reranker floor.
     let mut kept: Vec<ScoredMemory> = Vec::with_capacity(ranked.len());
     let mut filter_reasons: HashMap<MemoryKey, &'static str> = HashMap::new();
+    let in_scope: Vec<&ScoredMemory> = ranked
+        .iter()
+        .filter(|m| admit_auto_injection(m) && config.scopes.admits(m.scope_level))
+        .collect();
+    let outdated = outdated(&in_scope, embeddings);
     for m in ranked {
         if !admit_auto_injection(&m) {
             filter_reasons.insert(m.memory_key(), "kind_filter");
@@ -572,6 +593,10 @@ fn apply_chat_filters(
         }
         if !admit_constitution(&m, config) {
             filter_reasons.insert(m.memory_key(), "constitution_filter");
+            continue;
+        }
+        if outdated.contains(&m.memory_key()) {
+            filter_reasons.insert(m.memory_key(), "outdated_by_newer");
             continue;
         }
         kept.push(m);
@@ -822,7 +847,7 @@ mod tests {
         let mut cfg = ChatInjectionConfig::default();
         cfg.scopes.global = true;
         let mut pool: Vec<_> = ranked.iter().map(pool_entry).collect();
-        let (_, items, _) = apply_chat_filters(ranked.clone(), &mut pool, &cfg);
+        let (_, items, _) = apply_chat_filters(ranked.clone(), &HashMap::new(), &mut pool, &cfg);
         assert_eq!(items.len(), 2);
         assert!(pool.iter().all(|e| e.selected && e.exclusion_reason.is_none()));
 
@@ -830,7 +855,7 @@ mod tests {
         let cfg = ChatInjectionConfig::default();
         assert!(!cfg.scopes.global);
         let mut pool: Vec<_> = ranked.iter().map(pool_entry).collect();
-        let (_, items, _) = apply_chat_filters(ranked, &mut pool, &cfg);
+        let (_, items, _) = apply_chat_filters(ranked, &HashMap::new(), &mut pool, &cfg);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].scope_level, SCOPE_WORKSPACE);
         assert!(!pool[0].selected);
@@ -910,7 +935,8 @@ mod tests {
             .store_scoped(
                 &scope,
                 "extracted factual about hashing",
-                &WriteMeta::for_source(MemorySource::LlmExtracted).with_type(MemoryType::Factual),
+                // Not the user row's type: the test embedder makes them near-duplicates.
+                &WriteMeta::for_source(MemorySource::LlmExtracted).with_type(MemoryType::Procedural),
             )
             .await
             .unwrap();
@@ -1019,23 +1045,60 @@ mod tests {
         let scope = WriteScope::Repo {
             repo_id: hash_path(root),
         };
-        for text in [
-            "alpha: the parser decision keeps spans",
-            "bravo: the parser decision drops trivia",
-            "charlie: the parser decision about colours",
+        // One type each: the test embedder makes these texts near-duplicates,
+        // and the newest of one type would push the others out.
+        for (text, memory_type) in [
+            ("alpha: the parser decision keeps spans", MemoryType::Decision),
+            ("bravo: the parser decision drops trivia", MemoryType::Convention),
+            ("charlie: the parser decision about colours", MemoryType::Invariant),
         ] {
             services
                 .stores
                 .store_scoped(
                     &scope,
                     text,
-                    &WriteMeta::for_source(MemorySource::LlmAnnotated)
-                        .with_type(MemoryType::Decision),
+                    &WriteMeta::for_source(MemorySource::LlmAnnotated).with_type(memory_type),
                 )
                 .await
                 .unwrap();
         }
         services.stores.clone()
+    }
+
+    /// Two statements about one thing, both stored: only the newer one is
+    /// injected, and the manifest says why the other is not.
+    #[tokio::test]
+    async fn an_outdated_near_duplicate_is_not_injected() {
+        use crate::memory::{MemoryServices, WriteMeta, WriteScope, hash_path};
+        let services = MemoryServices::for_tests_in_memory().unwrap();
+        let root = std::path::Path::new("/tmp/ws-outdated");
+        let repo = WriteScope::Repo {
+            repo_id: hash_path(root),
+        };
+        let meta = WriteMeta::for_source(MemorySource::LlmAnnotated).with_type(MemoryType::Decision);
+        for (scope, text) in [
+            (&repo, "the reranker stays off, it is too slow on this machine"),
+            (&WriteScope::Workspace, "reranker enabled by default since the small model"),
+        ] {
+            services.stores.store_scoped(scope, text, &meta).await.unwrap();
+        }
+        let memory_scope = crate::memory::MemoryScope::from_context(root, Some(root), None, None);
+        let cfg = ChatInjectionConfig {
+            min_similarity: 0.0,
+            ..ChatInjectionConfig::default()
+        };
+        let injection = retrieve_for_chat(&services.stores, &memory_scope, "reranker", &cfg)
+            .await
+            .unwrap()
+            .expect("enabled retrieval returns Some");
+        let injected: Vec<&str> = injection.items.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(injected, ["reranker enabled by default since the small model"]);
+        let reasons: Vec<&str> = injection
+            .pool
+            .iter()
+            .filter_map(|e| e.exclusion_reason.as_deref())
+            .collect();
+        assert_eq!(reasons, ["outdated_by_newer"]);
     }
 
     #[tokio::test]

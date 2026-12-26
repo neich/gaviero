@@ -11,7 +11,8 @@ use anyhow::Result;
 use tempfile::TempDir;
 
 use gaviero_core::memory::{
-    Embedder, MemorySource, MemoryStore, MemoryStores, StoreResult, WriteMeta, WriteScope,
+    DeletedBy, Embedder, MemoryKind, MemorySource, MemoryStore, MemoryStores, StoreResult, WriteMeta,
+    WriteScope,
 };
 use gaviero_core::workspace::Workspace;
 
@@ -145,38 +146,170 @@ async fn restating_a_retired_fact_brings_it_back() {
     assert_eq!(superseded_by(&store, old), None, "the restated fact is back in play");
 }
 
-#[tokio::test]
-async fn near_identical_correction_is_inserted_when_it_replaces() {
-    let dir = TempDir::new().unwrap();
-    let store = MemoryStore::open(
+/// A store where every text has the same vector: only words, type, kind,
+/// scope and author keep memories apart.
+fn same_vector_store(dir: &TempDir) -> MemoryStore {
+    MemoryStore::open(
         &dir.path().join("m.db"),
         Arc::new(FixedEmbedder) as Arc<dyn Embedder>,
     )
-    .unwrap();
+    .unwrap()
+}
+
+const TREE: &str = "the parser keeps token spans for every node in the tree";
+const FOREST: &str = "the parser keeps token spans for every node in the forest";
+
+#[tokio::test]
+async fn a_near_identical_correction_replaces_the_old_text() {
+    let dir = TempDir::new().unwrap();
+    let store = same_vector_store(&dir);
     let scope = WriteScope::Workspace;
-    let old = inserted(
+    let old = inserted(store.store_scoped(&scope, TREE, &annotated()).await.unwrap());
+
+    let new = inserted(store.store_scoped(&scope, FOREST, &annotated()).await.unwrap());
+    assert_eq!(superseded_by(&store, old), Some(new));
+    assert_eq!(superseded_by(&store, new), None);
+
+    // Rows the caller replaces itself are left to it.
+    let third = "the parser keeps token spans for every node in the wood";
+    let third = inserted(
         store
-            .store_scoped(
-                &scope,
-                "the parser keeps token spans for every node in the tree",
-                &annotated(),
-            )
+            .store_scoped_replacing(&scope, third, &annotated(), &[new])
             .await
             .unwrap(),
     );
-    let correction = "the parser keeps token spans for every node in the forest";
+    assert_ne!(third, new);
+    assert_eq!(superseded_by(&store, new), None);
+}
 
-    let plain = store.store_scoped(&scope, correction, &annotated()).await.unwrap();
-    assert!(
-        matches!(plain, StoreResult::Deduplicated(id) if id == old),
-        "without the ignore list the correction is absorbed: {plain:?}"
-    );
+#[tokio::test]
+async fn another_full_stop_or_line_break_is_the_same_text() {
+    let dir = TempDir::new().unwrap();
+    let store = same_vector_store(&dir);
+    let scope = WriteScope::Workspace;
+    let old = inserted(store.store_scoped(&scope, TREE, &annotated()).await.unwrap());
+    let same = format!("{}.\n", TREE.replace(" for ", "\n for "));
+    let res = store.store_scoped(&scope, &same, &annotated()).await.unwrap();
+    assert!(matches!(res, StoreResult::Deduplicated(id) if id == old), "{res:?}");
 
-    let replacing = store
-        .store_scoped_replacing(&scope, correction, &annotated(), &[old])
+    // One changed key is another text, although its words are the same.
+    let keys = ["the panel opens with Alt+, from any tab", "the panel opens with Alt+- from any tab"];
+    let comma = inserted(store.store_scoped(&scope, keys[0], &annotated()).await.unwrap());
+    let minus = inserted(store.store_scoped(&scope, keys[1], &annotated()).await.unwrap());
+    assert_eq!(superseded_by(&store, comma), Some(minus));
+}
+
+#[tokio::test]
+async fn an_agent_never_replaces_a_user_memory_but_the_user_replaces_both() {
+    let dir = TempDir::new().unwrap();
+    let store = same_vector_store(&dir);
+    let scope = WriteScope::Workspace;
+    let user = WriteMeta::user_remember();
+    let old = inserted(store.store_scoped(&scope, TREE, &user).await.unwrap());
+
+    let res = store.store_scoped(&scope, FOREST, &annotated()).await.unwrap();
+    assert!(matches!(res, StoreResult::Deduplicated(id) if id == old), "{res:?}");
+    assert_eq!(superseded_by(&store, old), None);
+
+    let new = inserted(store.store_scoped(&scope, FOREST, &user).await.unwrap());
+    assert_eq!(superseded_by(&store, old), Some(new));
+
+    let agent_gotcha = annotated().with_type(MemoryType::Gotcha);
+    let gotcha = inserted(store.store_scoped(&scope, TREE_GOTCHA, &agent_gotcha).await.unwrap());
+    let fixed = TREE_GOTCHA.replace("panics", "stops");
+    let by_user = user.clone().with_type(MemoryType::Gotcha);
+    let fixed = inserted(store.store_scoped(&scope, &fixed, &by_user).await.unwrap());
+    assert_eq!(superseded_by(&store, gotcha), Some(fixed));
+}
+
+const TREE_GOTCHA: &str = "the parser panics when a node in the tree has no token span";
+
+#[tokio::test]
+async fn type_kind_and_scope_keep_near_duplicates_apart() {
+    let dir = TempDir::new().unwrap();
+    let store = same_vector_store(&dir);
+    let repo = WriteScope::Repo {
+        repo_id: "r".into(),
+    };
+    let module = WriteScope::Module {
+        repo_id: "r".into(),
+        module_path: "parser".into(),
+    };
+    let decision = annotated().with_type(MemoryType::Decision);
+    let old = inserted(store.store_scoped(&repo, TREE, &decision).await.unwrap());
+
+    let gotcha = annotated().with_type(MemoryType::Gotcha);
+    inserted(store.store_scoped(&repo, FOREST, &gotcha).await.unwrap());
+    let summary = decision.clone().with_kind(MemoryKind::Summary);
+    let grove = TREE.replace("tree", "grove");
+    inserted(store.store_scoped(&repo, &grove, &summary).await.unwrap());
+    // A different text in a narrower scope is kept, and hides nothing.
+    let wood = TREE.replace("tree", "wood");
+    let narrow = inserted(store.store_scoped(&module, &wood, &decision).await.unwrap());
+    assert_eq!(superseded_by(&store, old), None);
+    assert_eq!(superseded_by(&store, narrow), None);
+
+    // The user's word at the broader scope covers what an agent says below it.
+    let user = WriteMeta::user_remember().with_type(MemoryType::Convention);
+    let said = "keep token spans for every node in the graph";
+    inserted(store.store_scoped(&repo, said, &user).await.unwrap());
+    let agent = annotated().with_type(MemoryType::Convention);
+    let below = said.replace("graph", "table");
+    let res = store.store_scoped(&module, &below, &agent).await.unwrap();
+    assert!(matches!(res, StoreResult::AlreadyCovered), "{res:?}");
+}
+
+#[tokio::test]
+async fn restating_a_replaced_text_makes_it_the_newest_again() {
+    let dir = TempDir::new().unwrap();
+    let store = same_vector_store(&dir);
+    let scope = WriteScope::Workspace;
+    let old = inserted(store.store_scoped(&scope, TREE, &annotated()).await.unwrap());
+    let new = inserted(store.store_scoped(&scope, FOREST, &annotated()).await.unwrap());
+    for id in [old, new] {
+        set_created_at(&store, id, "2026-01-02 03:04:05");
+    }
+
+    let res = store.store_scoped(&scope, TREE, &annotated()).await.unwrap();
+    assert!(matches!(res, StoreResult::Deduplicated(id) if id == old), "{res:?}");
+    assert_eq!(superseded_by(&store, old), None);
+    assert_eq!(superseded_by(&store, new), Some(old));
+    let shown = store.search_at_level(&ScopeFilter::Workspace, TREE, 10).await.unwrap();
+    assert_eq!(shown.len(), 1);
+    assert!(shown[0].created_at.as_str() > "2026-01-02 03:04:05", "{}", shown[0].created_at);
+}
+
+/// `superseded_by` is a foreign key: deleting the newer memory must work, and
+/// must not bring the outdated one back.
+#[tokio::test]
+async fn deleting_a_replacement_keeps_the_old_text_retired() {
+    let dir = TempDir::new().unwrap();
+    let store = same_vector_store(&dir);
+    let scope = WriteScope::Workspace;
+    let old = inserted(store.store_scoped(&scope, TREE, &annotated()).await.unwrap());
+    let new = inserted(store.store_scoped(&scope, FOREST, &annotated()).await.unwrap());
+
+    let audit = store
+        .soft_delete_memory(new, DeletedBy::UserCommand, None, None)
         .await
+        .expect("a replacement can be deleted");
+    assert!(store.search_at_level(&ScopeFilter::Workspace, TREE, 10).await.unwrap().is_empty());
+
+    // Undoing the deletion brings back the replacement only.
+    store.restore_deletion(audit).await.unwrap();
+    let shown = store.search_at_level(&ScopeFilter::Workspace, TREE, 10).await.unwrap();
+    assert_eq!(shown.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(), [FOREST]);
+
+    // The retired row can be deleted too.
+    store.soft_delete_memory(old, DeletedBy::UserCommand, None, None).await.unwrap();
+}
+
+fn set_created_at(store: &MemoryStore, id: i64, at: &str) {
+    let db: PathBuf = store.db_path().expect("file-backed store").to_path_buf();
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute("UPDATE memories SET created_at = ?1 WHERE id = ?2", rusqlite::params![at, id])
         .unwrap();
-    assert!(matches!(replacing, StoreResult::Inserted(id) if id != old), "{replacing:?}");
 }
 
 // ── Step 3.4: the writer retires replaced memories ──────────────────
@@ -279,6 +412,8 @@ fn id_of(store: &MemoryStore, text: &str) -> i64 {
 
 const OLD: &str = "integration tests run with the release profile";
 const NEW: &str = "integration tests run with the dev profile since the switch";
+/// Close enough to `NEW` to be replaced by it.
+const NEARLY_NEW: &str = "integration tests run with the release profile since the switch";
 
 #[tokio::test]
 async fn flag_with_ref_retires_the_old_memory() {
@@ -403,6 +538,31 @@ async fn rollback_restores_and_removes_the_replacement() {
         store.get_memory_row(new).await.unwrap().is_none(),
         "the replacement is removed"
     );
+}
+
+/// A flag that names one old memory also replaces a near-duplicate it did not
+/// name; the rollback brings both back.
+#[tokio::test]
+async fn rollback_restores_what_the_write_replaced_by_itself() {
+    let p = project();
+    let repo = WriteScope::Repo {
+        repo_id: p.repo_id.clone(),
+    };
+    let decision = annotated().with_type(MemoryType::Decision);
+    let named = store_at(&p, &repo, OTHER_OLD, &decision).await;
+    let unnamed = store_at(&p, &repo, NEARLY_NEW, &decision).await;
+
+    turn(&p.writer, "turn-1", &p.repo_id, flag_json("repo", NEW, &[&short_ref(OTHER_OLD)])).await;
+    let store = p.stores.workspace();
+    let new = id_of(store, NEW);
+    assert_eq!(superseded_by(store, named), Some(new));
+    assert_eq!(superseded_by(store, unnamed), Some(new));
+
+    let outcome = p.writer.consolidation_rollback("replace-turn-1").await.unwrap();
+    assert!(outcome.failed.is_empty(), "{outcome:?}");
+    assert_eq!(superseded_by(store, named), None);
+    assert_eq!(superseded_by(store, unnamed), None);
+    assert!(store.get_memory_row(new).await.unwrap().is_none());
 }
 
 #[tokio::test]

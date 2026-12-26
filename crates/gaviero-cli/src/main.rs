@@ -1819,21 +1819,80 @@ async fn run_sleeptime_cli(ws: &state::Discovered, dry_run: bool) -> Result<()> 
     let mut near_dup_merged = 0usize;
     let mut history_leaks_removed = 0usize;
     let mut manifests_pruned = 0usize;
+    let mut summaries_pruned = 0usize;
     let mut last_run_id = String::new();
     for store in &targets {
-        let report = gaviero_core::memory::run_sleeptime(store, &cfg, None).await?;
+        let merges = MergeLog::default();
+        let report = gaviero_core::memory::run_sleeptime(store, &cfg, Some(&merges)).await?;
+        if dry_run {
+            // Nothing is deleted yet, so both rows can still be read.
+            for (keep, drop, cosine) in merges.pairs() {
+                let rows = (store.get_memory_row(keep).await?, store.get_memory_row(drop).await?);
+                if let (Some(keep), Some(drop)) = rows {
+                    println!("{}", merge_preview(&keep, &drop, cosine));
+                }
+            }
+        }
         last_run_id = report.run_id;
         near_dup_merged += report.near_dup_merged;
         history_leaks_removed += report.history_leaks_removed;
         manifests_pruned += report.manifests_pruned;
+        summaries_pruned += report.summaries_pruned;
     }
     println!("─── Sleeptime report ────────────────────────────────");
     println!("run_id          : {last_run_id}");
     println!("dry_run         : {dry_run}");
     println!("near_dup_merged : {near_dup_merged}");
     println!("history_leaks   : {history_leaks_removed}");
+    println!("summaries_pruned: {summaries_pruned}");
     println!("manifests_pruned: {manifests_pruned}");
     Ok(())
+}
+
+/// The near-duplicate merges of one sleeptime pass: `(kept, removed, cosine)`.
+#[derive(Default)]
+struct MergeLog(Mutex<Vec<(i64, i64, f32)>>);
+
+impl MergeLog {
+    fn pairs(&self) -> Vec<(i64, i64, f32)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl gaviero_core::memory::SleeptimeObserver for MergeLog {
+    fn on_operation(&self, op: &gaviero_core::memory::SleeptimeOperation) {
+        if let gaviero_core::memory::SleeptimeOperation::NearDupMerged {
+            keep_id,
+            drop_id,
+            cosine,
+            ..
+        } = op
+        {
+            let mut pairs = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            pairs.push((*keep_id, *drop_id, *cosine));
+        }
+    }
+
+    fn on_complete(&self, _report: &gaviero_core::memory::SleeptimeReport) {}
+}
+
+/// What `--sleep --sleep-dry-run` prints for one near-duplicate merge.
+fn merge_preview(
+    keep: &gaviero_core::memory::store::MemoryRow,
+    drop: &gaviero_core::memory::store::MemoryRow,
+    cosine: f32,
+) -> String {
+    let line = |what: &str, m: &gaviero_core::memory::store::MemoryRow| {
+        let date = m.created_at.get(..10).unwrap_or_default();
+        let text = m.content.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = gaviero_core::secret_scan::redact(&text).0;
+        format!("  {what} {} {date} [{}] {text}", m.id, m.source.as_str())
+    };
+    format!(
+        "near-duplicates, similarity {cosine:.3}\n{}\n{}",
+        line("remove", drop),
+        line("keep  ", keep)
+    )
 }
 
 /// Tier C / C2.2: list the N most recent audit rows of every memory
@@ -4686,6 +4745,37 @@ mod tests {
         fs::create_dir_all(base.join(".gaviero")).unwrap();
         fs::write(base.join(".gaviero/settings.json"), settings_json).unwrap();
         base
+    }
+
+    #[test]
+    fn a_merge_preview_names_both_memories() {
+        use gaviero_core::memory::store::MemoryRow;
+        use gaviero_core::memory::{MemoryKind, MemorySource, MemoryType};
+        let row = |id, content: &str, created_at: &str| MemoryRow {
+            id,
+            scope_level: 1,
+            kind: MemoryKind::Record,
+            memory_type: MemoryType::Decision,
+            content: content.into(),
+            importance: 0.5,
+            trust_score: 0.7,
+            source: MemorySource::LlmAnnotated,
+            created_at: created_at.into(),
+            updated_at: created_at.into(),
+            tag: None,
+            access_count: 0,
+            accessed_at: None,
+            refs: Vec::new(),
+            source_turn: None,
+        };
+        let old = row(7, "port is\n 5432", "2026-08-20 10:00:00");
+        let new = row(9, "port is 6543", "2026-08-21 09:00:00");
+        assert_eq!(
+            merge_preview(&new, &old, 0.9341),
+            "near-duplicates, similarity 0.934\n  \
+             remove 7 2026-08-20 [llm_annotated] port is 5432\n  \
+             keep   9 2026-08-21 [llm_annotated] port is 6543"
+        );
     }
 
     #[test]

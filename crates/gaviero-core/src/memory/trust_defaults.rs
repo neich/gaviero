@@ -136,6 +136,17 @@ pub fn is_agent_flaggable(source: MemorySource) -> bool {
     )
 }
 
+/// Whether the user wrote this memory (`/remember` or the memory panel).
+pub fn is_user_written(source: MemorySource) -> bool {
+    matches!(source, MemorySource::UserRemember | MemorySource::UserPanel)
+}
+
+/// Whether a memory lost trust since it was written (`memory_flag`, a
+/// rejected turn): it stands below the default of its source.
+pub fn is_demoted(source: MemorySource, trust: f32) -> bool {
+    trust < source.default_trust() - 1e-3
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

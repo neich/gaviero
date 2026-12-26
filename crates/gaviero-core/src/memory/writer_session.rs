@@ -911,24 +911,14 @@ pub(crate) async fn process_consolidation_rollback(
         let result: Result<()> = match row.kind.as_str() {
             // Both created a row; undoing means retiring it again.
             "add" | "session_summary" => match row.memory_id {
-                Some(id) => store
-                    .soft_delete_memory(
-                        id,
-                        super::deletions::DeletedBy::ConsolidationRollback,
-                        Some(&reason),
-                        None,
-                    )
-                    .await
-                    .map(|_| ()),
+                Some(id) => undo_created_row(store, id, &reason).await,
                 None => Ok(()),
             },
 
             "supersede" => {
                 // Reinstate the retired row *first*, then delete the
-                // replacement. Not a preference — `memories.superseded_by`
-                // is a foreign key onto `memories(id)`, so while the old
-                // row still points at the replacement the replacement
-                // cannot be deleted at all.
+                // replacement: a memory whose replacement is deleted stays
+                // retired for good (`soft_delete_memory`).
                 let mut res = Ok(());
                 if let Some(old_id) = row.related_id {
                     res = store.clear_supersede(old_id).await.map(|_| ());
@@ -936,15 +926,7 @@ pub(crate) async fn process_consolidation_rollback(
                 if res.is_ok()
                     && let Some(new_id) = row.memory_id
                 {
-                    res = store
-                        .soft_delete_memory(
-                            new_id,
-                            super::deletions::DeletedBy::ConsolidationRollback,
-                            Some(&reason),
-                            None,
-                        )
-                        .await
-                        .map(|_| ());
+                    res = undo_created_row(store, new_id, &reason).await;
                 }
                 res
             }
@@ -1015,6 +997,20 @@ pub(crate) async fn process_consolidation_rollback(
     let _: Option<ConsolidationOp> = None;
 
     Ok(outcome)
+}
+
+/// Retire a row a consolidation op created and bring back what it replaced.
+async fn undo_created_row(store: &Arc<MemoryStore>, id: i64, reason: &str) -> Result<()> {
+    store.reinstate_replaced_by(id, None).await?;
+    store
+        .soft_delete_memory(
+            id,
+            super::deletions::DeletedBy::ConsolidationRollback,
+            Some(reason),
+            None,
+        )
+        .await
+        .map(|_| ())
 }
 
 /// The `trust_score` a merge recorded before it overwrote it.
