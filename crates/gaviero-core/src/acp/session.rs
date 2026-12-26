@@ -121,7 +121,9 @@ pub struct AgentOptions {
     /// ([`crate::scope_enforcer::SensitivePolicy::with_session_read_folders`]).
     /// Empty everywhere else (swarm, CLI).
     pub session_read_folders: Vec<PathBuf>,
-    /// Swarm agent's write-claim writer: the dsh/agy git dirty-set reconcile skips paths another writer provably wrote. None in chat.
+    /// The writer of this chat turn or swarm agent in the claim journal. The
+    /// agent's processes are traced for it, and in a swarm the dsh/agy git
+    /// dirty-set reconcile skips paths another writer provably wrote.
     pub claims: Option<crate::write_claims::ClaimHandle>,
     /// Where the agent may write ([`crate::agent_guard::write_rail`]), built
     /// by the caller: it knows which folders are workspace folders (the
@@ -749,6 +751,9 @@ impl AcpSession {
             use_tempfile,
         );
 
+        if let Some(claims) = &options.claims {
+            claims.writer.trace_command(&mut cmd);
+        }
         let mut child = cmd.spawn().map_err(|e| {
             if matches!(e.kind(), std::io::ErrorKind::NotFound) {
                 anyhow::anyhow!(

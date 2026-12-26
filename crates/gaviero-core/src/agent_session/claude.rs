@@ -195,6 +195,8 @@ pub struct ClaudeSession {
     /// `AgentOptions::session_read_folders`: the conversation's `/add-dir`
     /// grants, forwarded to `AcpSession::spawn` and the system prompt.
     session_read_folders: Vec<PathBuf>,
+    /// `AgentOptions::claims`: the turn's writer, which traces the CLI.
+    claims: Option<crate::write_claims::ClaimHandle>,
     profile: ProviderProfile,
     /// Resume handle, initialized from `options.resume_session_id` at
     /// construction. M6: set once and used as input to `AcpSession::spawn`
@@ -300,6 +302,7 @@ impl ClaudeSession {
         let tool_policy = args.options.tool_policy.clone();
         let host_capture = args.options.host_capture;
         let session_read_folders = args.options.session_read_folders.clone();
+        let claims = args.options.claims.clone();
 
         Self {
             write_gate: args.write_gate,
@@ -318,6 +321,7 @@ impl ClaudeSession {
             tool_policy,
             host_capture,
             session_read_folders,
+            claims,
             profile: args.profile,
             handle,
             cancel_token: args.cancel_token,
@@ -448,6 +452,7 @@ impl ClaudeSession {
                     !self.auto_approve,
                 )
                 .map(Box::new),
+                claims: self.claims.clone(),
                 ..AgentOptions::default()
             }
         };

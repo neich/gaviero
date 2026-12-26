@@ -1,11 +1,12 @@
-//! The on-disk journal: one `writer.json` + one append-only `claims.ndjson`
+//! The on-disk journal: one `writer.json`, one append-only `claims.ndjson`
+//! and, when its writes are traced, one `trace.ndjson` with the old contents
 //! per writer, in a machine-local directory.
 
 use std::collections::HashMap;
-use std::io::Write as _;
+use std::io::{BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
@@ -13,15 +14,25 @@ use super::attribution::{JournalSnapshot, WriterRecord};
 use super::liveness::pid_alive;
 use crate::turn_capture::now_ns;
 use crate::turn_capture::store::{atomic_write, hash_file};
+use crate::turn_capture::walk::CaptureScope;
 use crate::util::fs::simplify_path;
+use crate::write_trace::{self, TRACE_VERSION, TraceConfig, TraceLine, WriteTracer};
 
 /// Overrides the journal directory (tests, sandboxes).
 pub const CLAIMS_DIR_ENV: &str = "GAVIERO_CLAIMS_DIR";
+/// Set for every agent process: the id of its writer. A gaviero that the
+/// agent starts registers its own writers as children of it.
+pub const WRITER_ID_ENV: &str = "GAVIERO_WRITER_ID";
 /// A writer whose end is older than this is garbage-collected.
 pub const CLAIM_TTL_NS: i64 = 6 * 60 * 60 * 1_000_000_000;
+/// An ended writer keeps its trace at least this long: a turn that is just
+/// starting is not in the journal yet, and its window is already open.
+const TRACE_GRACE_NS: i64 = 60 * 1_000_000_000;
 
 const WRITER_SUFFIX: &str = ".writer.json";
 const CLAIMS_SUFFIX: &str = ".claims.ndjson";
+const TRACE_SUFFIX: &str = ".trace.ndjson";
+const OBJECTS_SUFFIX: &str = ".objects";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,6 +60,13 @@ pub struct WriterInfo {
     pub started_ns: i64,
     #[serde(default)]
     pub ended_ns: Option<i64>,
+    /// The chat conversation the writer is a turn of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conv: Option<String>,
+    /// The writer of the agent that started this gaviero process
+    /// ([`WRITER_ID_ENV`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
 }
 
 /// A file's state before a claimed write.
@@ -201,6 +219,19 @@ impl ClaimJournal {
         self.dir.join(format!("{stem}{CLAIMS_SUFFIX}"))
     }
 
+    fn trace_path(&self, stem: &str) -> PathBuf {
+        self.dir.join(format!("{stem}{TRACE_SUFFIX}"))
+    }
+
+    fn objects_dir(&self, stem: &str) -> PathBuf {
+        self.dir.join(format!("{stem}{OBJECTS_SUFFIX}"))
+    }
+
+    fn remove_trace(&self, stem: &str) {
+        let _ = std::fs::remove_file(self.trace_path(stem));
+        let _ = std::fs::remove_dir_all(self.objects_dir(stem));
+    }
+
     fn ensure_dir(&self) -> anyhow::Result<()> {
         #[cfg(unix)]
         {
@@ -223,6 +254,18 @@ impl ClaimJournal {
         label: &str,
         roots: Vec<PathBuf>,
     ) -> anyhow::Result<Arc<ClaimWriter>> {
+        self.register_for(id, kind, label, roots, None)
+    }
+
+    /// [`Self::register`] for a turn of the chat conversation `conv`.
+    pub fn register_for(
+        &self,
+        id: &str,
+        kind: WriterKind,
+        label: &str,
+        roots: Vec<PathBuf>,
+        conv: Option<&str>,
+    ) -> anyhow::Result<Arc<ClaimWriter>> {
         self.ensure_dir()?;
         self.gc(now_ns());
         let info = WriterInfo {
@@ -233,6 +276,8 @@ impl ClaimJournal {
             roots: roots.into_iter().map(canonical_root).collect(),
             started_ns: now_ns(),
             ended_ns: None,
+            conv: conv.map(str::to_string),
+            parent: std::env::var(WRITER_ID_ENV).ok().filter(|v| !v.is_empty()),
         };
         atomic_write(&self.writer_path(&stem(id)), &serde_json::to_vec(&info)?)?;
         Ok(Arc::new(ClaimWriter {
@@ -240,44 +285,87 @@ impl ClaimJournal {
             info,
             baseline: OnceLock::new(),
             finished: AtomicBool::new(false),
+            trace: Trace::default(),
         }))
     }
 
-    /// Every writer still relevant at `since_ns`, with its claims made at or
-    /// after it. Unreadable files and half-written lines are skipped.
+    /// Every writer still relevant at `since_ns`, with its claims and traced
+    /// writes made at or after it. Unreadable files and half-written lines are
+    /// skipped.
     pub fn snapshot(&self, since_ns: i64) -> JournalSnapshot {
         let mut writers = Vec::new();
         for (stem, info, writer_path) in self.writer_files() {
-            let claims_path = self.claims_path(&stem);
-            let end = effective_end(&info, &writer_path, &claims_path);
+            let end = self.effective_end(&stem, &info, &writer_path);
             if end.is_some_and(|e| e < since_ns) {
                 continue;
             }
-            let claims = read_claims(&claims_path, since_ns);
             writers.push(WriterRecord {
                 info,
                 effective_end_ns: end,
-                claims,
+                claims: read_claims(&self.claims_path(&stem), since_ns),
+                trace: read_trace(&self.trace_path(&stem), since_ns),
+                objects_dir: self.objects_dir(&stem),
             });
         }
         JournalSnapshot { writers }
     }
 
-    /// Remove both files of every writer whose effective end is older than
-    /// [`CLAIM_TTL_NS`]. Returns how many writers were removed.
+    /// Remove everything of a writer whose effective end is older than
+    /// [`CLAIM_TTL_NS`], and return how many there were. The trace and the old
+    /// contents of a writer go as soon as no turn can ask for them any more:
+    /// the folder is usually in memory.
     pub fn gc(&self, now_ns: i64) -> usize {
-        let cutoff = now_ns - CLAIM_TTL_NS;
+        let writers: Vec<_> = self
+            .writer_files()
+            .into_iter()
+            .map(|(stem, info, path)| {
+                let end = self.effective_end(&stem, &info, &path);
+                (stem, info, path, end)
+            })
+            .collect();
+        // Only chat turns look at the traces of others.
+        let oldest_turn = writers
+            .iter()
+            .filter(|(_, info, _, end)| info.kind == WriterKind::ChatTurn && end.is_none())
+            .map(|(_, info, ..)| info.started_ns)
+            .min();
         let mut removed = 0;
-        for (stem, info, writer_path) in self.writer_files() {
-            let claims_path = self.claims_path(&stem);
-            if effective_end(&info, &writer_path, &claims_path).is_some_and(|e| e < cutoff) {
-                let _ = std::fs::remove_file(&claims_path);
-                if std::fs::remove_file(&writer_path).is_ok() {
+        for (stem, _, writer_path, end) in &writers {
+            let Some(end) = *end else { continue };
+            if end < now_ns - CLAIM_TTL_NS {
+                let _ = std::fs::remove_file(self.claims_path(stem));
+                self.remove_trace(stem);
+                if std::fs::remove_file(writer_path).is_ok() {
                     removed += 1;
                 }
+            } else if end < now_ns - TRACE_GRACE_NS
+                && oldest_turn.is_none_or(|started| started > end)
+                && trace_has_ended(&self.trace_path(stem))
+            {
+                self.remove_trace(stem);
             }
         }
         removed
+    }
+
+    /// When the writer made its last write: `None` while its process lives and
+    /// it has not finished. A process the agent left behind goes on writing
+    /// after the end of the turn, and its trace shows that. A writer that died
+    /// without finishing ends when one of its files was last written.
+    fn effective_end(&self, stem: &str, info: &WriterInfo, writer_path: &Path) -> Option<i64> {
+        let mtime = |p: &Path| {
+            std::fs::metadata(p)
+                .map(|m| crate::turn_capture::walk::mtime_ns(&m))
+                .unwrap_or(0)
+        };
+        let traced = mtime(&self.trace_path(stem));
+        if let Some(e) = info.ended_ns {
+            return Some(e.max(traced));
+        }
+        if pid_alive(info.pid) {
+            return None;
+        }
+        Some(mtime(writer_path).max(mtime(&self.claims_path(stem))).max(traced))
     }
 
     /// `(stem, info, path)` of every parsable `*.writer.json`.
@@ -301,23 +389,6 @@ impl ClaimJournal {
     }
 }
 
-/// `ended_ns` when recorded; `None` while the writer's process lives; else
-/// the last time either of its files was written (it died without finishing).
-fn effective_end(info: &WriterInfo, writer_path: &Path, claims_path: &Path) -> Option<i64> {
-    if let Some(e) = info.ended_ns {
-        return Some(e);
-    }
-    if pid_alive(info.pid) {
-        return None;
-    }
-    let mtime = |p: &Path| {
-        std::fs::metadata(p)
-            .map(|m| crate::turn_capture::walk::mtime_ns(&m))
-            .unwrap_or(0)
-    };
-    Some(mtime(writer_path).max(mtime(claims_path)))
-}
-
 fn read_claims(path: &Path, since_ns: i64) -> Vec<Claim> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
@@ -328,7 +399,60 @@ fn read_claims(path: &Path, since_ns: i64) -> Vec<Claim> {
         .collect()
 }
 
-/// A registered writer. Holds no lock: every claim is one appended line.
+fn read_trace(path: &Path, since_ns: i64) -> Vec<TraceLine> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<TraceLine>(l).ok())
+        .filter(|l| match l {
+            TraceLine::Touch { at_ns, .. } | TraceLine::Ignored { at_ns, .. } => *at_ns >= since_ns,
+            TraceLine::End => false,
+        })
+        .collect()
+}
+
+/// The last process of the trace is gone.
+fn trace_has_ended(path: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    std::io::BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .any(|l| matches!(serde_json::from_str(&l), Ok(TraceLine::End)))
+}
+
+/// Whether a writer's trace names every write of its agent
+/// ([`ClaimWriter::trace_state`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TraceState {
+    /// Tracing was not asked for, or does not exist here.
+    Off,
+    Complete,
+    /// Something is missing, and why.
+    Incomplete(String),
+}
+
+/// The tracing part of a [`ClaimWriter`].
+#[derive(Default)]
+struct Trace {
+    /// Tracing was asked for.
+    asked: AtomicBool,
+    /// Taken out when the writer finishes.
+    tracer: Mutex<Option<Arc<WriteTracer>>>,
+    /// Agent processes started so far.
+    launches: AtomicU32,
+    /// The agent runs inside gaviero ([`ClaimWriter::trace_in_process`]).
+    in_process: AtomicBool,
+    /// Bytes of old contents kept by [`ClaimWriter::record_before`].
+    kept: AtomicU64,
+    /// Why the trace has a gap that the helper does not know of.
+    lost: OnceLock<String>,
+}
+
+/// A registered writer. Holds no lock over I/O: every claim is one appended
+/// line.
 pub struct ClaimWriter {
     journal: ClaimJournal,
     info: WriterInfo,
@@ -336,6 +460,7 @@ pub struct ClaimWriter {
     /// baseline), for claims whose emitter could not hash before writing.
     baseline: OnceLock<(Vec<PathBuf>, HashMap<String, Before>)>,
     finished: AtomicBool,
+    trace: Trace,
 }
 
 impl std::fmt::Debug for ClaimWriter {
@@ -427,11 +552,166 @@ impl ClaimWriter {
         Ok(())
     }
 
+    /// Trace the writes of the agent's processes in `scope` from now on
+    /// ([`crate::write_trace`]). `false` when that does not work; the agent
+    /// then runs untraced. Blocks.
+    pub fn start_tracing(&self, scope: &CaptureScope) -> bool {
+        self.start_tracing_from(Path::new(&crate::mcp::resolver::resolve_cli_binary()), scope)
+    }
+
+    /// [`Self::start_tracing`] with `helper` as the `gaviero-cli`.
+    pub fn start_tracing_from(&self, helper: &Path, scope: &CaptureScope) -> bool {
+        self.trace_with(scope, |config| WriteTracer::start(helper, config))
+    }
+
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn start_tracing_in_thread(&self, scope: &CaptureScope) -> bool {
+        self.trace_with(scope, WriteTracer::start_in_thread)
+    }
+
+    fn trace_with(
+        &self,
+        scope: &CaptureScope,
+        start: impl FnOnce(&TraceConfig) -> std::io::Result<WriteTracer>,
+    ) -> bool {
+        if !write_trace::SUPPORTED {
+            return false;
+        }
+        self.trace.asked.store(true, Ordering::SeqCst);
+        let stem = stem(&self.info.id);
+        let config = TraceConfig {
+            version: TRACE_VERSION,
+            trace_file: self.journal.trace_path(&stem),
+            objects_dir: self.journal.objects_dir(&stem),
+            roots: scope.roots.clone(),
+            excludes: scope.excludes.clone(),
+            include_ignored: scope.include_ignored.clone(),
+        };
+        match start(&config) {
+            Ok(tracer) => {
+                *self.tracer_slot() = Some(Arc::new(tracer));
+                true
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: "write_claims",
+                    "the writes of {} are not traced: {e}",
+                    self.info.label
+                );
+                self.lose_trace(format!("the write tracer could not be started: {e}"));
+                false
+            }
+        }
+    }
+
+    fn tracer_slot(&self) -> std::sync::MutexGuard<'_, Option<Arc<WriteTracer>>> {
+        self.trace.tracer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn tracer(&self) -> Option<Arc<WriteTracer>> {
+        self.tracer_slot().clone()
+    }
+
+    fn lose_trace(&self, why: String) {
+        let _ = self.trace.lost.set(why); // the first reason stays
+    }
+
+    /// Call this for every agent process, right before it starts.
+    pub fn trace_command(&self, cmd: &mut tokio::process::Command) {
+        cmd.env(WRITER_ID_ENV, &self.info.id);
+        if !self.trace.asked.load(Ordering::SeqCst) {
+            return;
+        }
+        self.trace.launches.fetch_add(1, Ordering::SeqCst);
+        if let Some(tracer) = self.tracer().filter(|t| t.alive()) {
+            tracer.attach(cmd);
+        }
+    }
+
+    /// The agent runs inside gaviero, which calls [`Self::record_before`] for
+    /// its writes: a turn without a traced process is complete, too.
+    pub fn trace_in_process(&self) {
+        self.trace.in_process.store(true, Ordering::SeqCst);
+    }
+
+    /// gaviero is about to write or remove the workspace file `path` for this
+    /// writer: note what is in it now. The claim ([`Self::record`]) follows
+    /// after the write.
+    pub fn record_before(&self, path: &Path) {
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let stem = stem(&self.info.id);
+        let (before, stored, dir) = write_trace::save_before(
+            &self.journal.objects_dir(&stem),
+            &path,
+            &self.trace.kept,
+        );
+        let line = TraceLine::Touch {
+            key: claim_key(&path),
+            before,
+            dir,
+            stored,
+            at_ns: now_ns(),
+        };
+        let result = write_trace::open_trace(&self.journal.trace_path(&stem))
+            .and_then(|mut file| write_trace::append_line(&mut file, &line));
+        if let Err(e) = result {
+            tracing::warn!(
+                target: "write_claims",
+                "noting the write to {} failed: {e}",
+                path.display()
+            );
+            self.lose_trace(format!("a write of gaviero could not be noted: {e}"));
+        }
+    }
+
+    /// Whether the trace names every write the agent has made so far. Asks the
+    /// helper, so it blocks.
+    pub fn trace_state(&self) -> TraceState {
+        if !self.trace.asked.load(Ordering::SeqCst) {
+            return TraceState::Off;
+        }
+        if let Some(why) = self.trace.lost.get() {
+            return TraceState::Incomplete(why.clone());
+        }
+        let Some(status) = self.tracer().and_then(|t| t.status()) else {
+            return TraceState::Incomplete("the write tracer has stopped".into());
+        };
+        if let Some(why) = status.lost {
+            return TraceState::Incomplete(why);
+        }
+        let launches = self.trace.launches.load(Ordering::SeqCst);
+        if status.attached != launches {
+            return TraceState::Incomplete(format!(
+                "{} of {launches} agent processes ran untraced",
+                launches.saturating_sub(status.attached)
+            ));
+        }
+        if launches == 0 && !self.trace.in_process.load(Ordering::SeqCst) {
+            return TraceState::Incomplete("no agent process was traced".into());
+        }
+        TraceState::Complete
+    }
+
+    /// The helper is gone while the agent runs: from now on every write of the
+    /// agent fails ([`crate::write_trace`]).
+    pub fn tracer_died(&self) -> bool {
+        !self.finished.load(Ordering::SeqCst) && self.tracer().is_some_and(|t| !t.alive())
+    }
+
     /// Mark the writer ended. Only the first call writes.
     pub fn finish(&self) {
         if self.finished.swap(true, Ordering::SeqCst) {
             return;
         }
+        // The helper goes on while something it traces is left, and then ends
+        // the trace. Without a helper nothing can follow.
+        let tracer = self.tracer_slot().take();
+        let trace_path = self.journal.trace_path(&stem(&self.info.id));
+        if tracer.is_none() && trace_path.exists() {
+            let _ = write_trace::open_trace(&trace_path)
+                .and_then(|mut file| write_trace::append_line(&mut file, &TraceLine::End));
+        }
+        drop(tracer);
         let mut info = self.info.clone();
         info.ended_ns = Some(now_ns());
         let result = serde_json::to_vec(&info)

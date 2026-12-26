@@ -6,14 +6,17 @@
 //! **Layout.** One directory per machine: `$GAVIERO_CLAIMS_DIR`, else
 //! `<runtime dir>/gaviero/claims` on Unix (beside the MCP sockets, `0700`)
 //! or `%LOCALAPPDATA%\gaviero\claims` on Windows — never inside a workspace
-//! (sync clients). Each writer owns two files:
+//! (sync clients). Each writer owns:
 //! - `<id>.writer.json` — [`WriterInfo`]: kind, label, pid, roots, start and
 //!   (once finished) end;
 //! - `<id>.claims.ndjson` — one [`Claim`] per line, appended: path key,
-//!   before-state, after-hash, time.
+//!   before-state, after-hash, time;
+//! - `<id>.trace.ndjson` and the folder `<id>.objects` — every write of its
+//!   processes, and the contents from before them ([`crate::write_trace`]).
 //!
 //! A writer that died without finishing ends at its files' last mtime;
-//! writers past [`CLAIM_TTL_NS`] are collected on the next registration.
+//! writers past [`CLAIM_TTL_NS`] are collected on the next registration, and
+//! the traces of ended writers as soon as no running turn can need them.
 //!
 //! **Decision rule** ([`JournalSnapshot::classify`]). A turn's change is left
 //! out of its review only when another writer `W` claimed the path within
@@ -42,7 +45,7 @@ pub(crate) use liveness::pid_alive;
 pub use attribution::{JournalSnapshot, Verdict, WriterRecord, proves_change};
 pub use journal::{
     Before, CLAIM_TTL_NS, CLAIMS_DIR_ENV, Claim, ClaimHandle, ClaimJournal, ClaimKeyCache,
-    ClaimWriter, FileWrite, WriterInfo, WriterKind, claim_key,
+    ClaimWriter, FileWrite, TraceState, WRITER_ID_ENV, WriterInfo, WriterKind, claim_key,
 };
 pub use run::{RunClaims, SwarmClaimConfig};
 
