@@ -338,7 +338,7 @@ Reads `.gaviero/history/turns.ndjson` of the discovered workspace (else the run 
 
 | Flag | Argument | Purpose |
 |---|---|---|
-| `--sleep` / `--sleep-dry-run` | — | Run or simulate sleeptime consolidation (a live run also deletes injection manifests older than 90 days) |
+| `--sleep` / `--sleep-dry-run` | — | Run or simulate the memory clean-up: of two near-identical memories the user's own, else the newer one, stays (`--restore-id` undoes a removal). The dry run lists each pair. A live run also deletes injection manifests older than 90 days |
 | `--eval-fixture` | `<path>` | Run the chat retrieval path (built-in settings, reranker included) on temp stores seeded from the fixture: one memory per gold `File` path, read under `--repo`, plus its `{"seed": …}` lines. Needs no workspace, touches no real memory DB. Prints nDCG@5 / P@5 / forbid hit rate |
 | `--eval-tolerance` | `<f>` | nDCG@5 / P@5 regression tolerance (default `0.02`) |
 | `--eval-report-out` | `<path>` | Write report (default `<fixture>.last.json`) |

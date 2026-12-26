@@ -3,10 +3,10 @@
 //! Bulk hygiene that doesn't fit in the per-turn or per-session
 //! latency budgets:
 //!
-//! 1. **Near-duplicate merge** — within a scope level, find
-//!    cosine ≥ 0.92 same-type pairs and merge them. **Source-aware**:
-//!    `user_remember` is ground truth and never silently merged
-//!    *into*.
+//! 1. **Near-duplicate merge** — within a scope, find same-type records
+//!    with cosine ≥ 0.92 and keep one: a user-written row before an
+//!    agent's, then a row with its trust intact before a demoted one, then
+//!    the newer one (`near_duplicates::Standing`).
 //! 2. **KG node-doc refresh** — Tier D1 stub (no-op).
 //!
 //! Every operation is logged into `sleeptime_audit` so the Tier C2
@@ -193,31 +193,6 @@ impl SleeptimeOperation {
     }
 }
 
-/// Source-aware pick: when merging, the `user_remember` row always
-/// wins over an LLM-authored near-duplicate. Returns `(keep, drop)`.
-pub fn pick_merge_winner(
-    a_id: i64,
-    a_source: MemorySource,
-    a_trust: f32,
-    b_id: i64,
-    b_source: MemorySource,
-    b_trust: f32,
-) -> (i64, i64) {
-    use MemorySource::*;
-    let user_authored = |s| matches!(s, UserRemember | UserPanel);
-    let a_user = user_authored(a_source);
-    let b_user = user_authored(b_source);
-    if a_user && !b_user {
-        (a_id, b_id)
-    } else if b_user && !a_user {
-        (b_id, a_id)
-    } else if a_trust >= b_trust {
-        (a_id, b_id)
-    } else {
-        (b_id, a_id)
-    }
-}
-
 /// Single non-LLM sleeptime entry point. Caller passes a pre-built
 /// `SleeptimeConfig` resolved from settings.
 ///
@@ -390,48 +365,6 @@ async fn audit(store: &Arc<MemoryStore>, run_id: &str, op: &SleeptimeOperation, 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn user_remember_always_wins_merge() {
-        let (keep, drop) = pick_merge_winner(
-            1,
-            MemorySource::LlmExtracted,
-            0.9,
-            2,
-            MemorySource::UserRemember,
-            0.5,
-        );
-        assert_eq!(keep, 2);
-        assert_eq!(drop, 1);
-    }
-
-    #[test]
-    fn user_panel_also_wins_over_llm() {
-        let (keep, drop) = pick_merge_winner(
-            1,
-            MemorySource::LlmAnnotated,
-            0.95,
-            2,
-            MemorySource::UserPanel,
-            0.5,
-        );
-        assert_eq!(keep, 2);
-        assert_eq!(drop, 1);
-    }
-
-    #[test]
-    fn between_two_llm_sources_higher_trust_wins() {
-        let (keep, drop) = pick_merge_winner(
-            1,
-            MemorySource::LlmExtracted,
-            0.7,
-            2,
-            MemorySource::LlmAnnotated,
-            0.6,
-        );
-        assert_eq!(keep, 1);
-        assert_eq!(drop, 2);
-    }
 
     #[test]
     fn op_payload_round_trips_kind() {

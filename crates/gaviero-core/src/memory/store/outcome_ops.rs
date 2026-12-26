@@ -115,16 +115,6 @@ impl MemoryStore {
             .collect::<Result<Vec<i64>, _>>()
             .context("reading the rows of a turn")
     }
-
-    /// SQLite's clock with milliseconds, in the format `turn_outcomes`
-    /// timestamps use. The pattern maintainer takes its watermark here.
-    pub async fn sqlite_now_ms(&self) -> Result<String> {
-        let conn = self.conn.lock().await;
-        conn.query_row("SELECT strftime('%Y-%m-%d %H:%M:%f','now')", [], |r| {
-            r.get(0)
-        })
-        .context("reading sqlite clock")
-    }
 }
 
 #[cfg(test)]

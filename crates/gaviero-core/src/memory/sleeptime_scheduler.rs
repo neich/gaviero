@@ -14,9 +14,10 @@
 //! Trigger policy:
 //!
 //! 1. If `last_sleeptime_at` is `None` and `first_run_require_confirm`
-//!    is `true`, the scheduler stays idle until the user has run an
-//!    explicit `--sleep` (which stamps the timestamp). This honours
-//!    the plan's "first-run protection" without an interactive prompt.
+//!    is `true`, the scheduler stays idle until the user has run the TUI's
+//!    `/sleep` (which stamps the timestamp; `gaviero-cli --sleep` works on
+//!    the stores directly and does not). This honours the plan's
+//!    "first-run protection" without an interactive prompt.
 //! 2. Otherwise: if `now - last_sleeptime_at >= 24h` AND the writer
 //!    queue has been empty for `min_idle_minutes`, enqueue
 //!    `WriterMessage::Sleeptime`.

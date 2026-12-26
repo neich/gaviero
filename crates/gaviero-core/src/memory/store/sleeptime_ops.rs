@@ -9,8 +9,9 @@
 use anyhow::{Context, Result};
 
 use super::{MemoryStore, blob_to_embedding, cosine_similarity};
+use crate::memory::near_duplicates::Standing;
 use crate::memory::scope::MemoryType;
-use crate::memory::sleeptime::{SleeptimeOperation, pick_merge_winner};
+use crate::memory::sleeptime::SleeptimeOperation;
 use crate::memory::trust_defaults::MemorySource;
 
 impl MemoryStore {
@@ -145,10 +146,10 @@ impl MemoryStore {
         Ok(n)
     }
 
-    /// B5: near-duplicate merge within a scope level. Pairs
-    /// with cosine ≥ `threshold` and matching memory_type are merged
-    /// — the source-aware winner is retained (`user_remember` always
-    /// wins). Vec rows for the loser are dropped. Returns one
+    /// B5: near-duplicate merge within a scope. Of two records with
+    /// cosine ≥ `threshold` and the same memory_type, the one with the
+    /// better [`Standing`] stays: user-written, then not demoted, then
+    /// newer. Vec rows for the loser are dropped. Returns one
     /// [`SleeptimeOperation::NearDupMerged`] per pair processed.
     pub async fn sleeptime_near_dup_merge(
         &self,
@@ -171,7 +172,19 @@ impl MemoryStore {
             content_hash: String,
             source: MemorySource,
             trust_score: f32,
+            created_at: String,
             embedding: Vec<f32>,
+        }
+
+        impl Row {
+            fn standing(&self) -> Standing<'_> {
+                Standing {
+                    id: self.id,
+                    created_at: &self.created_at,
+                    source: self.source,
+                    trust: self.trust_score,
+                }
+            }
         }
 
         let rows: Vec<Row> = {
@@ -179,9 +192,11 @@ impl MemoryStore {
             let mut stmt = conn
                 .prepare(
                     "SELECT id, scope_level, scope_path, memory_type, content_hash,
-                            source, trust_score, embedding
+                            source, trust_score, embedding, created_at
                      FROM memories
-                     WHERE superseded_by IS NULL AND embedding IS NOT NULL",
+                     WHERE superseded_by IS NULL AND embedding IS NOT NULL
+                       AND memory_kind = 'record'
+                     ORDER BY id",
                 )
                 .context("preparing near_dup_merge")?;
             let mut out = Vec::new();
@@ -207,6 +222,7 @@ impl MemoryStore {
                     content_hash: ch.unwrap_or_default(),
                     source: MemorySource::parse_str(&src),
                     trust_score: trust,
+                    created_at: r.get(8)?,
                     embedding,
                 });
             }
@@ -248,19 +264,13 @@ impl MemoryStore {
                 if cos < threshold {
                     continue;
                 }
-                let (keep_id, drop_id) = pick_merge_winner(
-                    rows[i].id,
-                    rows[i].source,
-                    rows[i].trust_score,
-                    rows[j].id,
-                    rows[j].source,
-                    rows[j].trust_score,
-                );
-                let (keep_source, drop_source) = if keep_id == rows[i].id {
-                    (rows[i].source, rows[j].source)
+                let (keep, drop) = if rows[i].standing().cmp_to(&rows[j].standing()).is_gt() {
+                    (&rows[i], &rows[j])
                 } else {
-                    (rows[j].source, rows[i].source)
+                    (&rows[j], &rows[i])
                 };
+                let (keep_id, drop_id) = (keep.id, drop.id);
+                let (keep_source, drop_source) = (keep.source, drop.source);
                 ops.push(SleeptimeOperation::NearDupMerged {
                     keep_id,
                     drop_id,
@@ -294,6 +304,9 @@ impl MemoryStore {
                             "near_dup merge: soft-delete loser failed"
                         );
                     }
+                }
+                if drop_id == rows[i].id {
+                    break;
                 }
             }
         }
