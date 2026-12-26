@@ -209,8 +209,8 @@ async fn sleeptime_near_dup_merge_persists_and_is_idempotent() {
         1,
         "exactly one of the pair should survive; got {alive:?}"
     );
-    // pick_merge_winner ties trust → the higher trust wins; b had 0.7.
-    assert_eq!(alive[0], id_b, "higher-trust row should be the survivor");
+    // Neither row is demoted or the user's own, so the newer one stays.
+    assert_eq!(alive[0], id_b, "the newer row should be the survivor");
 
     // Audit row landed (uses #[doc(hidden)] test helper).
     let audit_count = store.count_audit_for_test("near_dup_merged").await.unwrap();

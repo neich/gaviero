@@ -1595,8 +1595,9 @@ async fn set_trust_with_audit(
 /// wrote, preferences and History are left alone (a preference says something
 /// about the user, not about the rejected change). A row is demoted at most
 /// once per turn, so an undo after a rejection changes nothing, and neither
-/// does a later label on a row whose trust the user raised again. Best effort:
-/// the label is stored already, and a store that fails is only logged.
+/// does a later label on a row whose trust the user raised again. Memories a
+/// demoted row replaced are put back in play. Best effort: the label is stored
+/// already, and a store that fails is only logged.
 async fn demote_rejected_turn(stores: &Arc<MemoryStores>, label: &OutcomeLabel) {
     let turn = history_tag(&label.session_id, &label.turn_id);
     if let Err(e) = stores.open_all_folders().await {
@@ -1653,6 +1654,7 @@ async fn demote_rejected_turn_in(
             "review": label.review.map(OutcomeReview::as_str),
         });
         set_trust_with_audit(store, &row, next, TURN_REJECTED_AUDIT_KIND, &payload).await?;
+        store.reinstate_replaced_by(id, Some(turn)).await?;
     }
     Ok(())
 }
@@ -2722,6 +2724,40 @@ mod tests {
         for id in [user, preference, superseded] {
             assert!(t.audits(&workspace, id).await.is_empty());
         }
+    }
+
+    /// What a rejected turn replaced comes back; what it wrote and replaced
+    /// itself does not.
+    #[tokio::test]
+    async fn a_rejected_turn_brings_back_what_it_replaced() {
+        let t = RejectedTurn::new();
+        let workspace = t.stores.workspace().clone();
+        let before = t
+            .row(WriteScope::Workspace, "aaaa", "t0", annotated())
+            .await;
+        let draft = t
+            .row(WriteScope::Workspace, "bbbbb", "t1", annotated())
+            .await;
+        let last = t
+            .row(WriteScope::Workspace, "cccccc", "t1", annotated())
+            .await;
+        workspace.supersede_memory(before, last).await.unwrap();
+        workspace.supersede_memory(draft, last).await.unwrap();
+
+        t.review("t1", OutcomeReview::Reverted).await;
+
+        let live: Vec<i64> = workspace
+            .search_at_level(&crate::memory::ScopeFilter::Workspace, "aaaa", 10)
+            .await
+            .unwrap()
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        assert!(live.contains(&before), "{live:?}");
+        assert!(!live.contains(&draft), "{live:?}");
+        let default = MemorySource::LlmAnnotated.default_trust();
+        assert_eq!(t.trust(&workspace, before).await, default);
+        assert!(t.trust(&workspace, last).await < default);
     }
 
     /// An undo after a rejection is the same verdict; and a row the user

@@ -19,8 +19,8 @@ use tokio::sync::Mutex;
 use super::embedder::Embedder;
 use super::schema;
 use super::repo_id::repo_id_for_folder;
-use super::scope::{StoreKind, StoreResult, WriteMeta, WriteScope};
-use super::scoring::{ScoredMemory, SearchConfig};
+use super::scope::{StoreKind, StoreResult, WriteMeta, WriteScope, store_kind_for_scope};
+use super::scoring::{MemoryKey, ScoredMemory, SearchConfig};
 use super::store::{MemoryStore, ScoringCfg, embedding_to_blob_pub};
 use crate::workspace::Workspace;
 
@@ -401,17 +401,12 @@ impl MemoryStores {
     ///    that lives in a *different* physical DB than the target.
     ///    Hit ⇒ [`StoreResult::AlreadyCovered`].
     /// 2. If no cross-DB coverage, delegates to the target store's
-    ///    [`MemoryStore::store_scoped`], which performs the same-DB
-    ///    dedup (content-hash + semantic-similarity at ≥ 0.95).
+    ///    [`MemoryStore::store_scoped`], which replaces near-duplicates
+    ///    at the same scope.
     ///
-    /// **Trade-off**: semantic-similarity dedup at *broader* scopes
-    /// is best-effort and only catches cases where the broader scope
-    /// happens to live in the *same* DB as the target (the target's
-    /// own broader-scope semantic check). Across DBs we only catch
-    /// content-hash matches; near-paraphrases at a broader scope in a
-    /// different DB will result in a duplicate row. The 0.95 cosine
-    /// floor is strict — occasional misses cost an extra row, not
-    /// correctness.
+    /// Near-duplicates at a *broader* scope are not replaced, in this DB
+    /// or another: both rows stay, and automatic injection shows only the
+    /// newer one (`near_duplicates::outdated`).
     pub async fn store_scoped(
         &self,
         scope: &WriteScope,
@@ -424,7 +419,7 @@ impl MemoryStores {
     /// [`Self::store_scoped`] for a row that replaces `replaced` (the
     /// physical store that owns it, and its id): the replaced row never counts as
     /// a near-duplicate or as broader-scope coverage, so a panel edit or
-    /// a move to a narrower scope is not absorbed by the row it replaces
+    /// a move to a narrower scope is not covered by the row it replaces
     /// ([`MemoryStore::store_scoped_replacing`]).
     pub async fn store_scoped_replacing(
         &self,
@@ -468,6 +463,31 @@ impl MemoryStores {
         target
             .store_scoped_replacing(scope, content, meta, &ignore_in(&target))
             .await
+    }
+
+    /// Embeddings of retrieved rows, read from the store that owns each.
+    pub async fn embeddings_for(
+        &self,
+        rows: &[ScoredMemory],
+    ) -> Result<HashMap<MemoryKey, Vec<f32>>> {
+        let mut by_store: HashMap<StoreKind, Vec<&ScoredMemory>> = HashMap::new();
+        for m in rows {
+            if let Some(kind) = store_kind_for_scope(m.scope_level, m.repo_id.as_deref()) {
+                by_store.entry(kind).or_default().push(m);
+            }
+        }
+        let mut out = HashMap::new();
+        for (kind, rows) in by_store {
+            let ids: Vec<i64> = rows.iter().map(|m| m.id).collect();
+            let found: HashMap<i64, Vec<f32>> =
+                self.get(&kind).await?.embeddings_of(&ids).await?.into_iter().collect();
+            for m in rows {
+                if let Some(e) = found.get(&m.id) {
+                    out.insert(m.memory_key(), e.clone());
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Cross-DB-aware multi-scope retrieval (Step 5).

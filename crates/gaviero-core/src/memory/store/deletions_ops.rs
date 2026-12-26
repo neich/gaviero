@@ -366,6 +366,13 @@ impl MemoryStore {
             "DELETE FROM memory_access_log WHERE memory_id = ?1",
             rusqlite::params![memory_id],
         );
+        // Memories this one replaced stay retired: `superseded_by` is a
+        // foreign key, so they point at themselves from now on.
+        tx.execute(
+            "UPDATE memories SET superseded_by = id WHERE superseded_by = ?1",
+            rusqlite::params![memory_id],
+        )
+        .context("keeping the replaced memories retired")?;
         tx.execute(
             "DELETE FROM memories WHERE id = ?1",
             rusqlite::params![memory_id],
@@ -473,10 +480,10 @@ impl MemoryStore {
         Ok(conn.query_row("SELECT COUNT(*) FROM deletions", [], |r| r.get(0))?)
     }
 
-    /// C2.2: restore a soft-deleted memory by audit id, replaying
-    /// the captured `original_row_json` through the standard
-    /// [`Self::store_scoped`] dedup pipeline. On success the audit
-    /// row is consumed (hard-deleted) so a subsequent
+    /// C2.2: restore a soft-deleted memory by audit id from the captured
+    /// `original_row_json`, with the date it was first written. Only an
+    /// exact duplicate absorbs it, and it replaces nothing. On success the
+    /// audit row is consumed (hard-deleted) so a subsequent
     /// `/restore --since` can't replay it.
     ///
     /// Refused for `deleted_by = 'user_redaction'` (one-way per the
@@ -514,7 +521,10 @@ impl MemoryStore {
             .ok_or_else(|| anyhow!("audit row {deletion_id} missing 'content'"))?
             .to_string();
 
-        let result = self.store_scoped(&scope, &content, &meta).await?;
+        let created_at = payload.get("created_at").and_then(|v| v.as_str());
+        let result = self
+            .store_scoped_restored(&scope, &content, &meta, created_at)
+            .await?;
 
         // Audit consumed; drop the row so /restore --since doesn't replay.
         {

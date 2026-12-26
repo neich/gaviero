@@ -9,10 +9,10 @@ pub mod eval_harness;
 pub mod extractor;
 pub mod kind;
 pub mod model_manager;
+pub mod near_duplicates;
 pub mod observer;
 pub mod onnx_embedder;
 pub mod outcome;
-pub mod patterns;
 pub mod reembed_migration;
 pub mod repo_id;
 pub mod reranker;
@@ -76,7 +76,7 @@ pub use store::{
 pub use stores::{EmbedderMismatch, MemoryStores};
 pub use trust_defaults::{
     FLAG_DEMOTION_FACTOR, FLAG_TRUST_FLOOR, MemorySource, clamp_trust, flagged_trust,
-    is_agent_flaggable,
+    is_agent_flaggable, is_demoted, is_user_written,
 };
 pub use writer::{
     ACK_TIMEOUT_MS, AgentFlagOutcome, WriteResult, WriterConfig, WriterHandle, WriterMessage,

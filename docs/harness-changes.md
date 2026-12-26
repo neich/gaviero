@@ -22,6 +22,27 @@ How to keep it:
 
 ## Entries
 
+### 2026-12-26 — The newest memory wins
+
+- Area: memory writes and retrieval (`crates/gaviero-core/src/memory/store/write.rs`, `near_duplicates.rs`)
+- Problem: a correction that read almost like the old memory was dropped as a duplicate, and the old text stayed (reproduced). Where both were stored, both could reach the prompt: in 134 memories of this repo, 14 pairs of one type corrected or repeated each other.
+- Change: a new text replaces near-duplicates at its scope (cosine 0.95 and 75 % of the words), but an agent never replaces a memory the user wrote. Automatic injection leaves out a record when a newer one of its type is at least 0.89 similar. The clean-up pass keeps the newer row; it kept the older one on equal trust.
+- Expected: no two versions of one fact in a `<project_memory>` block. It is wrong if a needed memory shows `outdated_by_newer` in `gaviero-cli --manifest-last`: look after two weeks.
+- Observed: 9 real pairs separate at 0.89 (ignored test in `memory_eval_harness.rs`); the three eval fixtures do not change. Real use: not measured yet.
+- Model: any
+- Status: open
+
+### 2026-12-26 — What to write into a memory flag
+
+- Area: editor prompt (`TURN_ANNOTATIONS_CONVENTION`)
+- Problem: many stored flags describe the state of the work and are wrong a day later: 268 memories of this workspace contain "uncommitted" (`gaviero-cli --forget-query uncommitted --forget-dry-run`). Agents also left a wrong memory in place when the turn was about something else.
+- Change: no work status; a decision with its reason, a lesson with the rule to follow; replace a wrong injected memory even off topic. About 85 tokens more per system prompt.
+- Expected: fewer new flags with "uncommitted" or "not executed", more flags with `supersedes`: compare the two weeks before and after.
+- Observed: not measured yet
+- Model: any
+- Editor prompt: `968d4db76426`
+- Status: open
+
 ### 2026-12-23 — `best_of_N` runs separate attempts and a judge that does not know them picks
 
 - Area: workflow strategy (`strategy best_of_N`, `gaviero-cli --attempts`; `crates/gaviero-core/src/swarm/best_of.rs`)

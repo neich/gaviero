@@ -34,6 +34,9 @@ use super::schema;
 use super::scope::{MemoryType, Trust, WriteScope};
 use super::scoring::{self, ScoredMemory};
 
+/// Cosine from which a new text replaces an older one at write time. Stricter
+/// than `near_duplicates::SAME_FACT_THRESHOLD`: a write changes the store,
+/// injection only leaves a row out of one prompt.
 pub(crate) const SEMANTIC_DEDUP_THRESHOLD: f32 = 0.95;
 
 /// C1: a pending typed-stores migration on a single DB file.
@@ -2112,6 +2115,102 @@ mod tests {
             other => panic!("expected Deduplicated, got {other:?}"),
         }
         assert!(store.get_deletion(audit_id).await.unwrap().is_none());
+    }
+
+    /// A restored memory is not a new statement: it comes back beside a
+    /// newer near-duplicate, with the date it was first written.
+    #[tokio::test]
+    async fn restore_keeps_the_date_and_replaces_nothing() {
+        use crate::memory::deletions::DeletedBy;
+
+        let store = MemoryStore::in_memory(mock_embedder()).unwrap();
+        let scope = WriteScope::Workspace;
+        let meta = WriteMeta::for_source(MemorySource::LlmAnnotated);
+        let (old, new) = ("the retry limit is three attempts now", "the retry limit is seven attempts now");
+        let StoreResult::Inserted(old_id) = store.store_scoped(&scope, old, &meta).await.unwrap()
+        else {
+            panic!("not inserted")
+        };
+        {
+            let conn = store.conn.lock().await;
+            conn.execute(
+                "UPDATE memories SET created_at = '2026-01-02 03:04:05' WHERE id = ?1",
+                [old_id],
+            )
+            .unwrap();
+        }
+        let audit = store
+            .soft_delete_memory(old_id, DeletedBy::Panel, None, None)
+            .await
+            .unwrap();
+        let StoreResult::Inserted(new_id) = store.store_scoped(&scope, new, &meta).await.unwrap()
+        else {
+            panic!("not inserted")
+        };
+
+        let RestoreOutcome::Inserted { new_memory_id, .. } =
+            store.restore_deletion(audit).await.unwrap()
+        else {
+            panic!("the near-duplicate absorbed the restored memory")
+        };
+        let live = store.search_at_level(&crate::memory::ScopeFilter::Workspace, old, 10).await.unwrap();
+        let date = |id: i64| live.iter().find(|m| m.id == id).map(|m| m.created_at.as_str());
+        assert_eq!(date(new_memory_id), Some("2026-01-02 03:04:05"));
+        assert!(date(new_id).is_some(), "the newer memory is still there: {live:?}");
+    }
+
+    /// Superseded rows do not use up a level's share of the vector search.
+    #[tokio::test]
+    async fn superseded_rows_take_no_place_in_the_vector_search() {
+        let store = MemoryStore::in_memory(mock_embedder()).unwrap();
+        let scope = WriteScope::Workspace;
+        let meta = WriteMeta::default();
+        let id = |r: StoreResult| match r {
+            StoreResult::Inserted(id) => id,
+            other => panic!("{other:?}"),
+        };
+        let live = id(store.store_scoped(&scope, "zz9 far away", &meta).await.unwrap());
+        for word in ["alpha", "bravo", "delta"] {
+            let text = format!("{word} is the queried text");
+            let near = id(store.store_scoped(&scope, &text, &meta).await.unwrap());
+            store.supersede_memory(near, live).await.unwrap();
+        }
+        let conn = store.conn.lock().await;
+        let query = embedding_to_blob(&store.embedder.embed_query("alpha is the queried text").await.unwrap());
+        let hits = store
+            .vec_search_at_level(&conn, &query, crate::memory::scope::SCOPE_WORKSPACE, &crate::memory::ScopeFilter::Workspace, 2)
+            .unwrap();
+        assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), [live]);
+    }
+
+    /// The clean-up merge keeps the newest of a chain, drops a demoted row
+    /// for an older one, and leaves summaries alone.
+    #[tokio::test]
+    async fn sleeptime_merge_keeps_the_newer_memory() {
+        use crate::memory::kind::MemoryKind;
+        let store = MemoryStore::in_memory(mock_embedder()).unwrap();
+        let mut ids = Vec::new();
+        let meta = WriteMeta::for_source(MemorySource::LlmAnnotated);
+        for (scope, text, meta) in [
+            (WriteScope::Workspace, "first words", meta.clone()),
+            (WriteScope::Workspace, "second thoughts", meta.clone()),
+            (WriteScope::Workspace, "third version", meta.clone()),
+            (WriteScope::Workspace, "one summary", meta.clone().with_kind(MemoryKind::Summary)),
+            (WriteScope::Workspace, "two summaries", meta.clone().with_kind(MemoryKind::Summary)),
+            (WriteScope::Global, "older and trusted", meta.clone()),
+            (WriteScope::Global, "newer but flagged", meta.clone().with_trust_score(0.35)),
+        ] {
+            match store.store_scoped(&scope, text, &meta).await.unwrap() {
+                StoreResult::Inserted(id) => ids.push(id),
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+        store.sleeptime_near_dup_merge(0.0, false).await.unwrap();
+        let mut left = Vec::new();
+        for id in &ids {
+            left.push(store.get_content(*id).await.unwrap().is_some());
+        }
+        assert_eq!(left, [false, false, true, true, true, true, false]);
     }
 
     /// C2.2: a `user_redaction` audit row is one-way; restore refuses
