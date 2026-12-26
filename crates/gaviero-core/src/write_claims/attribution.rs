@@ -1,8 +1,9 @@
 //! The decision rule: whose change is this?
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::journal::{Before, Claim, WriterInfo, WriterKind, claim_key};
+use crate::write_trace::TraceLine;
 
 /// Every writer relevant to a window, read once.
 #[derive(Debug, Clone, Default)]
@@ -16,6 +17,10 @@ pub struct WriterRecord {
     /// `None` while the writer runs.
     pub effective_end_ns: Option<i64>,
     pub claims: Vec<Claim>,
+    /// Its traced writes, in the order they were noted.
+    pub trace: Vec<TraceLine>,
+    /// The old contents the trace names, each under its SHA-256.
+    pub objects_dir: PathBuf,
 }
 
 /// How a changed file relates to one writer's window. Label lists are

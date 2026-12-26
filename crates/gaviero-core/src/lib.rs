@@ -41,6 +41,7 @@ pub mod validation_gate;
 pub mod workspace;
 pub mod write_claims;
 pub mod write_gate;
+pub mod write_trace;
 
 // Re-export tree-sitter types for downstream crates
 pub use ::tree_sitter::InputEdit;

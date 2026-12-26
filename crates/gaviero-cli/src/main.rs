@@ -561,6 +561,11 @@ struct Cli {
     #[arg(long = "hook", value_name = "PROVIDER:EVENT")]
     hook: Option<String>,
 
+    /// Write tracer (internal): gaviero starts one beside an agent and talks
+    /// to it on stdin (`gaviero_core::write_trace`).
+    #[arg(long = "write-tracer", hide = true)]
+    write_tracer: bool,
+
     /// Layer-4 MCP reach probe: spawn each vendor CLI, ask it to call
     /// `memory_ping` at depth 0 and (when supported) depth 1, persist
     /// `<repo>/.gaviero/mcp_reach.json`, print the table, and exit.
@@ -3539,6 +3544,11 @@ async fn main() -> Result<()> {
     // tracing, the job object and any workspace setup.
     if let Some(arg) = &cli.hook {
         return run_hook(arg);
+    }
+    // Every write of the agent waits for this process, and it must not end
+    // before the agent does: no logging, no job object, nothing to clean up.
+    if cli.write_tracer {
+        return gaviero_core::write_trace::run_helper_on_stdin();
     }
 
     // Initialize tracing: JSON to file when --trace is set, human-readable to stderr otherwise.

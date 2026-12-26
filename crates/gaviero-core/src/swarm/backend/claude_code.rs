@@ -90,6 +90,7 @@ impl AgentBackend for ClaudeCodeBackend {
                 false,
             )
             .map(Box::new),
+            claims: request.claims.clone(),
             ..AgentOptions::default()
         };
 

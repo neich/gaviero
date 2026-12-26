@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime};
 use super::*;
 use crate::turn_capture::now_ns;
 use crate::turn_capture::store::hash_bytes;
+use crate::write_trace::TraceLine;
 
 type R = anyhow::Result<()>;
 
@@ -202,6 +203,8 @@ fn gc_removes_writers_past_ttl_and_dead_pids() -> R {
         roots: vec![f.ws.clone()],
         started_ns: 1,
         ended_ns: None,
+        conv: None,
+        parent: None,
     };
     let wpath = f.journal.dir().join("dead.writer.json");
     let cpath = f.journal.dir().join("dead.claims.ndjson");
@@ -519,6 +522,249 @@ fn proves_change_needs_a_known_differing_before() {
     assert!(proves_change(&Before::Hash("a".into()), Some("b")));
     assert!(proves_change(&Before::Hash("a".into()), None));
     assert!(!proves_change(&Before::Hash("a".into()), Some("a")));
+}
+
+fn trace_of<'a>(snap: &'a JournalSnapshot, id: &str) -> &'a WriterRecord {
+    snap.writers.iter().find(|w| w.info.id == id).expect("writer in snapshot")
+}
+
+#[test]
+fn an_old_writer_file_still_loads() -> R {
+    let f = fx()?;
+    std::fs::create_dir_all(f.journal.dir())?;
+    let json = format!(
+        r#"{{"id":"old","kind":"chat_turn","label":"chat 'x'","pid":{},"roots":[],"started_ns":5,"ended_ns":null}}"#,
+        std::process::id()
+    );
+    std::fs::write(f.journal.dir().join("old.writer.json"), json)?;
+    let snap = f.journal.snapshot(0);
+    let old = trace_of(&snap, "old");
+    assert_eq!((&old.info.conv, &old.info.parent), (&None, &None));
+    assert!(old.trace.is_empty());
+    Ok(())
+}
+
+#[test]
+fn record_before_keeps_the_old_content() -> R {
+    let f = fx()?;
+    let w = f
+        .journal
+        .register_for("w", WriterKind::ChatTurn, "chat 'x'", vec![f.ws.clone()], Some("conv-1"))?;
+    let p = f.ws.join("a.txt");
+    write(&p, "one");
+    w.record_before(&p);
+    write(&p, "two");
+    w.record_before(&f.ws.join("new.txt"));
+    // The rest of a line that another process is just writing.
+    let trace_path = f.journal.dir().join("w.trace.ndjson");
+    let mut trace = std::fs::read_to_string(&trace_path)?;
+    trace.push_str("{\"t\":\"touch\",\"ke");
+    std::fs::write(&trace_path, trace)?;
+
+    let snap = f.journal.snapshot(0);
+    let rec = trace_of(&snap, "w");
+    assert_eq!(rec.info.conv.as_deref(), Some("conv-1"));
+    let got: Vec<_> = rec
+        .trace
+        .iter()
+        .map(|l| match l {
+            TraceLine::Touch { key, before, stored, dir: false, .. } => {
+                (key.clone(), before.clone(), *stored)
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (claim_key(&p), Before::Hash(h("one")), true),
+            (claim_key(&f.ws.join("new.txt")), Before::Absent, false),
+        ]
+    );
+    assert_eq!(std::fs::read_to_string(rec.objects_dir.join(h("one")))?, "one");
+    assert!(f.journal.snapshot(now_ns() + 1).writers[0].trace.is_empty());
+    // Noting writes is not tracing: nobody watched the agent's processes.
+    assert_eq!(w.trace_state(), TraceState::Off);
+    Ok(())
+}
+
+#[test]
+fn gc_removes_contents_nobody_needs_any_more() -> R {
+    let f = fx()?;
+    let register = |id: &str, kind| f.journal.register(id, kind, id, vec![f.ws.clone()]);
+    write(&f.ws.join("a.txt"), "one");
+    let editor = register("editor", WriterKind::Host)?;
+    let turn = register("turn", WriterKind::ChatTurn)?;
+    let done = register("done", WriterKind::ChatTurn)?;
+    done.record_before(&f.ws.join("a.txt"));
+    done.finish();
+    let trace = f.journal.dir().join("done.trace.ndjson");
+    let objects = f.journal.dir().join("done.objects");
+    let later = now_ns() + 10 * 60 * 1_000_000_000;
+
+    f.journal.gc(later);
+    assert!(trace.exists() && objects.exists(), "a running turn began before its end");
+    turn.finish();
+    f.journal.gc(now_ns());
+    assert!(trace.exists(), "a turn that is just starting may need it");
+    f.journal.gc(later);
+    assert!(!trace.exists() && !objects.exists(), "the editor does not hold it");
+    assert!(f.journal.dir().join("done.writer.json").exists());
+
+    // What is past its time goes whole, whatever it holds.
+    editor.record_before(&f.ws.join("a.txt"));
+    editor.finish();
+    f.journal.gc(now_ns() + 2 * CLAIM_TTL_NS);
+    assert_eq!(std::fs::read_dir(f.journal.dir())?.count(), 0);
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod traced {
+    use super::*;
+    use crate::turn_capture::walk::CaptureScope;
+
+    fn scope(f: &Fx) -> CaptureScope {
+        CaptureScope {
+            roots: vec![f.ws.clone()],
+            ..CaptureScope::default()
+        }
+    }
+
+    fn command(f: &Fx, script: &str) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new("bash");
+        cmd.arg("-c").arg(script).current_dir(&f.ws);
+        cmd
+    }
+
+    /// `false` when the tests themselves are being traced.
+    async fn can_trace(f: &Fx, w: &ClaimWriter) -> anyhow::Result<bool> {
+        let mut cmd = command(f, "true");
+        w.trace_command(&mut cmd);
+        cmd.status().await?;
+        if matches!(w.trace_state(), TraceState::Incomplete(_)) {
+            println!("skipped: this process is already traced");
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    #[tokio::test]
+    async fn a_trace_is_complete_only_when_every_launch_was_attached() -> R {
+        let f = fx()?;
+        let w = f.journal.register("w", WriterKind::ChatTurn, "w", vec![f.ws.clone()])?;
+        let mut cmd = command(&f, "echo $GAVIERO_WRITER_ID");
+        w.trace_command(&mut cmd);
+        assert_eq!(cmd.output().await?.stdout, b"w\n", "the agent's own gaviero runs are its children");
+        assert_eq!(w.trace_state(), TraceState::Off, "nobody asked for a trace");
+
+        let w = f.journal.register("w2", WriterKind::ChatTurn, "w2", vec![f.ws.clone()])?;
+        assert!(w.start_tracing_in_thread(&scope(&f)));
+        assert!(matches!(w.trace_state(), TraceState::Incomplete(_)), "nothing was launched");
+        w.trace_in_process();
+        assert_eq!(w.trace_state(), TraceState::Complete);
+        if !can_trace(&f, &w).await? {
+            return Ok(());
+        }
+        let mut cmd = command(&f, "echo x > a.txt");
+        w.trace_command(&mut cmd);
+        assert!(cmd.status().await?.success());
+        assert_eq!(w.trace_state(), TraceState::Complete);
+        assert!(!w.tracer_died());
+        let snap = f.journal.snapshot(0);
+        assert!(
+            matches!(&trace_of(&snap, "w2").trace[..],
+                [TraceLine::Touch { key, .. }] if *key == claim_key(&f.ws.join("a.txt")))
+        );
+
+        // A process that another tracer already watches stays without ours.
+        let outer = f.journal.register("outer", WriterKind::ChatTurn, "o", vec![f.ws.clone()])?;
+        assert!(outer.start_tracing_in_thread(&scope(&f)));
+        let mut cmd = command(&f, "true");
+        outer.trace_command(&mut cmd);
+        w.trace_command(&mut cmd);
+        assert!(cmd.status().await?.success());
+        assert_eq!(outer.trace_state(), TraceState::Complete);
+        assert_eq!(
+            w.trace_state(),
+            TraceState::Incomplete("1 of 3 agent processes ran untraced".into())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_dead_helper_makes_the_trace_incomplete() -> R {
+        let f = fx()?;
+        let w = f.journal.register("w", WriterKind::ChatTurn, "w", vec![f.ws.clone()])?;
+        assert!(!w.start_tracing_from(Path::new("/bin/false"), &scope(&f)));
+        assert!(matches!(w.trace_state(), TraceState::Incomplete(why) if why.contains("started")));
+
+        // It gets ready, and ends at the next thing it is told. Written by
+        // another process: this one must not have it open when it starts.
+        let helper = f.ws.join("helper");
+        let source = "#!/usr/bin/env python3\nimport socket\ns = socket.socket(fileno=0)\n\
+                      s.recv(1 << 18)\ns.send(b'R')\ns.recv(16)\n";
+        let made = std::process::Command::new("sh")
+            .args(["-c", "printf %s \"$2\" > \"$1\" && chmod +x \"$1\"", "sh"])
+            .arg(&helper)
+            .arg(source)
+            .status()?;
+        assert!(made.success());
+        let w = f.journal.register("w2", WriterKind::ChatTurn, "w2", vec![f.ws.clone()])?;
+        assert!(w.start_tracing_from(&helper, &scope(&f)));
+        w.trace_in_process();
+        assert!(!w.tracer_died());
+        assert!(matches!(w.trace_state(), TraceState::Incomplete(why) if why.contains("stopped")));
+        for _ in 0..100 {
+            if w.tracer_died() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(w.tracer_died());
+        // What starts now can still write.
+        let mut cmd = command(&f, "echo x > a.txt");
+        w.trace_command(&mut cmd);
+        assert!(cmd.status().await?.success());
+        w.finish();
+        assert!(!w.tracer_died(), "the turn is over");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gc_keeps_a_trace_that_is_still_written() -> R {
+        let f = fx()?;
+        let w = f.journal.register("w", WriterKind::ChatTurn, "w", vec![f.ws.clone()])?;
+        assert!(w.start_tracing_in_thread(&scope(&f)));
+        if !can_trace(&f, &w).await? {
+            return Ok(());
+        }
+        let script = "echo a > a.txt; setsid bash -c 'sleep 1; echo b > b.txt' \
+                      </dev/null >/dev/null 2>&1 &";
+        let mut cmd = command(&f, script);
+        w.trace_command(&mut cmd);
+        cmd.status().await?;
+        drop(cmd);
+        w.finish();
+        let ended = now_ns();
+        let trace = f.journal.dir().join("w.trace.ndjson");
+        let later = || now_ns() + 10 * 60 * 1_000_000_000;
+        f.journal.gc(later());
+        assert!(trace.exists(), "a process of the turn still runs");
+        for _ in 0..200 {
+            if std::fs::read_to_string(&trace)?.contains("\"end\"") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let snap = f.journal.snapshot(ended);
+        let left = trace_of(&snap, "w");
+        assert_eq!(left.trace.len(), 1, "its write after the turn's end is there: {left:?}");
+        assert!(left.effective_end_ns.is_some_and(|e| e > ended));
+        f.journal.gc(later());
+        assert!(!trace.exists());
+        Ok(())
+    }
 }
 
 #[test]

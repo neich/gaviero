@@ -19,7 +19,7 @@
 //! What stays out of the listing is remembered too ([`Hidden`]): once a rule
 //! is gone, a later walk lists files that were there all along.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -181,9 +181,15 @@ fn walk_root(root: &Path, scope: &CaptureScope, seen: &mut Seen) {
 const GAVIERO_CONTENT_DIRS: &[&str] = &[crate::scripts::SCRIPTS_SUBDIR, "skills"];
 
 /// `folder` resolved under `root`, if it is a root-relative path to an
-/// existing directory. Absolute paths and `..` are refused so an entry can
-/// never widen the capture past the workspace folder.
+/// existing directory.
 fn included_dir(root: &Path, folder: &str) -> Option<PathBuf> {
+    included_path(root, folder).filter(|dir| dir.is_dir())
+}
+
+/// `folder` resolved under `root`, whether or not it exists. Absolute paths
+/// and `..` are refused so an entry can never widen the capture past the
+/// workspace folder.
+fn included_path(root: &Path, folder: &str) -> Option<PathBuf> {
     let folder = folder.trim().trim_end_matches(['/', '\\']);
     if folder.is_empty() {
         return None;
@@ -196,8 +202,7 @@ fn included_dir(root: &Path, folder: &str) -> Option<PathBuf> {
         );
         return None;
     }
-    let dir = root.join(rel);
-    dir.is_dir().then_some(dir)
+    Some(root.join(rel))
 }
 
 /// Every file under `dir`, ignore files disregarded; `.git/`, `.gaviero/` and
@@ -338,6 +343,235 @@ pub(crate) fn mtime_ns(meta: &std::fs::Metadata) -> i64 {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
         .unwrap_or(0)
+}
+
+/// Where one path stands in the capture ([`PathFilter::place_as`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// Under no root.
+    Outside,
+    /// In `.git/`, or in the part of `.gaviero/` that is runtime state.
+    Skipped,
+    /// Hidden by an ignore file or `files.exclude`: the topmost hidden
+    /// folder, or the file itself.
+    Ignored(PathBuf),
+    /// The walk lists a file there.
+    Listed,
+}
+
+/// Answers for one path what [`walk`] answers for a whole folder, by the same
+/// rules. Paths are canonical and absolute. The ignore files read so far are
+/// kept until [`Self::forget`].
+pub(crate) struct PathFilter {
+    roots: Vec<FilterRoot>,
+    rules: Rules,
+}
+
+struct FilterRoot {
+    root: PathBuf,
+    excluder: Option<Gitignore>,
+    settings: PathBuf,
+    /// Folders walked whole: where each one really is (it can be a link), and
+    /// its path under `root`, which `files.exclude` is matched against.
+    whole: Vec<(PathBuf, PathBuf)>,
+    dirs: HashMap<PathBuf, Entered>,
+}
+
+/// What the walk does with an entry of a folder it lists.
+#[derive(Debug, Clone)]
+enum Entered {
+    Walked,
+    /// A sensitive name: listed, with everything in it.
+    Whole,
+    Skipped,
+    Ignored(PathBuf),
+}
+
+impl PathFilter {
+    pub(crate) fn new(scope: &CaptureScope) -> Self {
+        let real = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
+        let roots = scope
+            .roots
+            .iter()
+            .map(|root| {
+                let root = real(root.clone());
+                let state = root.join(".gaviero");
+                // Existing or not: the turn may create them.
+                let whole = scope
+                    .include_ignored
+                    .iter()
+                    .filter_map(|folder| included_path(&root, folder))
+                    .chain(GAVIERO_CONTENT_DIRS.iter().map(|sub| state.join(sub)))
+                    .map(|named| (real(named.clone()), named))
+                    .collect();
+                FilterRoot {
+                    excluder: build_excluder(&root, &scope.excludes),
+                    settings: real(state).join("settings.json"),
+                    whole,
+                    dirs: HashMap::new(),
+                    root,
+                }
+            })
+            .collect();
+        Self {
+            roots,
+            rules: Rules::default(),
+        }
+    }
+
+    /// Where `path` stands now.
+    #[cfg(test)]
+    pub(crate) fn place(&mut self, path: &Path) -> Place {
+        let is_dir = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+        self.place_as(path, is_dir)
+    }
+
+    /// Where `path` stands, or would stand if it was there: `is_dir` says
+    /// what it is.
+    pub(crate) fn place_as(&mut self, path: &Path, is_dir: bool) -> Place {
+        let mut best = Place::Outside;
+        for root in &mut self.roots {
+            match root.place(&mut self.rules, path, is_dir) {
+                Place::Listed => return Place::Listed,
+                found @ Place::Ignored(_) if !matches!(best, Place::Ignored(_)) => best = found,
+                Place::Skipped if best == Place::Outside => best = Place::Skipped,
+                _ => {}
+            }
+        }
+        best
+    }
+
+    /// Read the ignore files again: one of them changed.
+    pub(crate) fn forget(&mut self) {
+        self.rules = Rules::default();
+        for root in &mut self.roots {
+            root.dirs.clear();
+        }
+    }
+}
+
+impl FilterRoot {
+    fn place(&mut self, rules: &mut Rules, path: &Path, is_dir: bool) -> Place {
+        if path == self.settings || path == self.root || self.in_whole_folder(path, is_dir) {
+            return Place::Listed;
+        }
+        if !path.starts_with(&self.root) {
+            return Place::Outside;
+        }
+        let Some(parent) = path.parent() else {
+            return Place::Outside;
+        };
+        let entered = match self.dir(rules, parent) {
+            Entered::Walked => self.entry(rules, path, is_dir),
+            other => other,
+        };
+        match entered {
+            Entered::Walked | Entered::Whole => Place::Listed,
+            Entered::Skipped => Place::Skipped,
+            Entered::Ignored(top) => Place::Ignored(top),
+        }
+    }
+
+    /// The rule of [`walk_included`].
+    fn in_whole_folder(&self, path: &Path, is_dir: bool) -> bool {
+        self.whole.iter().any(|(real, named)| {
+            let Ok(rel) = path.strip_prefix(real) else {
+                return false;
+            };
+            let mut at = named.clone();
+            let mut parts = rel.components().peekable();
+            if parts.peek().is_none() {
+                return false;
+            }
+            while let Some(part) = parts.next() {
+                at.push(part);
+                let dir = is_dir || parts.peek().is_some();
+                if (dir && always_skipped(part.as_os_str()))
+                    || is_excluded(&self.excluder, &self.root, &at, dir)
+                {
+                    return false;
+                }
+            }
+            true
+        })
+    }
+
+    /// What the walk does with the folder `dir`, which is `root` or below it.
+    fn dir(&mut self, rules: &mut Rules, dir: &Path) -> Entered {
+        if dir == self.root {
+            return Entered::Walked;
+        }
+        if let Some(known) = self.dirs.get(dir) {
+            return known.clone();
+        }
+        let entered = match dir.parent() {
+            Some(parent) => match self.dir(rules, parent) {
+                Entered::Walked => self.entry(rules, dir, true),
+                other => other,
+            },
+            None => Entered::Skipped,
+        };
+        self.dirs.insert(dir.to_path_buf(), entered.clone());
+        entered
+    }
+
+    /// What the walk does with an entry of a folder it lists: the rules of
+    /// [`walk_root`] and [`sweep_dir`].
+    fn entry(&self, rules: &mut Rules, path: &Path, is_dir: bool) -> Entered {
+        let name = path.file_name().unwrap_or_default();
+        if is_dir && always_skipped(name) {
+            Entered::Skipped
+        } else if sensitive_match(Path::new(name)).is_some() {
+            Entered::Whole
+        } else if is_excluded(&self.excluder, &self.root, path, is_dir)
+            || rules.hide(path, is_dir)
+        {
+            Entered::Ignored(path.to_path_buf())
+        } else {
+            Entered::Walked
+        }
+    }
+}
+
+/// The ignore files, per folder: `.ignore` wins over `.gitignore`.
+#[derive(Default)]
+struct Rules(HashMap<PathBuf, (Option<Gitignore>, Option<Gitignore>)>);
+
+impl Rules {
+    fn of(&mut self, dir: &Path) -> &(Option<Gitignore>, Option<Gitignore>) {
+        self.0.entry(dir.to_path_buf()).or_insert_with(|| {
+            let load = |name: &str| {
+                let file = dir.join(name);
+                if !file.is_file() {
+                    return None;
+                }
+                let mut builder = GitignoreBuilder::new(dir);
+                builder.add(&file);
+                builder.build().ok()
+            };
+            (load(".ignore"), load(".gitignore"))
+        })
+    }
+
+    /// Whether a rule hides `path` itself (not: a folder above it).
+    fn hide(&mut self, path: &Path, is_dir: bool) -> bool {
+        let mut git = None;
+        for dir in path.ancestors().skip(1) {
+            let (ignore, gitignore) = self.of(dir);
+            if let Some(m) = ignore.as_ref().map(|r| r.matched(path, is_dir))
+                && !m.is_none()
+            {
+                return m.is_ignore();
+            }
+            if git.is_none()
+                && let Some(m) = gitignore.as_ref().map(|r| r.matched(path, is_dir))
+                && !m.is_none()
+            {
+                git = Some(m.is_ignore());
+            }
+        }
+        git.unwrap_or(false)
+    }
 }
 
 #[cfg(test)]
@@ -552,5 +786,119 @@ mod tests {
         assert!(!hidden.contains(&root.join("member/new.rs")));
         assert!(!hidden.contains(&root.join("docs/private/new.md")));
         assert!(hidden.contains(&root.join("docs/other.md")));
+    }
+
+    /// Every file and folder below `dir`, links not followed.
+    fn on_disk(dir: &Path) -> Vec<PathBuf> {
+        walkdir::WalkDir::new(dir)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.into_path())
+            .collect()
+    }
+
+    #[test]
+    fn path_filter_agrees_with_the_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(top.join(".gitignore"), "from-above/\n").unwrap();
+        let root = top.join("root");
+        for rel in [
+            "src/lib.rs",
+            "src/a.log",
+            "src/keep.log",
+            "src/gen/x.rs",
+            "src/gen/keep.rs",
+            "from-above/x",
+            "target/debug/x",
+            "target/.env",
+            ".env",
+            ".ssh/config",
+            ".ssh/deep/key",
+            "excluded/x",
+            "docs/private/notes.md",
+            "docs/private/tmp/x",
+            "docs/other/notes.md",
+            "docs/both.txt",
+            ".gaviero/settings.json",
+            ".gaviero/dsl/x.gaviero",
+            ".gaviero/skills/a/SKILL.md",
+            ".gaviero/turns/x",
+            ".gaviero/plans/next.md",
+            ".git/HEAD",
+            "sub/.git/HEAD",
+        ] {
+            write(&root, rel);
+        }
+        std::fs::write(root.join(".gitignore"), "target/\n*.log\n.env\n.ssh/\n").unwrap();
+        std::fs::write(root.join("src/.gitignore"), "!keep.log\n/gen/*\n!/gen/keep.rs\n").unwrap();
+        std::fs::write(root.join("docs/.gitignore"), "private/\n!both.txt\n").unwrap();
+        std::fs::write(root.join("docs/.ignore"), "other/\nboth.txt\n").unwrap();
+
+        let member = root.join("docs/other");
+        for roots in [vec![root.clone()], vec![root.clone(), member]] {
+            let scope = CaptureScope {
+                roots,
+                excludes: vec!["excluded/".into(), "tmp/".into()],
+                include_ignored: vec!["docs/private/".into(), ".gaviero/plans".into()],
+            };
+            let listed = walk(&scope);
+            let mut filter = PathFilter::new(&scope);
+            let mut seen = [0, 0];
+            for file in on_disk(&top) {
+                let is_listed = filter.place(&file) == Place::Listed;
+                assert_eq!(is_listed, listed.contains_key(&file), "{}", file.display());
+                seen[usize::from(is_listed)] += 1;
+            }
+            assert!(seen[0] >= 9 && seen[1] >= 13, "the fixture lost its point: {seen:?}");
+        }
+    }
+
+    #[test]
+    fn path_filter_names_the_top_ignored_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        for rel in ["target/debug/x", ".git/HEAD", ".gaviero/turns/x", "late/x"] {
+            write(&root, rel);
+        }
+        std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        let mut filter = PathFilter::new(&scope(&root));
+        assert_eq!(filter.place(&root.join("target/debug/x")), Place::Ignored(root.join("target")));
+        assert_eq!(filter.place(&root.join("target")), Place::Ignored(root.join("target")));
+        assert_eq!(filter.place(&root.join(".git/HEAD")), Place::Skipped);
+        assert_eq!(filter.place(&root.join(".gaviero/turns/x")), Place::Skipped);
+        assert_eq!(filter.place(Path::new("/somewhere/else")), Place::Outside);
+        // Not there yet: `target/` hides a folder of that name, not a file.
+        std::fs::remove_dir_all(root.join("target")).unwrap();
+        assert_eq!(filter.place_as(&root.join("target"), true), Place::Ignored(root.join("target")));
+        assert_eq!(filter.place(&root.join("target")), Place::Listed);
+
+        assert_eq!(filter.place(&root.join("late/x")), Place::Listed);
+        std::fs::write(root.join(".gitignore"), "late/\n").unwrap();
+        filter.forget();
+        assert_eq!(filter.place(&root.join("late/x")), Place::Ignored(root.join("late")));
+    }
+
+    /// The walk enters an included folder that is a link, and the writes made
+    /// there are known by where the files really are.
+    #[cfg(unix)]
+    #[test]
+    fn path_filter_knows_an_included_folder_behind_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        write(&top, "root/a.rs");
+        write(&top, "elsewhere/plan.md");
+        write(&top, "elsewhere/tmp/x");
+        std::os::unix::fs::symlink(top.join("elsewhere"), top.join("root/plans")).unwrap();
+        let scope = CaptureScope {
+            excludes: vec!["tmp/".into()],
+            include_ignored: vec!["plans".into()],
+            ..scope(&top.join("root"))
+        };
+        assert!(walk(&scope).contains_key(&top.join("root/plans/plan.md")));
+        let mut filter = PathFilter::new(&scope);
+        assert_eq!(filter.place(&top.join("elsewhere/plan.md")), Place::Listed);
+        assert_eq!(filter.place(&top.join("elsewhere/tmp/x")), Place::Outside);
     }
 }
