@@ -3,6 +3,7 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -23,6 +24,9 @@ use crate::state::Relay;
 const MAX_CONTROL_MESSAGE: usize = 64 * 1024;
 /// Data frames carry TLS records (≤ 16 KiB each) in ≤ 64 KiB chunks.
 const MAX_DATA_MESSAGE: usize = 256 * 1024;
+/// Longest keepalive a phone may ask for; nginx (`deploy/nginx-site.conf`)
+/// drops a stream that is silent for 10 minutes.
+const MAX_PHONE_KEEPALIVE: Duration = Duration::from_secs(480);
 /// Notifications per control connection, refilled every second.
 const NOTIFY_BURST: u32 = 20;
 
@@ -190,6 +194,9 @@ struct StreamQuery {
     /// The epoch the phone's `since` belongs to; a different one (relay
     /// restarted) makes `since` meaningless, so everything stored is sent.
     epoch: Option<String>,
+    /// Seconds between keepalive lines. Every line wakes the phone's radio,
+    /// so a phone on battery asks for a longer period than the default.
+    keepalive: Option<u64>,
 }
 
 fn line(event: &PhoneEvent) -> Bytes {
@@ -228,7 +235,11 @@ async fn phone_stream(
         .unwrap_or(since);
     let replay: Vec<Bytes> = replay.iter().map(line).collect();
 
-    let mut tick = tokio::time::interval(relay.cfg.keepalive);
+    let keepalive = match query.keepalive {
+        Some(secs) => Duration::from_secs(secs).min(MAX_PHONE_KEEPALIVE).max(relay.cfg.keepalive),
+        None => relay.cfg.keepalive,
+    };
+    let mut tick = tokio::time::interval(keepalive);
     tick.reset(); // first keepalive after one period, not immediately
     let live = stream::unfold((rx, tick, last_id), |(mut rx, mut tick, mut last)| async move {
         loop {
@@ -241,6 +252,7 @@ async fn phone_stream(
                             }
                             last = *id;
                         }
+                        tick.reset(); // any line proves the stream is alive
                         return Some((line(&event), (rx, tick, last)));
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,

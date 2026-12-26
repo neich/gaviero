@@ -8,7 +8,8 @@
 //! * Host data: WebSocket `GET /v1/data/{nonce}`, binary frames carrying
 //!   the phone's raw TLS bytes in both directions.
 //! * Phone notifications: `GET /v1/phone/stream?since=<id>&epoch=<e>`, one
-//!   [`PhoneEvent`] JSON object per line (NDJSON), keepalive lines included.
+//!   [`PhoneEvent`] JSON object per line (NDJSON), keepalive lines included
+//!   (`&keepalive=<seconds>` asks for a longer period).
 //! * Phone live control: raw TLS on the relay's splice port, routed by SNI.
 //!
 //! Every HTTP/WebSocket endpoint requires `Authorization: Bearer <secret>`.

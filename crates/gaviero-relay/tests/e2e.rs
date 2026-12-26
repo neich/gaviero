@@ -316,6 +316,29 @@ async fn notifications_reach_phones_live_and_on_replay() {
     rig.client.shutdown();
 }
 
+/// A phone on battery asks for fewer keepalive lines; one that does not ask
+/// gets the relay's own period.
+#[tokio::test]
+async fn a_phone_chooses_a_longer_keepalive() {
+    let mut cfg = Config::new(SECRET);
+    cfg.http_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.splice_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.keepalive = Duration::from_millis(100);
+    let relay = gaviero_relay::start(cfg).await.unwrap();
+    let http = relay.http_addr;
+    let first_keepalive = async |query: &str| {
+        let start = std::time::Instant::now();
+        read_stream_until(http, query, SECRET, |v| v["type"] == "keepalive").await;
+        start.elapsed()
+    };
+    let (default, longer) = tokio::join!(
+        first_keepalive("since=0"),
+        first_keepalive("since=0&keepalive=2"),
+    );
+    assert!(default < Duration::from_secs(1), "{default:?}");
+    assert!(longer >= Duration::from_secs(2), "{longer:?}");
+}
+
 #[tokio::test]
 async fn a_wrong_secret_is_reported_not_retried_silently() {
     let rig = rig_with_secret("not-the-relay-secret-at-all").await;
