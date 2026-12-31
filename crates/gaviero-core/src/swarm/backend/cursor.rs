@@ -168,11 +168,18 @@ impl AgentBackend for CursorBackend {
             prepare_cursor_prompt(&request.workspace_root, &combined_prompt)?;
 
         // Read policy: Cursor honours hooks, not `cli.json` Read denies.
-        if let Err(e) = crate::agent_guard::cursor::ensure_cursor_hooks(
+        match crate::agent_guard::cursor::ensure_cursor_hooks(
             &request.workspace_root,
             &crate::mcp::resolver::resolve_cli_binary(),
         ) {
-            tracing::warn!(target: "backend.cursor", error = %e, "could not write .cursor/hooks.json");
+            Ok(changed) => {
+                if let (Some(path), Some(c)) = (changed, &request.claims) {
+                    c.writer.record(&FileWrite::unknown(path));
+                }
+            }
+            Err(e) => {
+                tracing::warn!(target: "backend.cursor", error = %e, "could not write .cursor/hooks.json");
+            }
         }
         let mut cmd = crate::util::spawn::agent_command("agent");
         let mcp_json = request.workspace_root.join(".cursor/mcp.json");
@@ -201,6 +208,9 @@ impl AgentBackend for CursorBackend {
 
         let prompt_len = combined_prompt.len();
         let spilled = prompt_tempfile.is_some();
+        if let Some(c) = &request.claims {
+            c.writer.trace_command(&mut cmd);
+        }
         let mut child = cmd.spawn().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 anyhow::anyhow!(

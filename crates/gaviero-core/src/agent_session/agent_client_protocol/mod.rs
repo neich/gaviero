@@ -224,7 +224,10 @@ impl AcpClientSession {
         }
         // dsh: everything below is the original dsh path, unchanged.
         let spec = DshLaunchSpec::from_workspace_root(&self.workspace_root, &self.extra);
-        let cmd = spec.build_command(&self.workspace_root, &self.additional_roots)?;
+        let mut cmd = spec.build_command(&self.workspace_root, &self.additional_roots)?;
+        if let Some(c) = &self.options.claims {
+            c.writer.trace_command(&mut cmd);
+        }
         let rpc = JsonRpcChild::spawn(cmd).await.with_context(|| {
             format!(
                 "spawning dsh ACP agent `{}` (install `@deepseek-ai/dsh` and use `dsh --profile acp`, or set providers.dsh.command)",
@@ -372,23 +375,36 @@ impl AcpClientSession {
     /// * agy hosts stdio and HTTP MCP entries alike (`McpTransport::AcpSession`).
     async fn start_agy(&mut self) -> Result<bool> {
         // gaviero's read/tool policy for agy lives in `.agents/hooks.json`.
-        // The TUI writes it at startup, so this is normally a no-op; it runs
-        // before `send_turn` takes its git baseline, so a swarm worktree never
-        // reconciles these files as the agent's writes.
+        // With host capture the TUI has written it before the turn, so this is
+        // normally a no-op; it runs before `send_turn` takes its git baseline,
+        // so a swarm worktree never reconciles these files as the agent's
+        // writes.
         let cli = crate::mcp::resolver::resolve_cli_binary();
+        let claims = self.options.claims.as_ref().filter(|_| !self.options.host_capture);
         for root in std::iter::once(&self.workspace_root).chain(self.additional_roots.iter()) {
-            if let Err(e) = crate::agent_guard::agy::ensure_agy_files(root, &cli) {
-                tracing::warn!(error = %e, root = %root.display(), "agy: could not write .agents/hooks.json");
+            match crate::agent_guard::agy::ensure_agy_files(root, &cli) {
+                Ok(changed) => {
+                    let changed = changed.into_iter().map(crate::write_claims::FileWrite::unknown);
+                    if let Some(c) = claims {
+                        c.writer.record_all(&changed.collect::<Vec<_>>());
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, root = %root.display(), "agy: could not write .agents/hooks.json");
+                }
             }
         }
         let spec = AgyLaunchSpec::from_workspace_root(&self.workspace_root, &self.extra);
         // agy's hooks cannot ask, so a write elsewhere is refused.
         let writes = WriteRail::resolve(&self.workspace_root, &self.additional_roots, false);
-        let cmd = spec.build_command(
+        let mut cmd = spec.build_command(
             &self.workspace_root,
             &self.options.session_read_folders,
             writes,
         )?;
+        if let Some(c) = &self.options.claims {
+            c.writer.trace_command(&mut cmd);
+        }
         let rpc = JsonRpcChild::spawn(cmd).await.with_context(|| {
             format!(
                 "spawning agy ACP agent `{}` (install the Antigravity CLI and sign in with `agy`, or set providers.agy.command)",
@@ -1636,8 +1652,38 @@ struct PreTurnContent {
     known: HashMap<PathBuf, Option<String>>,
     /// Paths that were dirty at turn start but could not be read (binary,
     /// oversized, over budget). A change to one of these has no reconstructible
-    /// baseline, so the reconciler must leave the agent's bytes in place.
-    unknown: HashSet<PathBuf>,
+    /// baseline, so the reconciler must leave the agent's bytes in place. The
+    /// stamp only says whether there was one.
+    unknown: HashMap<PathBuf, Option<Stamp>>,
+}
+
+/// Size and modification time of a file.
+type Stamp = (u64, std::time::SystemTime);
+
+async fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+impl PreTurnContent {
+    /// The files among them that are not what they were when the turn began.
+    /// Git does not tell: they were dirty before, and may still be. Without
+    /// gaviero's own state, which changes all the time.
+    async fn changed(&self, root: &Path) -> Vec<PathBuf> {
+        let mut changed = Vec::new();
+        for (rel, before) in &self.known {
+            if read_text_capped(&root.join(rel)).await.ok().as_ref() != Some(before) {
+                changed.push(rel.clone());
+            }
+        }
+        for (rel, before) in &self.unknown {
+            if stamp(&root.join(rel)).await != *before {
+                changed.push(rel.clone());
+            }
+        }
+        changed.retain(|rel| !crate::turn_capture::walk::is_runtime_state(rel));
+        changed
+    }
 }
 
 /// Capture the pre-turn content of the currently-dirty paths.
@@ -1661,7 +1707,7 @@ async fn capture_pre_turn_content(root: &Path, dirty: &HashSet<PathBuf>) -> PreT
                 path = %rel.display(),
                 "dsh: pre-turn baseline budget exhausted; this path will not be reconciled"
             );
-            state.unknown.insert(rel.clone());
+            state.unknown.insert(rel.clone(), stamp(&abs).await);
             continue;
         }
         budget = budget.saturating_sub(size);
@@ -1674,7 +1720,7 @@ async fn capture_pre_turn_content(root: &Path, dirty: &HashSet<PathBuf>) -> PreT
                     path = %rel.display(),
                     "dsh: no pre-turn baseline ({e:#}); a change here will be left in place"
                 );
-                state.unknown.insert(rel.clone());
+                state.unknown.insert(rel.clone(), stamp(&abs).await);
             }
         }
     }
@@ -1720,8 +1766,9 @@ fn index_content(root: &Path, rel: &Path) -> Option<Option<String>> {
 /// the Write Gate.
 ///
 /// Detection is the turn's git dirty-set (minus what the child asked the host
-/// to write), which says *which* files changed but not *what* changed. To make
-/// the change reviewable, each path is:
+/// to write), which says *which* files changed but not *what* changed, plus
+/// the files that were dirty before and hold something else now
+/// ([`PreTurnContent::changed`]). To make the change reviewable, each path is:
 ///
 /// 1. mapped to its pre-turn content — the [`PreTurnContent`] baseline for a
 ///    path that was already dirty, git's index for one that was clean, absence
@@ -1730,11 +1777,10 @@ fn index_content(root: &Path, rel: &Path) -> Option<Option<String>> {
 /// 3. re-submitted as a `WriteProposal` carrying the real diff.
 ///
 /// The gate then owns the change, which is what makes the mode meaningful:
-/// `AutoAccept` writes it straight back (headless/swarm callers observe the
-/// same tree as before this pass existed), while `Deferred` / `Interactive` /
-/// `RejectAll` leave the tree at its pre-turn state until a human accepts. A
-/// path the gate refuses (sensitive, out of scope) therefore stays restored —
-/// the refusal *is* the rejection.
+/// `Deferred` / `Interactive` / `RejectAll` leave the tree at its pre-turn
+/// state until a human accepts. A path the gate refuses (sensitive, out of
+/// scope) therefore stays restored — the refusal *is* the rejection. In
+/// `AutoAccept` nothing is restored or proposed: the paths are only returned.
 ///
 /// Returns the paths that still carry the agent's bytes: ones whose baseline
 /// could not be established (binary, oversized, unknown git state), and ones
@@ -1761,7 +1807,7 @@ async fn reconcile_out_of_band_writes(
     let mut writes = Vec::new();
 
     for rel in ordered {
-        if pre_turn.unknown.contains(&rel) {
+        if pre_turn.unknown.contains_key(&rel) {
             tracing::warn!(
                 path = %rel.display(),
                 "dsh: no usable pre-turn baseline for a path the agent wrote directly;                  leaving it in place unreviewed"
@@ -2011,11 +2057,9 @@ impl AgentSession for AcpClientSession {
                         tokio::task::spawn_blocking(move || git_dirty_roots(&dirty_roots_after))
                             .await
                             .unwrap_or_default();
-                    let extra: Vec<PathBuf> = after
-                        .difference(&before_dirty)
-                        .filter(|p| !live.gate_written.contains(*p))
-                        .cloned()
-                        .collect();
+                    let mut extra = pre_turn.changed(&workspace_root).await;
+                    extra.extend(after.difference(&before_dirty).cloned());
+                    extra.retain(|p| !live.gate_written.contains(p));
                     let extra = edits::drop_claimed_elsewhere(
                         extra,
                         claims.as_ref(),

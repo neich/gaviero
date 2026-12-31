@@ -151,6 +151,9 @@ impl AgentBackend for CodexBackend {
             .kill_on_drop(true);
 
         let prompt_len = combined_prompt.len();
+        if let Some(c) = &request.claims {
+            c.writer.trace_command(&mut cmd);
+        }
         let mut child = cmd.spawn().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 anyhow::anyhow!(

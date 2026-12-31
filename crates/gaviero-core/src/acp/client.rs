@@ -163,6 +163,7 @@ impl AcpPipeline {
                 exposed_tools: None,
                 write_gate: None,
                 claims: None,
+                mcp: None,
             };
             executor::complete_to_write_gate(
                 &*backend,
@@ -324,6 +325,7 @@ pub(crate) async fn propose_write(
     if let Some(action) = auto_accept_result {
         match action {
             AutoAcceptAction::Write { path, content } => {
+                observer.on_file_write_begins(&path);
                 let claim = crate::write_claims::FileWrite::before_now(&path);
                 if let Some(parent) = path.parent() {
                     tokio::fs::create_dir_all(parent)
@@ -336,6 +338,7 @@ pub(crate) async fn propose_write(
                 observer.on_files_written(std::slice::from_ref(&claim));
             }
             AutoAcceptAction::Delete { path } => {
+                observer.on_file_write_begins(&path);
                 let claim = crate::write_claims::FileWrite::before_now(&path);
                 match tokio::fs::remove_file(&path).await {
                     Ok(()) => {}
@@ -433,6 +436,7 @@ pub(crate) async fn propose_delete(
     if let Some(action) = auto_accept_result {
         match action {
             AutoAcceptAction::Delete { path } => {
+                observer.on_file_write_begins(&path);
                 let claim = crate::write_claims::FileWrite::before_now(&path);
                 match tokio::fs::remove_file(&path).await {
                     Ok(()) => {}
@@ -472,7 +476,7 @@ pub const TOOL_SUMMARY_MAX_CHARS: usize = 2_000;
 /// `text` as one line of a tool-call summary: every line break becomes
 /// ` ⏎ ` (a chat marker must stay one line), cut at
 /// [`TOOL_SUMMARY_MAX_CHARS`] with `…`.
-fn summary_line(text: &str) -> String {
+pub(crate) fn summary_line(text: &str) -> String {
     let joined = text
         .trim()
         .lines()
@@ -558,6 +562,27 @@ pub fn format_tool_summary(
                 format!("Task: {desc}")
             }
         }
+        "BashOutput" | "KillShell" => {
+            if let Some(id) = get_str("bash_id") {
+                format!("{tool_name} {}", summary_line(id))
+            } else {
+                tool_name.into()
+            }
+        }
+        "WebFetch" => {
+            if let Some(url) = get_str("url") {
+                format!("WebFetch {}", summary_line(url))
+            } else {
+                "WebFetch".into()
+            }
+        }
+        "WebSearch" => {
+            if let Some(query) = get_str("query") {
+                format!("WebSearch '{}'", summary_line(query))
+            } else {
+                "WebSearch".into()
+            }
+        }
         _ => tool_name.into(),
     }
 }
@@ -567,24 +592,55 @@ mod tests {
     use super::*;
     use crate::swarm::backend::AgentBackend;
 
-    #[tokio::test]
-    async fn auto_accept_write_reports_files_written_with_before_hash() {
-        use crate::observer::test_support::FilesWrittenRecorder;
-        use crate::write_claims::{Before, FileWrite};
-
+    fn auto_accept_gate() -> Arc<Mutex<WriteGatePipeline>> {
         struct NoGate;
         impl crate::observer::WriteGateObserver for NoGate {
             fn on_proposal_created(&self, _: &crate::types::WriteProposal) {}
             fn on_proposal_updated(&self, _: u64) {}
             fn on_proposal_finalized(&self, _: &str) {}
         }
+        Arc::new(Mutex::new(WriteGatePipeline::new(
+            crate::write_gate::WriteMode::AutoAccept,
+            Box::new(NoGate),
+        )))
+    }
+
+    /// The host is told while the old content can still be read.
+    #[tokio::test]
+    async fn an_accepted_proposal_keeps_the_old_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, file) = (dir.path(), dir.path().join("a.txt"));
+        std::fs::write(&file, "old\n").unwrap();
+        let gate = auto_accept_gate();
+        let seen = crate::observer::test_support::FilesWrittenRecorder::default();
+        for rel in ["a.txt", "new/b.txt"] {
+            propose_write(&gate, &seen, root, "agent", None, Path::new(rel), "new\n")
+                .await
+                .unwrap();
+        }
+        propose_delete(&gate, &seen, root, "agent", None, Path::new("a.txt"), "new\n")
+            .await
+            .unwrap();
+        assert!(!file.exists());
+        assert_eq!(
+            seen.begun(),
+            [
+                (file.clone(), Some("old\n".to_string())),
+                (root.join("new/b.txt"), None),
+                (file, Some("new\n".to_string())),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_accept_write_reports_files_written_with_before_hash() {
+        use crate::observer::test_support::FilesWrittenRecorder;
+        use crate::write_claims::{Before, FileWrite};
+
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.txt");
         std::fs::write(&file, "old\n").unwrap();
-        let gate = Arc::new(Mutex::new(WriteGatePipeline::new(
-            crate::write_gate::WriteMode::AutoAccept,
-            Box::new(NoGate),
-        )));
+        let gate = auto_accept_gate();
         let recorder = FilesWrittenRecorder::default();
         propose_write(
             &gate,
@@ -621,6 +677,29 @@ mod tests {
             summary,
             "Bash: git commit -F - <<'EOF' ⏎ Fix it ⏎  ⏎   indented ⏎ EOF"
         );
+    }
+
+    #[test]
+    fn a_web_summary_names_the_address_or_the_query_on_one_line() {
+        for (tool, input, want) in [
+            ("WebFetch", serde_json::json!({ "url": "https://a.org/b\nc" }), "WebFetch https://a.org/b ⏎ c"),
+            ("WebSearch", serde_json::json!({ "query": "rust release" }), "WebSearch 'rust release'"),
+            ("WebFetch", serde_json::json!({}), "WebFetch"),
+            ("WebSearch", serde_json::json!({ "query": 1 }), "WebSearch"),
+        ] {
+            assert_eq!(format_tool_summary(tool, &input, Path::new("/w")), want);
+        }
+    }
+
+    #[test]
+    fn a_background_command_is_named_by_its_id() {
+        for (tool, input, want) in [
+            ("BashOutput", serde_json::json!({ "bash_id": "bash_1", "wait_secs": 5 }), "BashOutput bash_1"),
+            ("KillShell", serde_json::json!({ "bash_id": "bash_2" }), "KillShell bash_2"),
+            ("KillShell", serde_json::json!({}), "KillShell"),
+        ] {
+            assert_eq!(format_tool_summary(tool, &input, Path::new("/w")), want);
+        }
     }
 
     #[test]

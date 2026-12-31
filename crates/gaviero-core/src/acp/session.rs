@@ -93,7 +93,7 @@ pub struct AgentOptions {
     /// Claude `--agents <json>` payload. Used by the MCP reach probe's
     /// second pass to declare `gaviero-probe` with an explicit server
     /// reference. `None` omits the flag.
-    pub agents_json: Option<String>,
+    pub agents_json: Option<Box<str>>,
     /// MCP tools advertised to this session (`mcp.gavieroServer.exposedTools`).
     /// Drives the retrieval stanza; `None` keeps the backend default.
     pub exposed_tools: Option<Vec<String>>,
@@ -131,6 +131,26 @@ pub struct AgentOptions {
     /// attached files) and whether the user can be asked. `None` falls back
     /// to the working directory, with nobody to ask.
     pub write_rail: Option<Box<WriteRail>>,
+    /// Chat only, and only read by gaviero's own loop (`deepseek:`,
+    /// `llamacpp:`): where this chat keeps its tool calls and results for the
+    /// next turn. `None` saves nothing.
+    pub transcript: Option<Box<TranscriptOptions>>,
+}
+
+/// The file with a chat's tool calls, and which of its turns this turn's
+/// request replays.
+#[derive(Clone, Debug)]
+pub struct TranscriptOptions {
+    /// From [`crate::session_state::transcript_path`].
+    pub path: PathBuf,
+    /// The turn that is about to run.
+    pub turn_id: String,
+    /// The earlier turns that still belong to the conversation: the index of
+    /// their user entry in
+    /// [`ReplayPayload::entries`](crate::context_planner::ReplayPayload::entries),
+    /// and their id. Filled also when the turn runs without the history, or
+    /// what was saved of them would be dropped.
+    pub replayed: Vec<(usize, String)>,
 }
 
 /// Edit tools approved without a prompt when the host reviews the turn's
@@ -165,6 +185,7 @@ impl std::fmt::Debug for AgentOptions {
             .field("session_read_folders", &self.session_read_folders)
             .field("claims", &self.claims)
             .field("write_rail", &self.write_rail)
+            .field("transcript", &self.transcript)
             .finish()
     }
 }
@@ -193,6 +214,7 @@ impl Default for AgentOptions {
             session_read_folders: Vec::new(),
             claims: None,
             write_rail: None,
+            transcript: None,
         }
     }
 }
@@ -1306,10 +1328,10 @@ mod tests {
         // (Option<Arc<dyn _>>, Option<String>) plus `agents_json` and
         // `exposed_tools` must not balloon it past a sensible budget.
         // 320 B + 16 B for `claims: Option<ClaimHandle>` (an `Arc` + a bool)
-        // + 8 B for the boxed `write_rail`.
+        // + 8 B for the boxed `write_rail` + 8 B for the boxed `transcript`.
         assert!(
-            std::mem::size_of::<AgentOptions>() <= 344,
-            "AgentOptions = {} B (budget 344 B)",
+            std::mem::size_of::<AgentOptions>() <= 352,
+            "AgentOptions = {} B (budget 352 B)",
             std::mem::size_of::<AgentOptions>()
         );
     }

@@ -35,11 +35,9 @@
 //!
 //! [`AutoAccept`](WriteMode::AutoAccept) is the one mode where the restore is
 //! skipped, because the gate's answer is already known to be "write the agent's
-//! bytes": the round trip could only lose information (the write-back goes
-//! through [`assemble_final_content`](crate::write_gate::assemble_final_content),
-//! whose trailing newline follows `original_content` rather than the agent's
-//! text) while reviewing nothing. Those paths are reported as still carrying the
-//! agent's bytes so the host still resyncs its buffers.
+//! bytes": the round trip would write the same bytes again and review nothing.
+//! Those paths are reported as still carrying the agent's bytes so the host
+//! still resyncs its buffers.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -155,8 +153,8 @@ pub async fn reconcile_direct_writes(
     ordered.dedup_by(|a, b| a.rel_path == b.rel_path);
 
     // `AutoAccept`: the gate would accept every hunk and write the content
-    // straight back, so the restore→re-propose round trip reviews nothing and
-    // can only lose bytes. Report the paths instead and touch nothing.
+    // straight back, so the restore→re-propose round trip reviews nothing.
+    // Report the paths instead and touch nothing.
     if *write_gate.lock().await.effective_mode_for_conv(conv_id) == WriteMode::AutoAccept {
         outcome.left_in_place = ordered.into_iter().map(|w| w.rel_path).collect();
         return outcome;

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::diff_engine::compute_hunks;
+use crate::diff_engine::{compute_hunks, push_lines, split_lines};
 use crate::observer::WriteGateObserver;
 use crate::tree_sitter::{enrich_hunks, language_for_extension};
 use crate::types::{
@@ -198,7 +198,7 @@ impl WriteGatePipeline {
         let hunk = if original_content.is_empty() {
             None
         } else {
-            let original_lines = original_content.lines().count().max(1);
+            let original_lines = split_lines(original_content).len();
             let diff_hunk = DiffHunk {
                 original_range: (0, original_lines),
                 proposed_range: (0, 0),
@@ -579,53 +579,23 @@ impl WriteGatePipeline {
     }
 }
 
-/// Assemble the final file content by applying accepted hunks to the original.
+/// The original with the accepted hunks in it. Exact: the proposed text when all
+/// are accepted, the original one when none is.
 pub fn assemble_final_content(proposal: &WriteProposal) -> String {
-    let original_lines: Vec<&str> = proposal.original_content.lines().collect();
+    let original = split_lines(&proposal.original_content);
+    let unchanged = |from: usize, to: usize| original.get(from..to).unwrap_or_default().iter();
     let mut result = String::new();
-    let mut orig_idx = 0;
-
+    let mut at = 0;
     for hunk in &proposal.structural_hunks {
         let dh = &hunk.diff_hunk;
-
-        // Copy unchanged lines before this hunk
-        while orig_idx < dh.original_range.0 {
-            if orig_idx < original_lines.len() {
-                result.push_str(original_lines[orig_idx]);
-                result.push('\n');
-            }
-            orig_idx += 1;
-        }
-
-        match hunk.status {
-            HunkStatus::Accepted => {
-                // Use proposed text
-                result.push_str(&dh.proposed_text);
-                orig_idx = dh.original_range.1;
-            }
-            HunkStatus::Rejected | HunkStatus::Pending => {
-                // Keep original text
-                result.push_str(&dh.original_text);
-                orig_idx = dh.original_range.1;
-            }
-        }
+        unchanged(at, dh.original_range.0).for_each(|line| push_lines(&mut result, line));
+        at = dh.original_range.1;
+        push_lines(&mut result, match hunk.status {
+            HunkStatus::Accepted => &dh.proposed_text,
+            HunkStatus::Rejected | HunkStatus::Pending => &dh.original_text,
+        });
     }
-
-    // Copy remaining original lines
-    while orig_idx < original_lines.len() {
-        result.push_str(original_lines[orig_idx]);
-        result.push('\n');
-        orig_idx += 1;
-    }
-
-    // Handle trailing newline: match original
-    if proposal.original_content.ends_with('\n') && !result.ends_with('\n') {
-        result.push('\n');
-    }
-    if !proposal.original_content.ends_with('\n') && result.ends_with('\n') {
-        result.truncate(result.len() - 1);
-    }
-
+    unchanged(at, original.len()).for_each(|line| push_lines(&mut result, line));
     result
 }
 
@@ -716,6 +686,32 @@ mod tests {
         let (obs, c, u, f) = TestObserver::new();
         let pipeline = WriteGatePipeline::new(mode, Box::new(obs));
         (pipeline, c, u, f)
+    }
+
+    /// Byte for byte, whatever the line ends are and also without one at the end.
+    #[test]
+    fn what_is_decided_is_what_is_written() {
+        for (original, proposed) in crate::diff_engine::random_pairs() {
+            let path = Path::new("f.txt");
+            let mut p = WriteGatePipeline::build_proposal(1, "a", None, path, &original, &proposed);
+            let told = || format!("{original:?} to {proposed:?}");
+            assert_eq!(assemble_final_content(&p), original, "undecided: {}", told());
+            p.structural_hunks.iter_mut().for_each(|h| h.status = HunkStatus::Accepted);
+            assert_eq!(assemble_final_content(&p), proposed, "accepted: {}", told());
+            p.structural_hunks.iter_mut().for_each(|h| h.status = HunkStatus::Rejected);
+            assert_eq!(assemble_final_content(&p), original, "rejected: {}", told());
+        }
+    }
+
+    /// The text without a line end came last, and the lines after it stay.
+    #[test]
+    fn lines_do_not_run_together() {
+        let path = Path::new("f.txt");
+        let mut p = WriteGatePipeline::build_proposal(1, "a", None, path, "a\nb\n", "c");
+        let [hunk] = p.structural_hunks.as_mut_slice() else { panic!("one hunk") };
+        hunk.status = HunkStatus::Accepted;
+        hunk.diff_hunk.original_range = (0, 1);
+        assert_eq!(assemble_final_content(&p), "c\nb\n");
     }
 
     #[test]
