@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use crate::acp::protocol::find_next_file_block;
 use crate::acp::session::AgentOptions;
 use crate::context_planner::{ContinuityMode, ProviderProfile};
-use crate::observer::AcpObserver;
+use crate::observer::{AcpObserver, ReasoningPart};
 use crate::swarm::backend::{StopReason, UnifiedStreamEvent};
 use crate::write_gate::WriteGatePipeline;
 
@@ -106,7 +106,7 @@ impl ObservedStreamSession {
             match event {
                 UnifiedStreamEvent::TextDelta(text) => {
                     if in_thinking {
-                        self.observer.on_stream_chunk("\n</think>\n");
+                        self.observer.on_reasoning(ReasoningPart::End);
                         in_thinking = false;
                     }
 
@@ -133,12 +133,16 @@ impl ObservedStreamSession {
                 }
                 UnifiedStreamEvent::ThinkingDelta(text) => {
                     if !in_thinking {
-                        self.observer.on_stream_chunk("<think>\n");
+                        self.observer.on_reasoning(ReasoningPart::Start);
                         in_thinking = true;
                     }
-                    self.observer.on_stream_chunk(&text);
+                    self.observer.on_reasoning(ReasoningPart::Text(&text));
                 }
                 UnifiedStreamEvent::ToolCallStart { name, args, .. } => {
+                    if in_thinking {
+                        self.observer.on_reasoning(ReasoningPart::End);
+                        in_thinking = false;
+                    }
                     let summary =
                         crate::acp::client::format_tool_summary(&name, &args, &self.workspace_root);
                     self.observer.on_tool_call_started(&summary);
@@ -182,7 +186,7 @@ impl ObservedStreamSession {
         }
 
         if in_thinking {
-            self.observer.on_stream_chunk("\n</think>\n");
+            self.observer.on_reasoning(ReasoningPart::End);
         }
 
         self.observer
@@ -527,6 +531,48 @@ mod tests {
             recorded
                 .iter()
                 .any(|event| event == "complete:assistant:hi done")
+        );
+    }
+
+    /// A host that shows only that the model is thinking has to hear of it
+    /// again after each tool call.
+    #[tokio::test]
+    async fn a_tool_call_ends_the_reasoning_before_it() {
+        let thinking = |text: &str| Ok(UnifiedStreamEvent::ThinkingDelta(text.to_string()));
+        let events = vec![
+            thinking("one"),
+            Ok(UnifiedStreamEvent::ToolCallStart {
+                id: "1".to_string(),
+                name: "Bash".to_string(),
+                args: serde_json::json!({ "command": "ls" }),
+            }),
+            thinking("two"),
+            Ok(UnifiedStreamEvent::Done(StopReason::EndTurn)),
+        ];
+        let recording = Arc::new(RecordingObserver::default());
+        let mut session = make_wrapper(
+            ScriptedSession { events },
+            recording.clone(),
+            make_write_gate(WriteMode::AutoAccept),
+            std::env::temp_dir(),
+            false,
+        );
+
+        let _ = session.send_turn(empty_turn()).await.unwrap();
+
+        assert_eq!(
+            recording.snapshot(),
+            [
+                "chunk:<think>\n",
+                "chunk:one",
+                "chunk:\n</think>\n",
+                "tool:Bash: ls",
+                "status:Using Bash...",
+                "chunk:<think>\n",
+                "chunk:two",
+                "chunk:\n</think>\n",
+                "complete:assistant:",
+            ]
         );
     }
 

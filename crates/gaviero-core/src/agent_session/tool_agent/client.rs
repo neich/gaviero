@@ -172,9 +172,11 @@ impl ApiClient for DeepseekClient {
 }
 
 impl DeepseekClient {
-    /// The model ids of `GET /v1/models`, in the server's order.
-    /// [`ApiFailure::Loading`] while a server started on demand does not
-    /// answer yet, as in [`ApiClient::is_loading`].
+    /// The model ids of `GET /v1/models`: what the server has in memory first,
+    /// else in its own order. Only a server that switches between models
+    /// (router mode) says which one that is; any other has its one model
+    /// loaded. [`ApiFailure::Loading`] while a server started on demand does
+    /// not answer yet, as in [`ApiClient::is_loading`].
     pub(crate) async fn list_models(&self) -> Result<Vec<String>> {
         let cfg = self.cfg.as_ref().map_err(|e| anyhow!(e.clone()))?;
         let url = format!("{}/models", cfg.base_url);
@@ -198,7 +200,11 @@ impl DeepseekClient {
         let body: Value =
             serde_json::from_str(&body).map_err(|_| anyhow!("{url} did not answer with JSON"))?;
         let models = body.get("data").and_then(|data| data.as_array());
-        let ids = models.into_iter().flatten().filter_map(|model| model.get("id")?.as_str());
+        let mut models: Vec<&Value> = models.into_iter().flatten().collect();
+        models.sort_by_key(|model| {
+            model.pointer("/status/value").is_some_and(|status| status != "loaded")
+        });
+        let ids = models.into_iter().filter_map(|model| model.get("id")?.as_str());
         Ok(ids.map(str::to_string).collect())
     }
 }

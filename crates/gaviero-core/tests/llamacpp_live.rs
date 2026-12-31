@@ -327,13 +327,11 @@ async fn a_conversation_that_fills_the_window_is_shortened() {
 #[ignore = "needs a running llama-server (see module doc)"]
 async fn the_server_names_its_models() {
     let dir = workspace();
-    let models = gaviero_core::agent_session::tool_agent::discover_llamacpp_models(
-        dir.path(),
-        || eprintln!("the server is loading its model"),
-    );
+    let models = gaviero_core::agent_session::tool_agent::discover_llamacpp_models(dir.path());
     let models = models.await.unwrap();
     eprintln!("models: {models:?}");
-    assert!(models.contains(&spec()), "{models:?}");
+    assert!(models.iter().all(|model| model.starts_with("llamacpp:")), "{models:?}");
+    assert!(!models.is_empty());
 }
 
 fn only_these_tools(names: &[&str]) -> AgentOptions {

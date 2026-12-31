@@ -4972,6 +4972,60 @@ mod tests {
         cleanup_session(&app.workspace_key());
     }
 
+    /// The chat and the phone say that the model is thinking, never what.
+    #[test]
+    fn reasoning_shows_as_a_status_and_never_as_text() {
+        use gaviero_core::observer::{AcpObserver as _, ReasoningPart};
+        use gaviero_remote::envelope::ServerFrame;
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = chat_app(dir.path());
+        let conv_id = app.chat_state.conversations[0].id.clone();
+        app.chat_state.add_user_message_at(0, "prompt");
+        app.chat_state.conversations[0].is_streaming = true;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let observer = crate::app::observers::TuiAcpObserver {
+            tx,
+            conv_id,
+            turn_id: "t1".into(),
+            history: gaviero_core::history::HistoryRecorder::with_path_and_cap(
+                dir.path().join("turns.ndjson"),
+                1 << 20,
+            ),
+            claims: None,
+        };
+        // The status and the reply after what came since the last call.
+        let mut state = |app: &mut crate::app::App| {
+            while let Ok(event) = rx.try_recv() {
+                let frame = crate::app::projection::project_hot_event(app, &event);
+                if let Some(ServerFrame::StreamChunk(chunk)) = frame {
+                    assert!(!chunk.text.contains("secret"), "{}", chunk.text);
+                }
+                crate::app::controller::handle_event(app, event);
+            }
+            let conv = &app.chat_state.conversations[0];
+            let reply = conv.messages.last().unwrap().content.clone();
+            (conv.streaming_status.clone(), reply)
+        };
+        let think = || {
+            observer.on_reasoning(ReasoningPart::Start);
+            observer.on_reasoning(ReasoningPart::Text("a secret plan"));
+        };
+        let seen = |status: &str, reply: &str| (status.to_string(), reply.to_string());
+
+        think();
+        assert_eq!(state(&mut app), seen("Thinking...", "prompt"));
+        observer.on_reasoning(ReasoningPart::End);
+        observer.on_tool_call_started("Bash: ls");
+        observer.on_streaming_status("Using Bash...");
+        assert_eq!(state(&mut app), seen("Using Bash...", "\n[Bash: ls]"));
+        think();
+        assert_eq!(state(&mut app), seen("Thinking...", "\n[Bash: ls]"));
+        observer.on_reasoning(ReasoningPart::End);
+        observer.on_stream_chunk("One file.");
+        assert_eq!(state(&mut app), seen("Writing...", "\n[Bash: ls]\n\nOne file."));
+        cleanup_session(&app.workspace_key());
+    }
+
     /// A command sent while a reply is written stands below it, and the reply
     /// is not there twice.
     #[test]

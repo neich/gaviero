@@ -6,7 +6,7 @@ use anyhow::Result;
 use futures::StreamExt;
 use tokio::sync::Mutex;
 
-use crate::observer::AcpObserver;
+use crate::observer::{AcpObserver, ReasoningPart};
 use crate::write_gate::WriteGatePipeline;
 
 use super::runner::propose_write;
@@ -166,7 +166,7 @@ pub async fn complete_to_write_gate(
         match event {
             UnifiedStreamEvent::TextDelta(text) => {
                 if in_thinking {
-                    observer.on_stream_chunk("\n</think>\n");
+                    observer.on_reasoning(ReasoningPart::End);
                     in_thinking = false;
                 }
                 observer.on_stream_chunk(&text);
@@ -174,12 +174,16 @@ pub async fn complete_to_write_gate(
             }
             UnifiedStreamEvent::ThinkingDelta(text) => {
                 if !in_thinking {
-                    observer.on_stream_chunk("<think>\n");
+                    observer.on_reasoning(ReasoningPart::Start);
                     in_thinking = true;
                 }
-                observer.on_stream_chunk(&text);
+                observer.on_reasoning(ReasoningPart::Text(&text));
             }
             UnifiedStreamEvent::ToolCallStart { name, args, .. } => {
+                if in_thinking {
+                    observer.on_reasoning(ReasoningPart::End);
+                    in_thinking = false;
+                }
                 if name == "Read" {
                     read_count += 1;
                 }
@@ -255,7 +259,7 @@ pub async fn complete_to_write_gate(
     }
 
     if in_thinking {
-        observer.on_stream_chunk("\n</think>\n");
+        observer.on_reasoning(ReasoningPart::End);
     }
 
     // M0 instrumentation: emit per-turn Read tool count.

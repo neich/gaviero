@@ -78,10 +78,11 @@ pub trait AcpObserver: Send + Sync {
     /// Called when a text chunk arrives from the streaming response.
     fn on_stream_chunk(&self, text: &str);
 
-    /// The model's reasoning, from the in-process tool agent (`deepseek:`,
-    /// `llamacpp:`). By default it goes to [`Self::on_stream_chunk`], framed by
-    /// `<think>` / `</think>` as hosts show it. An observer that has to keep it
-    /// apart from the answer overrides this.
+    /// The model's reasoning. Every chat session reports it here, and a block
+    /// ends when text or a tool call follows. By default it goes to
+    /// [`Self::on_stream_chunk`], framed by `<think>` / `</think>`. An observer
+    /// that keeps it apart from the answer (the TUI chat, which shows only
+    /// that the model is thinking) overrides this.
     fn on_reasoning(&self, part: ReasoningPart<'_>) {
         self.on_stream_chunk(match part {
             ReasoningPart::Start => "<think>\n",

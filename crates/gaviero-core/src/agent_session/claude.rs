@@ -41,7 +41,7 @@ use crate::agent_guard::claude::ReadCheckAnswer;
 use crate::agent_guard::write_rail::{self, WriteRail};
 use crate::agent_session::tool_agent::policy::ToolPolicy;
 use crate::context_planner::{ContinuityHandle, ContinuityMode, ProviderProfile};
-use crate::observer::AcpObserver;
+use crate::observer::{AcpObserver, ReasoningPart};
 use crate::swarm::backend::AgentBackend as _;
 use crate::swarm::backend::UnifiedStreamEvent;
 use crate::swarm::backend::shared;
@@ -629,20 +629,24 @@ impl ClaudeSession {
                             match event {
                                 StreamEvent::ThinkingDelta(text) => {
                                     if !in_thinking {
-                                        self.observer.on_stream_chunk("<think>\n");
+                                        self.observer.on_reasoning(ReasoningPart::Start);
                                         in_thinking = true;
                                     }
-                                    self.observer.on_stream_chunk(&text);
+                                    self.observer.on_reasoning(ReasoningPart::Text(&text));
                                 }
                                 StreamEvent::ContentDelta(text) => {
                                     if in_thinking {
-                                        self.observer.on_stream_chunk("\n</think>\n");
+                                        self.observer.on_reasoning(ReasoningPart::End);
                                         in_thinking = false;
                                     }
                                     full_text.push_str(&text);
                                     self.observer.on_stream_chunk(&text);
                                 }
                                 StreamEvent::ToolUseStart { tool_name, .. } => {
+                                    if in_thinking {
+                                        self.observer.on_reasoning(ReasoningPart::End);
+                                        in_thinking = false;
+                                    }
                                     if tool_name == "Read" {
                                         read_count += 1;
                                     }
@@ -1160,7 +1164,7 @@ impl ClaudeSession {
         }
 
         if in_thinking {
-            self.observer.on_stream_chunk("\n</think>\n");
+            self.observer.on_reasoning(ReasoningPart::End);
         }
         tool_tracker.flush(self.observer.as_ref());
 

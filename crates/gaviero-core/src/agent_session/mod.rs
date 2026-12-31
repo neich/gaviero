@@ -77,9 +77,10 @@
 //! ### Provider checklist
 //!
 //! 1. Emit `UnifiedStreamEvent::TextDelta` for visible reply text and
-//!    `ThinkingDelta` for reasoning. Pattern B's wrapper frames reasoning
-//!    with `<think>` / `</think>` automatically; Pattern A's executor does
-//!    the same.
+//!    `ThinkingDelta` for reasoning. Pattern B's wrapper and Pattern A's
+//!    executor hand it to `AcpObserver::on_reasoning`; a session that drives
+//!    the observer itself does the same, and never writes reasoning as text.
+//!    The TUI chat shows only that the model is thinking.
 //! 2. Emit `ToolCallStart` for every tool/command launch — drives the chat
 //!    panel's "Using X..." indicator.
 //! 3. Include `swarm::backend::shared::default_editor_system_prompt` in the

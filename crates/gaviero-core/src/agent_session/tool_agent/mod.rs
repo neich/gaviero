@@ -753,18 +753,14 @@ pub(crate) fn resolve_api_config(
 }
 
 /// The models that the llama.cpp server of `workspace_root` offers, as
-/// `llamacpp:<id>` specs in the server's order, for the `/model` list.
+/// `llamacpp:<id>` specs for the `/model` list, the one it runs now first.
 ///
 /// Asking starts a server that is started on demand, and waits up to 5
 /// minutes while it loads its model: ask only when the user picks a
-/// `llamacpp:` model. `on_loading` is called once when there is such a wait.
-pub async fn discover_llamacpp_models(
-    workspace_root: &Path,
-    on_loading: impl FnOnce() + Send,
-) -> Result<Vec<String>> {
+/// `llamacpp:` model.
+pub async fn discover_llamacpp_models(workspace_root: &Path) -> Result<Vec<String>> {
     let client = DeepseekClient::new(resolve_api_config(workspace_root, ApiDialect::LlamaCpp));
-    let ids =
-        loading::models_when_loaded(&client, &loading::LoadWait::default(), on_loading).await?;
+    let ids = loading::models_when_loaded(&client, &loading::LoadWait::default()).await?;
     let specs = ids.into_iter().map(|id| format!("llamacpp:{id}"));
     Ok(specs
         .filter(|spec| crate::swarm::backend::shared::validate_model_spec(spec).is_ok())

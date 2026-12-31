@@ -88,7 +88,7 @@ Pending reviews survive a restart. The phone (remote) has the same four decision
 
 | Command | Purpose |
 |---|---|
-| `/model <spec>` | Switch model (`claude:sonnet`, `deepseek:deepseek-flash`, `dsh:deepseek-flash`, `agy:gemini-4-neon-high`, …). Picking a provider in the list goes on to its models; for `llamacpp:` your llama.cpp server is asked for them |
+| `/model <spec>` | Switch model (`claude:sonnet`, `deepseek:deepseek-flash`, `dsh:deepseek-flash`, `agy:gemini-4-neon-high`, …). Picking a provider in the list goes on to its models. From `/model ll` on, your llama.cpp server is asked which model it runs, and that one is the first choice |
 | `/remember <text>` | Store a fact (`-here`, `-module`, `-workspace`, `-global` scope it) |
 | `/forget <query>` | Soft-delete matching memories |
 | `/skills [search <q>]` | List or search loaded skills |
@@ -101,6 +101,8 @@ Pending reviews survive a restart. The phone (remote) has the same four decision
 | `/keep [clear]` / `/handoff [to <tab\|new>]` | Mark exchanges to keep in browse mode (Ctrl+C with nothing selected, ↑/↓, **Space** → `★`), then `/handoff` starts a fresh session carrying only those exchanges, verbatim; detours are left out. `/handoff to <n\|title>` seeds an existing tab instead (the source is left untouched), `/handoff to new` opens one. `/keep` lists them. |
 
 Chat input supports `$skill` invocation with `$`-prefix autocomplete. Full slash inventory: [CLAUDE.md](CLAUDE.md).
+
+While the model reasons, the chat shows `Thinking...` with the time so far. The reasoning itself is not shown, whatever the provider, and is not part of the conversation.
 
 ### Keybindings (selected)
 
