@@ -67,6 +67,8 @@ tree-sitter-kotlin-ng = "1.1.0"
 tree-sitter-powershell = "0.26.6"
 tree-sitter-gaviero = { path = "../tree-sitter-gaviero" }
 reqwest = { workspace = true }
+# A web page as Markdown for the in-process agent's `WebFetch`.
+dom_query = "0.27.0"
 async-trait = "0.1"
 futures = "0.3"
 tokio-stream = "0.1"

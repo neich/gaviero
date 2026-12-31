@@ -232,6 +232,9 @@ async fn commit_write(ctx: &ToolCtx, file_path: &str, contents: &str) -> Result<
             .await
             .map_err(|e| format!("creating parent directories: {e}"))?;
     }
+    if let Some(writer) = &ctx.claims {
+        writer.record_before(&path);
+    }
     tokio::fs::write(&path, contents)
         .await
         .map_err(|e| format!("writing '{}': {e}", file_path))?;
@@ -279,6 +282,8 @@ mod tests {
             auto_approve: true,
             observer: None,
             sensitive: crate::scope_enforcer::SensitivePolicy::default(),
+            claims: None,
+            background: Default::default(),
         }
     }
 
