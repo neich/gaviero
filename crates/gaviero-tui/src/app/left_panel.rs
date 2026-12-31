@@ -302,7 +302,7 @@ pub(super) fn execute_move(app: &mut App, src: std::path::PathBuf, dest_dir: std
         }
     };
     let dest_path = dest_dir.join(&file_name);
-    match std::fs::rename(&src, &dest_path) {
+    match app.turn_capture.host_rename(&src, &dest_path) {
         Ok(()) => {
             let name = file_name.to_string_lossy().into_owned();
             app.status_message = Some((
@@ -310,11 +310,40 @@ pub(super) fn execute_move(app: &mut App, src: std::path::PathBuf, dest_dir: std
                 std::time::Instant::now(),
             ));
         }
-        Err(e) => {
-            app.status_message = Some((format!("Move failed: {}", e), std::time::Instant::now()));
-        }
+        Err(e) => say_failed(app, "Move failed", &dest_path, &e),
     }
     app.move_state = None;
+}
+
+/// Say in the status line why something was not done to `path`.
+fn say_failed(app: &mut App, what: &str, path: &std::path::Path, e: &std::io::Error) {
+    tracing::warn!("{what}: {}: {e}", path.display());
+    let why = if e.kind() == std::io::ErrorKind::AlreadyExists {
+        format!("{} exists already", path.display())
+    } else {
+        e.to_string()
+    };
+    app.status_message = Some((format!("{what}: {why}"), std::time::Instant::now()));
+}
+
+/// Make the empty file `path`, and the folders it is in. A file that exists
+/// stays as it is.
+fn create_file(app: &App, path: &std::path::Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    super::turn_review::host_write_begins(app, path);
+    std::fs::File::create_new(path)?;
+    super::turn_review::note_host_write(app, path);
+    Ok(())
+}
+
+/// Make the folder `path`, and those it is in.
+fn create_folder(path: &std::path::Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::create_dir(path)
 }
 
 pub(super) fn render_move_panel_info(app: &App, frame: &mut Frame, tree_area: Rect) {
@@ -489,13 +518,9 @@ pub(super) fn confirm_tree_dialog(app: &mut App) {
                 return;
             }
             let path = dialog.target_dir.join(name);
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Err(e) = std::fs::write(&path, "") {
-                tracing::error!("Failed to create file {}: {}", path.display(), e);
+            if let Err(e) = create_file(app, &path) {
+                say_failed(app, "File not created", &path, &e);
             } else {
-                super::turn_review::note_host_write(app, &path);
                 app.refresh_file_tree();
                 app.select_path_in_tree(&path);
                 app.open_file(&path);
@@ -508,8 +533,8 @@ pub(super) fn confirm_tree_dialog(app: &mut App) {
                 return;
             }
             let path = dialog.target_dir.join(name);
-            if let Err(e) = std::fs::create_dir_all(&path) {
-                tracing::error!("Failed to create folder {}: {}", path.display(), e);
+            if let Err(e) = create_folder(&path) {
+                say_failed(app, "Folder not created", &path, &e);
             } else {
                 app.refresh_file_tree();
                 app.select_path_in_tree(&path);
@@ -525,8 +550,11 @@ pub(super) fn confirm_tree_dialog(app: &mut App) {
                     .parent()
                     .map(|p| p.join(name))
                     .unwrap_or_else(|| std::path::PathBuf::from(name));
-                if let Err(e) = std::fs::rename(&original, &new_path) {
-                    tracing::error!("Failed to rename: {}", e);
+                if new_path == original {
+                    return;
+                }
+                if let Err(e) = app.turn_capture.host_rename(&original, &new_path) {
+                    say_failed(app, "Not renamed", &new_path, &e);
                 } else {
                     for buf in &mut app.buffers {
                         if buf.path.as_deref() == Some(&original) {
@@ -539,13 +567,8 @@ pub(super) fn confirm_tree_dialog(app: &mut App) {
         }
         TreeDialogKind::Delete => {
             if let Some(path) = dialog.original_path {
-                let result = if path.is_dir() {
-                    std::fs::remove_dir_all(&path)
-                } else {
-                    std::fs::remove_file(&path)
-                };
-                if let Err(e) = result {
-                    tracing::error!("Failed to delete {}: {}", path.display(), e);
+                if let Err(e) = app.turn_capture.host_remove(&path) {
+                    say_failed(app, "Not deleted", &path, &e);
                 } else {
                     app.buffers.retain(|b| b.path.as_deref() != Some(&path));
                     if app.active_buffer >= app.buffers.len() && !app.buffers.is_empty() {
@@ -603,12 +626,7 @@ pub(super) fn handle_bulk_move_key(app: &mut App, key: &crossterm::event::KeyEve
 pub(super) fn execute_bulk_delete(app: &mut App, paths: &[std::path::PathBuf]) {
     let mut deleted_count = 0;
     for path in paths {
-        let result = if path.is_dir() {
-            std::fs::remove_dir_all(path)
-        } else {
-            std::fs::remove_file(path)
-        };
-        match result {
+        match app.turn_capture.host_remove(path) {
             Ok(()) => {
                 deleted_count += 1;
                 app.buffers
@@ -623,10 +641,12 @@ pub(super) fn execute_bulk_delete(app: &mut App, paths: &[std::path::PathBuf]) {
     app.file_tree.clear_selection();
     app.bulk_op_state = None;
     app.refresh_file_tree();
-    app.status_message = Some((
-        format!("Deleted {} item(s)", deleted_count),
-        std::time::Instant::now(),
-    ));
+    let left = paths.len() - deleted_count;
+    let mut text = format!("Deleted {} item(s)", deleted_count);
+    if left > 0 {
+        text.push_str(&format!(", {left} could not be deleted"));
+    }
+    app.status_message = Some((text, std::time::Instant::now()));
 }
 
 /// Execute a bulk move: rename all `paths` into `dest_dir`.
@@ -636,24 +656,33 @@ pub(super) fn execute_bulk_move(
     dest_dir: &std::path::Path,
 ) {
     let mut moved_count = 0;
+    let mut taken = 0;
     for src in paths {
         let Some(file_name) = src.file_name() else {
             continue;
         };
         let dest = dest_dir.join(file_name);
-        match std::fs::rename(src, &dest) {
+        match app.turn_capture.host_rename(src, &dest) {
             Ok(()) => moved_count += 1,
-            Err(e) => tracing::error!("bulk move {} → {}: {}", src.display(), dest.display(), e),
+            Err(e) => {
+                taken += usize::from(e.kind() == std::io::ErrorKind::AlreadyExists);
+                tracing::error!("bulk move {} → {}: {}", src.display(), dest.display(), e);
+            }
         }
     }
     app.file_tree.clear_selection();
     app.bulk_op_state = None;
     app.refresh_file_tree();
     let dest_name = dest_dir.file_name().and_then(|n| n.to_str()).unwrap_or("?");
-    app.status_message = Some((
-        format!("Moved {} item(s) → {}", moved_count, dest_name),
-        std::time::Instant::now(),
-    ));
+    let mut text = format!("Moved {} item(s) → {}", moved_count, dest_name);
+    let failed = paths.len() - moved_count - taken;
+    if taken > 0 {
+        text.push_str(&format!(", {taken} left: the name exists there already"));
+    }
+    if failed > 0 {
+        text.push_str(&format!(", {failed} could not be moved"));
+    }
+    app.status_message = Some((text, std::time::Instant::now()));
 }
 
 pub(super) fn refresh_file_tree(app: &mut App) {

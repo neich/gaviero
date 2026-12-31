@@ -76,7 +76,8 @@ pub(super) fn start_paste_clipboard_files(app: &mut App) -> bool {
 /// review, refresh the tree and select the first copy.
 pub(super) fn execute_copy(app: &mut App, paths: &[PathBuf], dest_dir: &Path) {
     app.bulk_op_state = None;
-    let report = copy_into(paths, dest_dir);
+    let mut about_to_make = |file: &Path| super::turn_review::host_write_begins(app, file);
+    let report = copy_into(paths, dest_dir, &mut about_to_make);
     for file in &report.files {
         super::turn_review::note_host_write(app, file);
     }
@@ -311,7 +312,12 @@ pub(super) struct CopyReport {
 /// recursively; a link at the top is followed (the pasted item is what it
 /// points at), links inside a folder to folders are skipped (no cycles).
 /// Pasting a folder into itself or a folder inside it is refused.
-pub(super) fn copy_into(srcs: &[PathBuf], dest_dir: &Path) -> CopyReport {
+/// `about_to_make` gets the path of every new file before it is there.
+pub(super) fn copy_into(
+    srcs: &[PathBuf],
+    dest_dir: &Path,
+    about_to_make: &mut dyn FnMut(&Path),
+) -> CopyReport {
     let mut report = CopyReport::default();
     let dest_canon = std::fs::canonicalize(dest_dir).ok();
     for src in srcs {
@@ -338,18 +344,25 @@ pub(super) fn copy_into(srcs: &[PathBuf], dest_dir: &Path) -> CopyReport {
                 ));
                 continue;
             }
-            let target = unique_dest(dest_dir, name, true);
-            match copy_dir(src, &target, &mut report) {
-                Ok(()) => report.top_level.push(target),
+            let copied = under_free_name(dest_dir, name, true, |target| {
+                std::fs::create_dir(target)?;
+                Ok(target.to_path_buf())
+            })
+            .and_then(|target| {
+                fill_dir(src, &target, &mut report, about_to_make)?;
+                Ok(target)
+            });
+            match copied {
+                Ok(target) => report.top_level.push(target),
                 Err(e) => report.failures.push(format!("{}: {e}", src.display())),
             }
         } else {
-            let target = unique_dest(dest_dir, name, false);
-            match std::fs::copy(src, &target) {
-                Ok(_) => {
-                    report.files.push(target.clone());
-                    report.top_level.push(target);
-                }
+            let copied = under_free_name(dest_dir, name, false, |target| {
+                copy_new(src, target, &mut report, about_to_make)?;
+                Ok(target.to_path_buf())
+            });
+            match copied {
+                Ok(target) => report.top_level.push(target),
                 Err(e) => report.failures.push(format!("{}: {e}", src.display())),
             }
         }
@@ -357,15 +370,55 @@ pub(super) fn copy_into(srcs: &[PathBuf], dest_dir: &Path) -> CopyReport {
     report
 }
 
-fn copy_dir(src: &Path, target: &Path, report: &mut CopyReport) -> std::io::Result<()> {
-    std::fs::create_dir(target)?;
+/// Run `make` with a free name, and again with the next one when somebody has
+/// just taken it.
+fn under_free_name(
+    dir: &Path,
+    name: &OsStr,
+    is_dir: bool,
+    mut make: impl FnMut(&Path) -> std::io::Result<PathBuf>,
+) -> std::io::Result<PathBuf> {
+    loop {
+        let result = make(&unique_dest(dir, name, is_dir));
+        if !matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists) {
+            return result;
+        }
+    }
+}
+
+/// Copy the file `from` to `to`, where nothing may be.
+fn copy_new(
+    from: &Path,
+    to: &Path,
+    report: &mut CopyReport,
+    about_to_make: &mut dyn FnMut(&Path),
+) -> std::io::Result<()> {
+    // Opening a pipe would wait for its other end.
+    if !std::fs::metadata(from)?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut source = std::fs::File::open(from)?;
+    about_to_make(to);
+    let mut target = std::fs::File::create_new(to)?;
+    report.files.push(to.to_path_buf());
+    std::io::copy(&mut source, &mut target)?;
+    target.set_permissions(source.metadata()?.permissions())
+}
+
+/// Copy what is in `src` to the new folder `target`.
+fn fill_dir(
+    src: &Path,
+    target: &Path,
+    report: &mut CopyReport,
+    about_to_make: &mut dyn FnMut(&Path),
+) -> std::io::Result<()> {
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let from = entry.path();
         let to = target.join(entry.file_name());
         let file_type = entry.file_type()?;
         let result = if file_type.is_dir() {
-            copy_dir(&from, &to, report)
+            std::fs::create_dir(&to).and_then(|()| fill_dir(&from, &to, report, about_to_make))
         } else if file_type.is_symlink() && !from.is_file() {
             report.failures.push(format!(
                 "{}: link to a folder (or a dangling link) skipped",
@@ -373,7 +426,7 @@ fn copy_dir(src: &Path, target: &Path, report: &mut CopyReport) -> std::io::Resu
             ));
             continue;
         } else {
-            std::fs::copy(&from, &to).map(|_| report.files.push(to.clone()))
+            copy_new(&from, &to, report, about_to_make)
         };
         if let Err(e) = result {
             report.failures.push(format!("{}: {e}", from.display()));
@@ -519,6 +572,7 @@ mod tests {
         let report = copy_into(
             &[src.path().join("a.txt"), src.path().join("pkg")],
             dest.path(),
+            &mut |_| {},
         );
         assert!(report.failures.is_empty(), "{:?}", report.failures);
         assert_eq!(
@@ -543,8 +597,26 @@ mod tests {
     fn pasting_into_the_same_folder_duplicates() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("n.md"), "x").unwrap();
-        let report = copy_into(&[dir.path().join("n.md")], dir.path());
+        let report = copy_into(&[dir.path().join("n.md")], dir.path(), &mut |_| {});
         assert_eq!(report.top_level, vec![dir.path().join("n (copy).md")]);
+    }
+
+    #[test]
+    fn a_name_that_is_taken_while_pasting_is_left_alone() {
+        let src = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("a.txt"), "pasted").unwrap();
+        let taken = dest.path().join("a.txt");
+        let mut somebody_makes_it = |file: &Path| {
+            if file == taken {
+                std::fs::write(file, "theirs").unwrap();
+            }
+        };
+        let report = copy_into(&[src.path().join("a.txt")], dest.path(), &mut somebody_makes_it);
+        let copy = dest.path().join("a (copy).txt");
+        assert_eq!((report.top_level, report.files), (vec![copy.clone()], vec![copy.clone()]));
+        assert_eq!(std::fs::read_to_string(&taken).unwrap(), "theirs");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "pasted");
     }
 
     #[test]
@@ -553,7 +625,7 @@ mod tests {
         let folder = dir.path().join("f");
         std::fs::create_dir_all(folder.join("inner")).unwrap();
         for dest in [folder.clone(), folder.join("inner")] {
-            let report = copy_into(std::slice::from_ref(&folder), &dest);
+            let report = copy_into(std::slice::from_ref(&folder), &dest, &mut |_| {});
             assert!(report.top_level.is_empty());
             assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
             assert!(report.failures[0].contains("into itself"));
@@ -570,6 +642,7 @@ mod tests {
         let report = copy_into(
             &[src.path().join("gone.txt"), src.path().join("ok.txt")],
             dest.path(),
+            &mut |_| {},
         );
         assert_eq!(report.top_level, vec![dest.path().join("ok.txt")]);
         assert_eq!(report.failures.len(), 1);
@@ -625,6 +698,40 @@ mod tests {
         );
         let (status, _) = app.status_message.clone().unwrap();
         assert!(status.starts_with("Copied 1 item(s) → dest"), "{status}");
+    }
+
+    /// The review of a running turn has to know that a pasted file was not
+    /// there before, or it cannot tell the user's lines from the agent's.
+    #[test]
+    fn a_pasted_file_is_noted_before_it_is_made() {
+        use gaviero_core::write_claims::{Before, ClaimJournal, WriterKind};
+        use gaviero_core::write_trace::TraceLine;
+
+        let (ws, mut app) = test_app();
+        let claims = tempfile::tempdir().unwrap();
+        let journal = ClaimJournal::at(claims.path().join("claims"));
+        let root = std::fs::canonicalize(ws.path()).unwrap();
+        let editor = journal.register("editor", WriterKind::Host, "editor", vec![root.clone()]);
+        app.turn_capture.set_host_writer(editor.unwrap());
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(outside.path().join("d")).unwrap();
+        std::fs::write(outside.path().join("d/in.txt"), "in").unwrap();
+        std::fs::write(outside.path().join("a.txt"), "a").unwrap();
+
+        let paths = [outside.path().join("a.txt"), outside.path().join("d")];
+        execute_copy(&mut app, &paths, &root.join("dest"));
+        let snapshot = journal.snapshot(0);
+        let noted: Vec<_> = snapshot.writers[0]
+            .trace
+            .iter()
+            .filter_map(|line| match line {
+                TraceLine::Touch { key, before, .. } => Some((PathBuf::from(key), before.clone())),
+                _ => None,
+            })
+            .collect();
+        let new = |rel: &str| (root.join("dest").join(rel), Before::Absent);
+        assert_eq!(noted, [new("a.txt"), new("d/in.txt")]);
+        assert_eq!(snapshot.writers[0].claims.len(), 2);
     }
 
     #[test]

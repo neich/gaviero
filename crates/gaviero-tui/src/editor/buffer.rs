@@ -4,10 +4,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use gaviero_core::turn_capture::authors::{Author, Row, RowChange};
 use gaviero_core::{InputEdit, Language, Parser, Point, Tree};
 use ropey::Rope;
 use unicode_width::UnicodeWidthChar;
 
+use super::diff::DiffKind;
 use super::fold::{FoldMap, FoldMarker, HiddenLines};
 use super::markdown::MarkdownPreviewMode;
 use super::preview_fold::HeadingKey;
@@ -113,10 +115,89 @@ pub struct TopLineRequest {
 /// Per-line diff classification for a buffer opened in diff-view mode.
 /// Indices into this vec are 1:1 with rope lines.
 pub struct DiffView {
-    pub kinds: Vec<crate::editor::diff::DiffKind>,
+    pub kinds: Vec<DiffKind>,
+    /// Who changed each line, one entry per line like `kinds`; empty when the
+    /// tab does not say.
+    pub authors: Vec<Option<Author>>,
+    /// Set when the changes come from several authors.
+    pub labelled: Option<LabelledDiff>,
     /// HEAD content snapshot (for reference / re-diff if needed).
     #[allow(dead_code)]
     pub original_text: String,
+}
+
+/// The changes a turn's agent and others made to one file.
+pub struct LabelledDiff {
+    pub rows: Vec<Row>,
+    /// The tab shows only what the turn's agent changed.
+    pub own_only: bool,
+}
+
+/// What a changed line looks like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiffMark {
+    pub kind: DiffKind,
+    /// Somebody else than the turn's agent changed it.
+    pub by_other: bool,
+}
+
+impl DiffView {
+    /// `None` for a line that is not changed.
+    pub fn mark(&self, line: usize) -> Option<DiffMark> {
+        let kind = *self.kinds.get(line)?;
+        let by_other = matches!(self.author(line), Some(Author::Other(_)));
+        (kind != DiffKind::Context).then_some(DiffMark { kind, by_other })
+    }
+
+    pub fn author(&self, line: usize) -> Option<&Author> {
+        self.authors.get(line)?.as_ref()
+    }
+}
+
+impl LabelledDiff {
+    /// Where line `line` is when `own_only` is switched; the line after it
+    /// when it is not shown then.
+    pub fn line_when_switched(&self, line: usize) -> usize {
+        if !self.own_only {
+            return self.rows.iter().take(line).filter(|row| !removed_by_other(row)).count();
+        }
+        let mut shown = self.rows.iter().enumerate().filter(|(_, row)| !removed_by_other(row));
+        shown.nth(line).map_or(self.rows.len(), |(i, _)| i)
+    }
+
+    /// The text of the tab, and what each of its lines is. With `own_only`,
+    /// what others added is there like any other line, and what they removed
+    /// is not.
+    fn view(self) -> (String, DiffView) {
+        let mut text = String::new();
+        let mut original_text = String::new();
+        let mut kinds = Vec::new();
+        let mut authors = Vec::new();
+        for row in self.rows.iter().filter(|row| !self.own_only || !removed_by_other(row)) {
+            let by_other = matches!(row.author, Some(Author::Other(_)));
+            let kind = match row.change {
+                RowChange::Added if self.own_only && by_other => DiffKind::Context,
+                RowChange::Added => DiffKind::Added,
+                RowChange::Removed => DiffKind::Removed,
+                RowChange::Context => DiffKind::Context,
+            };
+            text.push_str(&row.text);
+            text.push('\n');
+            kinds.push(kind);
+            if !self.own_only {
+                authors.push(row.author.clone());
+            }
+            if row.change != RowChange::Added {
+                original_text.push_str(&row.text);
+                original_text.push('\n');
+            }
+        }
+        (text, DiffView { kinds, authors, labelled: Some(self), original_text })
+    }
+}
+
+fn removed_by_other(row: &Row) -> bool {
+    row.change == RowChange::Removed && matches!(row.author, Some(Author::Other(_)))
 }
 
 /// A file opened to be looked at, in the kitty terminal (see `pictures`).
@@ -398,19 +479,49 @@ impl Buffer {
     /// in `diff_view.kinds`, no `+`/`-` prefix is mixed into the text), so
     /// syntax highlighting works on context/added lines naturally.
     pub fn open_diff_view(path: &Path, original: String, current: String) -> Result<Self> {
-        use crate::editor::diff::{DiffKind, build_simple_diff};
+        use crate::editor::diff::build_simple_diff;
 
         let old_lines: Vec<&str> = original.lines().collect();
         let new_lines: Vec<&str> = current.lines().collect();
         let diff = build_simple_diff(&old_lines, &new_lines);
 
-        let mut text_buf = String::new();
+        let mut text = String::new();
         let mut kinds = Vec::with_capacity(diff.len());
         for (kind, line) in &diff {
-            text_buf.push_str(line);
-            text_buf.push('\n');
+            text.push_str(line);
+            text.push('\n');
             kinds.push(*kind);
         }
+        let view =
+            DiffView { kinds, authors: Vec::new(), labelled: None, original_text: original };
+        Self::with_diff_view(path, text, view)
+    }
+
+    /// Like [`Buffer::open_diff_view`], for changes by several authors: every
+    /// changed line says whose it is, or only this agent's changes are shown.
+    pub fn open_labelled_diff(path: &Path, rows: Vec<Row>, own_only: bool) -> Result<Self> {
+        let (text, view) = LabelledDiff { rows, own_only }.view();
+        Self::with_diff_view(path, text, view)
+    }
+
+    /// Switch a labelled diff between this agent's changes and everybody's.
+    /// The cursor stays on its line. Returns whether only this agent's are
+    /// shown now; `None` when the tab is no labelled diff.
+    pub fn switch_own_only(&mut self) -> Option<bool> {
+        let mut labelled = self.diff_view.as_mut()?.labelled.take()?;
+        self.cursor.line = labelled.line_when_switched(self.cursor.line);
+        labelled.own_only = !labelled.own_only;
+        let own_only = labelled.own_only;
+        let (text, view) = labelled.view();
+        self.replace_text(&text);
+        self.diff_view = Some(view);
+        let query = self.search_highlight.take();
+        self.set_search_highlight(query);
+        Some(own_only)
+    }
+
+    /// A read-only tab with `text`, whose lines are what `view` says.
+    fn with_diff_view(path: &Path, text_buf: String, view: DiffView) -> Result<Self> {
         let text = Rope::from_str(&text_buf);
 
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -428,8 +539,6 @@ impl Buffer {
         } else {
             (None, None)
         };
-
-        let _ = DiffKind::Context; // keep import used even if `kinds` is empty
 
         Ok(Self {
             text,
@@ -459,10 +568,7 @@ impl Buffer {
             search_highlight: None,
             search_matches: Vec::new(),
             read_only: true,
-            diff_view: Some(DiffView {
-                kinds,
-                original_text: original,
-            }),
+            diff_view: Some(view),
             git_unmerged: false,
             document: None,
             tab_label: None,
@@ -1626,14 +1732,20 @@ impl Buffer {
             .as_ref()
             .context("cannot reload buffer without path")?;
         let content = std::fs::read_to_string(path)?;
-        self.text = Rope::from_str(&content);
         self.modified = false;
         self.note_disk_sync(&content);
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.replace_text(&content);
+        Ok(())
+    }
+
+    /// Put a wholly different `content` into the buffer.
+    fn replace_text(&mut self, content: &str) {
+        self.text = Rope::from_str(content);
         // Full reparse from scratch (not incremental) since the content was replaced entirely
         if let Some(parser) = &mut self.parser {
-            self.tree = parser.parse(&content, None);
+            self.tree = parser.parse(content, None);
         }
         // Line numbers mean nothing across a wholesale replacement, so the
         // collapsed set is dropped rather than shifted.
@@ -1641,7 +1753,6 @@ impl Buffer {
         self.invalidate_folds();
         // Clamp cursor/scroll to new content bounds (file may have shrunk)
         self.clamp_cursor();
-        Ok(())
     }
 
     /// Save buffer to its file path.
@@ -4146,6 +4257,8 @@ mod tests {
 
         buf.diff_view = Some(DiffView {
             kinds: vec![crate::editor::diff::DiffKind::Context; buf.line_count()],
+            authors: Vec::new(),
+            labelled: None,
             original_text: String::new(),
         });
         assert_eq!(buf.fold_marker(0), FoldMarker::None);

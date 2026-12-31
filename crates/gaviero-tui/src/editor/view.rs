@@ -3,7 +3,9 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::theme::{CURRENT_LINE_BG, SEARCH_HIGHLIGHT_BG, SELECTION_BG};
 
-use super::buffer::Buffer;
+use gaviero_core::turn_capture::authors::Author;
+
+use super::buffer::{Buffer, DiffMark};
 use super::diff::DiffKind;
 use super::fold::FoldMarker;
 use super::highlight::{HighlightConfig, StyledSpan, run_highlights};
@@ -15,6 +17,12 @@ pub(crate) const DIFF_ADD_BG: Color = Color::Rgb(40, 65, 42);
 pub(crate) const DIFF_REM_BG: Color = Color::Rgb(65, 40, 40);
 pub(crate) const DIFF_ADD_GUTTER_FG: Color = Color::Rgb(80, 200, 80);
 pub(crate) const DIFF_REM_GUTTER_FG: Color = Color::Rgb(220, 80, 80);
+/// The same for lines that somebody else than the turn's agent changed: blue
+/// and violet.
+pub(crate) const DIFF_OTHER_ADD_BG: Color = Color::Rgb(34, 54, 88);
+pub(crate) const DIFF_OTHER_REM_BG: Color = Color::Rgb(66, 42, 88);
+pub(crate) const DIFF_OTHER_ADD_GUTTER_FG: Color = Color::Rgb(96, 165, 250);
+pub(crate) const DIFF_OTHER_REM_GUTTER_FG: Color = Color::Rgb(192, 132, 252);
 /// Settings keys a more specific layer overrides: dimmed and struck out.
 const SETTINGS_OVERRIDDEN_FG: Color = Color::Rgb(128, 134, 148);
 /// Settings keys overriding a broader layer: amber, underlined.
@@ -29,6 +37,25 @@ const FOLD_EXPANDED: char = '▾';
 const FOLD_COLLAPSED: char = '▸';
 /// Drawn after the text of a collapsed header line.
 const FOLD_ELLIPSIS: &str = "⋯";
+
+/// How an added or removed line of a diff tab is drawn.
+pub(crate) struct DiffTint {
+    pub bg: Color,
+    pub gutter_fg: Color,
+    pub sign: char,
+}
+
+/// `None` for the lines of a merge conflict, which have colours of their own.
+pub(crate) fn diff_tint(mark: DiffMark) -> Option<DiffTint> {
+    let (bg, gutter_fg, sign) = match (mark.kind, mark.by_other) {
+        (DiffKind::Added, false) => (DIFF_ADD_BG, DIFF_ADD_GUTTER_FG, '+'),
+        (DiffKind::Added, true) => (DIFF_OTHER_ADD_BG, DIFF_OTHER_ADD_GUTTER_FG, '+'),
+        (DiffKind::Removed, false) => (DIFF_REM_BG, DIFF_REM_GUTTER_FG, '-'),
+        (DiffKind::Removed, true) => (DIFF_OTHER_REM_BG, DIFF_OTHER_REM_GUTTER_FG, '-'),
+        _ => return None,
+    };
+    Some(DiffTint { bg, gutter_fg, sign })
+}
 
 pub struct EditorView<'a> {
     pub buffer: &'a Buffer,
@@ -152,21 +179,14 @@ impl<'a> EditorView<'a> {
         buf: &mut RataBuf,
     ) {
         let is_current = line_idx == self.buffer.cursor.line;
-        let diff_kind = self
-            .buffer
-            .diff_view
-            .as_ref()
-            .and_then(|dv| dv.kinds.get(line_idx).copied());
+        let tint = self.diff_tint(line_idx);
 
         // In diff view, recolor the gutter and replace the trailing space
         // with a `+` / `-` / ` ` indicator. Regular gutter otherwise.
-        let style = match diff_kind {
-            Some(DiffKind::Added) => ratatui::style::Style::default().fg(DIFF_ADD_GUTTER_FG),
-            Some(DiffKind::Removed) => ratatui::style::Style::default().fg(DIFF_REM_GUTTER_FG),
-            Some(DiffKind::Context) | None if is_current => {
-                self.theme.ui_style("line_number.active")
-            }
-            _ => self.theme.ui_style("line_number"),
+        let style = match &tint {
+            Some(tint) => ratatui::style::Style::default().fg(tint.gutter_fg),
+            None if is_current => self.theme.ui_style("line_number.active"),
+            None => self.theme.ui_style("line_number"),
         };
 
         let x_max = (x + gutter_width).min(buf.area().right());
@@ -194,11 +214,7 @@ impl<'a> EditorView<'a> {
                 .set_style(arrow_style);
         }
 
-        let separator = match diff_kind {
-            Some(DiffKind::Added) => '+',
-            Some(DiffKind::Removed) => '-',
-            _ => ' ',
-        };
+        let separator = tint.map_or(' ', |tint| tint.sign);
         let num_str = format!(
             "{:>width$}{separator}",
             line_idx + 1,
@@ -233,18 +249,13 @@ impl<'a> EditorView<'a> {
         let is_current = line_idx == self.buffer.cursor.line;
 
         // Diff-view tint takes precedence over the current-line highlight.
-        let diff_kind = self
-            .buffer
-            .diff_view
-            .as_ref()
-            .and_then(|dv| dv.kinds.get(line_idx).copied());
+        let tint = self.diff_tint(line_idx);
 
         // Background for current line / diff line
-        let line_bg = match diff_kind {
-            Some(DiffKind::Added) => Some(DIFF_ADD_BG),
-            Some(DiffKind::Removed) => Some(DIFF_REM_BG),
-            _ if is_current => Some(CURRENT_LINE_BG),
-            _ => None,
+        let line_bg = match &tint {
+            Some(tint) => Some(tint.bg),
+            None if is_current => Some(CURRENT_LINE_BG),
+            None => None,
         };
 
         // Determine the effective background for this row
@@ -395,16 +406,10 @@ impl<'a> EditorView<'a> {
             }
         }
 
-        // Settings hint after the last row of the line: which layers the
-        // line's keys override or are overridden by.
+        // A note after the last row of the line.
         if segment_end >= self.buffer.line_len(line_idx)
-            && let Some((hint, overridden)) = self.settings_hint(line_idx)
+            && let Some((hint, fg)) = self.line_hint(line_idx, tint)
         {
-            let fg = if overridden {
-                SETTINGS_OVERRIDDEN_FG
-            } else {
-                SETTINGS_OVERRIDES_FG
-            };
             let style = self
                 .theme
                 .default_style()
@@ -432,6 +437,27 @@ impl<'a> EditorView<'a> {
                 col += ch_w;
             }
         }
+    }
+
+    /// How line `line` of a diff tab is drawn; `None` when it is not changed.
+    fn diff_tint(&self, line: usize) -> Option<DiffTint> {
+        diff_tint(self.buffer.diff_view.as_ref()?.mark(line)?)
+    }
+
+    /// The note at the end of `line` and its colour: who changed it, in a diff
+    /// of changes by several authors, or in a settings file which layers its
+    /// keys override or are overridden by.
+    fn line_hint(&self, line: usize, tint: Option<DiffTint>) -> Option<(String, Color)> {
+        if let Some(dv) = &self.buffer.diff_view {
+            let who = match dv.author(line)? {
+                Author::Own => "this agent",
+                Author::Other(label) => label,
+            };
+            return Some((format!("← {who}"), tint?.gutter_fg));
+        }
+        let (hint, overridden) = self.settings_hint(line)?;
+        let fg = if overridden { SETTINGS_OVERRIDDEN_FG } else { SETTINGS_OVERRIDES_FG };
+        Some((hint, fg))
     }
 
     /// `Some(overridden)` when `(line, col)` is inside a highlighted settings
