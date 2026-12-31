@@ -4,6 +4,7 @@
 //! and shells out to the `git` CLI for worktree management (git2's
 //! worktree API is limited).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -370,11 +371,34 @@ impl GitRepo {
     }
 
     /// Discard working tree changes for a file (restore from index/HEAD).
-    pub fn discard_changes(&self, path: &str) -> Result<()> {
+    /// `about_to_change` gets its absolute path first, and that of any file in
+    /// its way. Where a folder was at HEAD, its files come back, and they are
+    /// told as well. An error, and nothing changed, when libgit2 would discard
+    /// another file with it.
+    pub fn discard_changes(
+        &self,
+        path: &str,
+        about_to_change: &mut dyn FnMut(&Path),
+    ) -> Result<()> {
+        let head = self.repo.head()?.peel_to_tree().context("resolving HEAD tree")?;
+        let (pattern, twin) = literal_pathspec(path);
+        let on_disk = self.repo.workdir().map(|dir| dir.join(&twin));
+        let is_there = on_disk.is_some_and(|file| file.symlink_metadata().is_ok())
+            || head.get_path(Path::new(&twin)).is_ok();
+        anyhow::ensure!(
+            twin == path || !is_there,
+            "‘{path}’ cannot be discarded without ‘{twin}’"
+        );
+        let mut only = git2::DiffOptions::new();
+        only.pathspec(path).disable_pathspec_match(true);
+        let diff = self.repo.diff_tree_to_workdir(Some(&head), Some(&mut only))?;
+        let mut files = files_of(&self.repo, &diff)?;
+        files.extend(with_what_is_in_the_way(&self.repo, [PathBuf::from(path)])?);
+        files.iter().for_each(|file| about_to_change(file));
         let mut cb = git2::build::CheckoutBuilder::new();
-        cb.path(path).force();
-        self.repo
-            .checkout_head(Some(&mut cb))
+        cb.path(pattern).force();
+        let links = links_in_the_way(&self.repo, &diff)?;
+        without_links(&links, || self.repo.checkout_head(Some(&mut cb)))
             .with_context(|| format!("discarding changes for {}", path))?;
         Ok(())
     }
@@ -501,8 +525,10 @@ impl GitRepo {
         Ok(content.to_string())
     }
 
-    /// Checkout a local branch.
-    pub fn checkout(&self, branch: &str) -> Result<()> {
+    /// Checkout a local branch. `about_to_change` gets the absolute path of
+    /// every file that differs there or is in the way, before anything is
+    /// changed.
+    pub fn checkout(&self, branch: &str, about_to_change: &mut dyn FnMut(&Path)) -> Result<()> {
         let branch_ref = self
             .repo
             .find_branch(branch, git2::BranchType::Local)
@@ -511,6 +537,12 @@ impl GitRepo {
             .get()
             .peel_to_commit()
             .context("resolving branch to commit")?;
+
+        // `None`: there is no commit yet.
+        let head = self.repo.head().ok().map(|head| head.peel_to_tree()).transpose()?;
+        let target = commit.tree().context("reading the branch's tree")?;
+        let diff = self.repo.diff_tree_to_tree(head.as_ref(), Some(&target), None)?;
+        files_of(&self.repo, &diff)?.iter().for_each(|file| about_to_change(file));
 
         self.repo
             .checkout_tree(
@@ -582,11 +614,11 @@ fn path_from_bytes(name: &[u8]) -> PathBuf {
     }
 }
 
-/// Paths that differ between `from` and `to` (`git diff --name-only
-/// --relative <from> <to>`), relative to `repo_dir`.
+/// Paths that differ between `from` and `to`, relative to `repo_dir`: both
+/// names of a renamed file.
 pub fn diff_names(repo_dir: &Path, from: &str, to: &str) -> Result<Vec<PathBuf>> {
     let out = Command::new("git")
-        .args(["diff", "--name-only", "--relative", from, to])
+        .args(["diff", "-z", "--name-only", "--no-renames", "--relative", from, to])
         .current_dir(repo_dir)
         .output()
         .context("git diff --name-only")?;
@@ -595,10 +627,11 @@ pub fn diff_names(repo_dir: &Path, from: &str, to: &str) -> Result<Vec<PathBuf>>
         "git diff --name-only failed: {}",
         String::from_utf8_lossy(&out.stderr).trim()
     );
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(PathBuf::from)
+    Ok(out
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|name| !name.is_empty())
+        .map(path_from_bytes)
         .collect())
 }
 
@@ -733,8 +766,128 @@ fn untracked_of(root: &Path, paths: &[String]) -> Result<Vec<String>> {
         .collect())
 }
 
+/// The absolute paths of the files `diff` names, and of any file in their way,
+/// each once.
+fn files_of(repo: &git2::Repository, diff: &git2::Diff) -> Result<BTreeSet<PathBuf>> {
+    let names = diff.deltas().flat_map(|d| [d.old_file().path_bytes(), d.new_file().path_bytes()]);
+    with_what_is_in_the_way(repo, names.flatten().map(path_from_bytes))
+}
+
+/// The absolute paths of `files`, relative to the repository, and of what git
+/// removes to put them there: a file that stands where a folder above goes, and
+/// every file, ignored or not, in a folder that has the file's name.
+fn with_what_is_in_the_way(
+    repo: &git2::Repository,
+    files: impl IntoIterator<Item = PathBuf>,
+) -> Result<BTreeSet<PathBuf>> {
+    let workdir = repo.workdir().context("a bare repository")?;
+    let mut all = BTreeSet::new();
+    for file in files {
+        let path = workdir.join(&file);
+        let folders = path.ancestors().skip(1).take_while(|folder| *folder != workdir);
+        let is_no_folder = |path: &&Path| path.symlink_metadata().is_ok_and(|meta| !meta.is_dir());
+        all.extend(folders.filter(is_no_folder).map(Path::to_path_buf));
+        if path.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+            let inside = walkdir::WalkDir::new(&path).into_iter().flatten();
+            all.extend(inside.filter(|e| !e.file_type().is_dir()).map(walkdir::DirEntry::into_path));
+        }
+        all.insert(path);
+    }
+    Ok(all)
+}
+
+/// The files that `git update-index --assume-unchanged` has marked, as
+/// [`files_of`]: no diff names them, and a hard reset takes them back all the
+/// same.
+fn files_assumed_unchanged(repo: &git2::Repository) -> Result<BTreeSet<PathBuf>> {
+    let index = repo.index()?;
+    let is_marked = |entry: &git2::IndexEntry| entry.flags & git2::IndexEntryFlag::VALID.bits() != 0;
+    let marked = index.iter().filter(is_marked).map(|entry| path_from_bytes(&entry.path));
+    with_what_is_in_the_way(repo, marked)
+}
+
+/// The symbolic links that stand where the old side of `diff` has a file, or a
+/// folder above one.
+fn links_in_the_way(repo: &git2::Repository, diff: &git2::Diff) -> Result<BTreeSet<PathBuf>> {
+    let workdir = repo.workdir().context("a bare repository")?;
+    let old = diff.deltas().map(|d| d.old_file());
+    let files = old.filter(|old| old.exists() && old.mode() != git2::FileMode::Link);
+    let links = files.filter_map(|file| {
+        let path = workdir.join(path_from_bytes(file.path_bytes()?));
+        let names = path.ancestors().take_while(|name| *name != workdir);
+        // The topmost: below it is what the link leads to.
+        names.filter(|name| name.is_symlink()).last().map(Path::to_path_buf)
+    });
+    Ok(links.collect())
+}
+
+/// Run `checkout` with these links gone: libgit2 would write into the files
+/// that they lead to. When it fails, those come back that nothing replaced.
+fn without_links(
+    links: &BTreeSet<PathBuf>,
+    checkout: impl FnOnce() -> std::result::Result<(), git2::Error>,
+) -> Result<()> {
+    let mut removed = Vec::new();
+    let mut remove_all = || -> Result<()> {
+        for link in links {
+            let target = std::fs::read_link(link)?;
+            // Windows has links that count as folders.
+            std::fs::remove_file(link).or_else(|e| std::fs::remove_dir(link).map_err(|_| e))?;
+            removed.push((link, target));
+        }
+        Ok(())
+    };
+    let result = remove_all().and_then(|()| Ok(checkout()?));
+    #[cfg(unix)]
+    if result.is_err() {
+        for (link, target) in removed {
+            if link.symlink_metadata().is_err()
+                && let Err(e) = std::os::unix::fs::symlink(&target, link)
+            {
+                tracing::warn!("putting the link {} back failed: {e}", link.display());
+            }
+        }
+    }
+    result
+}
+
+/// The pattern that matches the file `path`, and the name of the one other file
+/// (or folder) that it matches: the pattern as libgit2 keeps it, taken as a
+/// name. [`CheckoutBuilder::path`] takes patterns, and git2 has no way to turn
+/// that off.
+///
+/// [`CheckoutBuilder::path`]: git2::build::CheckoutBuilder::path
+fn literal_pathspec(path: &str) -> (String, String) {
+    let escape = |text: &str, special: &str| -> String {
+        let before = |c| special.contains(c).then_some('\\');
+        text.chars().flat_map(|c| before(c).into_iter().chain([c])).collect()
+    };
+    // One at the end would be cut off as a part of a line end.
+    let (start, end) = match path.strip_suffix('\r') {
+        Some(start) => (start, "[\r]"),
+        None => (path, ""),
+    };
+    // `#` starts a comment, and without a pattern every file matches.
+    let twin = escape(start, "*?[]\\#!") + end;
+    (escape(&twin, " \t\n\r\u{b}\u{c}"), twin)
+}
+
 /// Hard-reset `repo_dir` to `sha` (`git reset --hard <sha>`).
-pub fn reset_hard(repo_dir: &Path, sha: &str) -> Result<()> {
+/// `about_to_change` gets the absolute path of every file that is another one
+/// in `sha` or is in the way, before anything is changed.
+pub fn reset_hard(
+    repo_dir: &Path,
+    sha: &str,
+    about_to_change: &mut dyn FnMut(&Path),
+) -> Result<()> {
+    let repo = git2::Repository::discover(repo_dir).context("finding the repository")?;
+    let target = repo.revparse_single(sha).and_then(|commit| commit.peel_to_tree());
+    let target = target.with_context(|| format!("reading the files of {sha}"))?;
+    let diff = repo.diff_tree_to_workdir_with_index(Some(&target), None)?;
+    let mut files = files_of(&repo, &diff)?;
+    files.extend(files_assumed_unchanged(&repo)?);
+    files.iter().for_each(|file| about_to_change(file));
+
     let status = Command::new("git")
         .args(["reset", "--hard", sha])
         .current_dir(repo_dir)
@@ -1720,12 +1873,12 @@ mod tests {
         repo.stage_file("README.md").unwrap();
         repo.commit("main change").unwrap();
 
-        repo.checkout("side").unwrap();
+        repo.checkout("side", &mut |_| {}).unwrap();
         std::fs::write(&path, "side version\n").unwrap();
         repo.stage_file("README.md").unwrap();
         repo.commit("side change").unwrap();
 
-        repo.checkout(&main_branch).unwrap();
+        repo.checkout(&main_branch, &mut |_| {}).unwrap();
         // Drop the libgit2 handle before invoking the git CLI. On Windows,
         // an open Repository can leave the index / refs in a state the CLI
         // merge does not observe as a conflict (empty --diff-filter=U).
@@ -1812,7 +1965,7 @@ mod tests {
     fn test_checkout() {
         let (_dir, repo) = init_test_repo();
         repo.create_branch("other").unwrap();
-        repo.checkout("other").unwrap();
+        repo.checkout("other", &mut |_| {}).unwrap();
 
         assert_eq!(repo.current_branch().unwrap(), "other");
 
@@ -1822,8 +1975,394 @@ mod tests {
             .iter()
             .find(|b| b.name != "other" && !b.is_remote)
             .unwrap();
-        repo.checkout(&original.name).unwrap();
+        repo.checkout(&original.name, &mut |_| {}).unwrap();
         assert_ne!(repo.current_branch().unwrap(), "other");
+    }
+
+    /// Whoever watches the files hears of each one while it is still the old
+    /// one, whatever its name is.
+    #[test]
+    fn the_files_git_is_about_to_change_are_named_first() {
+        let (dir, repo) = init_test_repo();
+        let main_branch = repo.current_branch().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let read = |rel: &str| std::fs::read_to_string(root.join(rel)).ok();
+        let write = |rel: &str, text: &str| std::fs::write(root.join(rel), text).unwrap();
+        let commit = |message: &str| {
+            diff_git(&root, &["add", "-A"]);
+            diff_git(&root, &["commit", "-q", "-m", message]);
+            current_head_sha(&root).unwrap()
+        };
+        let moved = "the same few\nlines under\nanother name\n";
+        write("año.txt", "1\n");
+        write("gone.txt", "1\n");
+        write("old name.txt", moved);
+        let start = commit("start");
+        diff_git(&root, &["checkout", "-q", "-b", "side"]);
+        write("año.txt", "2\n");
+        write("new.txt", "2\n");
+        std::fs::remove_file(root.join("gone.txt")).unwrap();
+        std::fs::rename(root.join("old name.txt"), root.join("ñame.txt")).unwrap();
+        commit("side");
+        let all = ["año.txt", "gone.txt", "new.txt", "old name.txt", "ñame.txt"];
+
+        let mut names = diff_names(&root, &start, "side").unwrap();
+        names.sort();
+        assert_eq!(names, all.map(PathBuf::from));
+
+        // What each file held when it was named.
+        let mut seen: Vec<(String, Option<String>)> = Vec::new();
+        let mut note = |path: &Path| {
+            let rel = path.strip_prefix(&root).unwrap().to_str().unwrap().to_string();
+            let held = read(&rel);
+            seen.push((rel, held));
+        };
+        repo.checkout(&main_branch, &mut note).unwrap();
+        assert_eq!(read("año.txt").as_deref(), Some("1\n"));
+        assert_eq!(read("new.txt"), None);
+        let held = |seen: &[(String, Option<String>)], rel: &str| {
+            seen.iter().find(|(name, _)| name == rel).unwrap().1.clone()
+        };
+        assert_eq!(seen.iter().map(|(rel, _)| rel.as_str()).collect::<Vec<_>>(), all);
+        assert_eq!(held(&seen, "año.txt").as_deref(), Some("2\n"));
+        assert_eq!(held(&seen, "gone.txt"), None);
+        assert_eq!(held(&seen, "new.txt").as_deref(), Some("2\n"));
+
+        // A hard reset also takes back what is staged and what is not.
+        diff_git(&root, &["checkout", "-q", "side"]);
+        write("staged.txt", "s\n");
+        diff_git(&root, &["add", "staged.txt"]);
+        write("README.md", "edited\n");
+        write("untracked.txt", "u\n");
+        seen.clear();
+        let mut note = |path: &Path| {
+            let rel = path.strip_prefix(&root).unwrap().to_str().unwrap().to_string();
+            let held = read(&rel);
+            seen.push((rel, held));
+        };
+        reset_hard(&root, &start, &mut note).unwrap();
+        let mut expected = [all.as_slice(), &["README.md", "staged.txt"]].concat();
+        expected.sort();
+        assert_eq!(seen.iter().map(|(rel, _)| rel.as_str()).collect::<Vec<_>>(), expected);
+        assert_eq!(held(&seen, "README.md").as_deref(), Some("edited\n"));
+        assert_eq!(read("README.md").as_deref(), Some("# Test\n"));
+        assert_eq!(read("staged.txt"), None);
+        assert_eq!(read("untracked.txt").as_deref(), Some("u\n"));
+    }
+
+    /// What stands where git puts something back goes, tracked or not.
+    #[test]
+    fn what_is_in_the_way_of_git_is_named_too() {
+        /// A repository with these files in its first commit.
+        fn repo_with(files: &[&str]) -> (TempDir, GitRepo, PathBuf) {
+            let (dir, repo) = init_test_repo();
+            let root = std::fs::canonicalize(dir.path()).unwrap();
+            files.iter().for_each(|rel| write(&root, rel));
+            diff_git(&root, &["add", "-A", "-f"]);
+            diff_git(&root, &["commit", "-q", "-m", "start"]);
+            (dir, repo, root)
+        }
+        fn write(root: &Path, rel: &str) {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "1\n").unwrap();
+        }
+        /// The names that are told, once `change` has gone well.
+        fn named(root: &Path, change: impl FnOnce(&mut dyn FnMut(&Path)) -> Result<()>) -> Vec<String> {
+            let mut named = Vec::new();
+            change(&mut |path| {
+                let rel = path.strip_prefix(root).unwrap().to_str().unwrap();
+                named.push(rel.replace('\\', "/"));
+            })
+            .unwrap();
+            named
+        }
+
+        // A folder where the file was, and the other way round.
+        let (_dir, repo, root) = repo_with(&["x.rs", "[id].rs", "d/y.rs"]);
+        ["x.rs", "[id].rs"].iter().for_each(|rel| std::fs::remove_file(root.join(rel)).unwrap());
+        std::fs::remove_dir_all(root.join("d")).unwrap();
+        let instead = ["x.rs/mod.rs", "x.rs/deep/er.rs", "[id].rs/mod.rs", "d"];
+        instead.iter().for_each(|rel| write(&root, rel));
+        let told = named(&root, |tell| repo.discard_changes("[id].rs", tell));
+        assert_eq!(told, ["[id].rs", "[id].rs/mod.rs"]);
+        assert!(root.join("[id].rs").is_file());
+        let told = named(&root, |tell| repo.discard_changes("x.rs", tell));
+        assert_eq!(told, ["x.rs", "x.rs/deep/er.rs", "x.rs/mod.rs"]);
+        assert!(root.join("x.rs").is_file());
+        // That one libgit2 refuses.
+        assert!(repo.discard_changes("d/y.rs", &mut |_| {}).is_err());
+        assert!(root.join("d").is_file());
+
+        // Git replaces an ignored folder without asking.
+        let (_dir, repo, root) = repo_with(&[".gitignore"]);
+        let start = repo.current_branch().unwrap();
+        diff_git(&root, &["checkout", "-q", "-b", "side"]);
+        write(&root, "out");
+        diff_git(&root, &["add", "-A", "-f"]);
+        diff_git(&root, &["commit", "-q", "-m", "side"]);
+        diff_git(&root, &["checkout", "-q", &start]);
+        std::fs::write(root.join(".git/info/exclude"), "out\n").unwrap();
+        write(&root, "out/1.txt");
+        assert_eq!(named(&root, |tell| repo.checkout("side", tell)), ["out", "out/1.txt"]);
+        assert!(root.join("out").is_file());
+
+        // A hard reset does the same to any file.
+        let (_dir, _repo, root) = repo_with(&["m.rs", "d/y.rs"]);
+        let start = current_head_sha(&root).unwrap();
+        diff_git(&root, &["rm", "-q", "m.rs", "d/y.rs"]);
+        write(&root, "m.rs/mod.rs");
+        diff_git(&root, &["add", "-A"]);
+        diff_git(&root, &["commit", "-q", "-m", "a run"]);
+        ["m.rs/notes.txt", "d"].iter().for_each(|rel| write(&root, rel));
+        let told = named(&root, |tell| reset_hard(&root, &start, tell));
+        assert_eq!(told, ["d", "d/y.rs", "m.rs", "m.rs/mod.rs", "m.rs/notes.txt"]);
+        assert!(root.join("m.rs").is_file() && root.join("d/y.rs").is_file());
+
+        // Also to one that git was told not to look at.
+        let (_dir, _repo, root) = repo_with(&["m.rs", "n.rs", "o.rs"]);
+        let start = current_head_sha(&root).unwrap();
+        diff_git(&root, &["update-index", "--assume-unchanged", "m.rs", "o.rs"]);
+        std::fs::write(root.join("m.rs"), "edited\n").unwrap();
+        std::fs::remove_file(root.join("o.rs")).unwrap();
+        let told = named(&root, |tell| reset_hard(&root, &start, tell));
+        assert_eq!(told, ["m.rs", "o.rs"]);
+        assert_eq!(std::fs::read_to_string(root.join("m.rs")).unwrap(), "1\n");
+        assert!(root.join("o.rs").is_file());
+
+        // What is discarded can stand where a whole folder was.
+        for instead in ["d/new.rs", "d"] {
+            let (_dir, repo, root) = repo_with(&["d/x.rs", "d/sub/y.rs", "dd.rs"]);
+            diff_git(&root, &["rm", "-q", "-r", "d", "dd.rs"]);
+            write(&root, instead);
+            std::fs::write(root.join(instead), "not a file from before\n").unwrap();
+            if instead == "d" {
+                diff_git(&root, &["add", "d"]);
+            }
+            let entries = repo.file_status().unwrap();
+            let listed = entries.iter().map(|e| e.path.as_str()).find(|p| p.trim_end_matches('/') == "d");
+            let told = named(&root, |tell| repo.discard_changes(listed.unwrap(), tell));
+            for back in ["d/x.rs", "d/sub/y.rs"] {
+                assert!(root.join(back).is_file() && told.iter().any(|t| t == back), "{told:?}");
+            }
+            assert!(told.iter().any(|t| t == instead), "{told:?}");
+            assert!(!root.join("dd.rs").exists() && !told.iter().any(|t| t == "dd.rs"), "{told:?}");
+        }
+    }
+
+    /// Every file and link below `root`, with what it holds or where it leads.
+    #[cfg(unix)]
+    fn files_and_links(root: &Path) -> std::collections::BTreeMap<String, String> {
+        let entries = walkdir::WalkDir::new(root).into_iter().filter_entry(|e| e.file_name() != ".git");
+        let entries = entries.flatten().filter(|e| !e.file_type().is_dir());
+        entries
+            .map(|e| {
+                let rel = e.path().strip_prefix(root).unwrap().to_str().unwrap().to_string();
+                let holds = match e.path().read_link() {
+                    Ok(target) => format!("-> {}", target.display()),
+                    Err(_) => std::fs::read_to_string(e.path()).unwrap(),
+                };
+                (rel, holds)
+            })
+            .collect()
+    }
+
+    /// Only the link goes. What it leads to is another file.
+    #[cfg(unix)]
+    #[test]
+    fn git_never_writes_through_a_link() {
+        use std::os::unix::fs::symlink;
+        let files = ["t", "o", "real/a", "real/sub/b", "other/a", "other/sub/b", "z"];
+        // What became a link, where it leads, what is discarded and what is
+        // back then.
+        let discarded: [(&str, &str, &str, &[&str]); 14] = [
+            ("t", "o", "t", &["t"]),
+            ("t", "nowhere", "t", &["t"]),
+            ("t", "other", "t", &["t"]),
+            ("t", "t", "t", &["t"]),
+            ("real", "other", "real/a", &["real/a"]),
+            ("real", "other", "real/sub/b", &["real/sub/b"]),
+            ("real", "nowhere", "real/a", &["real/a"]),
+            ("real", "o", "real/a", &["real/a"]),
+            ("real", "other", "real", &["real/a", "real/sub/b"]),
+            ("real", "other", "real/", &["real/a", "real/sub/b"]),
+            ("real/a", "../o", "real/a", &["real/a"]),
+            ("real/sub", "../other/sub", "real/sub/b", &["real/sub/b"]),
+            // They are links in the last commit, too, or not in it at all.
+            ("link", "z", "link", &["link"]),
+            ("new", "o", "new", &[]),
+        ];
+        for (link, target, discard, back) in discarded {
+            let (dir, repo) = init_test_repo();
+            let root = std::fs::canonicalize(dir.path()).unwrap();
+            for rel in files {
+                std::fs::create_dir_all(root.join(rel).parent().unwrap()).unwrap();
+                std::fs::write(root.join(rel), format!("{rel}\n")).unwrap();
+            }
+            symlink("o", root.join("link")).unwrap();
+            diff_git(&root, &["add", "-A"]);
+            diff_git(&root, &["commit", "-q", "-m", "start"]);
+            let committed = files_and_links(&root);
+            for rel in ["o", "other/a", "other/sub/b"] {
+                std::fs::write(root.join(rel), "not committed\n").unwrap();
+            }
+            let path = root.join(link);
+            match path.symlink_metadata() {
+                Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path).unwrap(),
+                Ok(_) => std::fs::remove_file(&path).unwrap(),
+                Err(_) => {}
+            }
+            symlink(target, &path).unwrap();
+            let before = files_and_links(&root);
+
+            let mut named = Vec::new();
+            repo.discard_changes(discard, &mut |path| named.push(path.to_path_buf())).unwrap();
+            let after = files_and_links(&root);
+            let told = format!("{link} leads to {target}, {discard} discarded: {after:?}");
+            let mut expected = before.clone();
+            if !back.is_empty() {
+                expected.remove(link);
+            }
+            expected.extend(back.iter().map(|rel| (rel.to_string(), committed[*rel].clone())));
+            assert_eq!(after, expected, "{told}");
+            for rel in before.keys().chain(after.keys()).filter(|rel| before.get(*rel) != after.get(*rel)) {
+                assert!(named.contains(&root.join(rel)), "{rel} is not told, {told}: {named:?}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_comes_back_when_the_file_cannot() {
+        let dir = tempfile::tempdir().unwrap();
+        let [first, second] = ["first", "second"].map(|name| dir.path().join(name));
+        for link in [&first, &second] {
+            std::os::unix::fs::symlink("elsewhere", link).unwrap();
+        }
+        let links = BTreeSet::from([first.clone(), second.clone()]);
+        let failed = without_links(&links, || {
+            assert!(!first.is_symlink() && !second.is_symlink());
+            std::fs::write(&first, "from git").unwrap();
+            Err(git2::Error::from_str("no space left"))
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "no space left");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "from git");
+        assert_eq!(second.read_link().unwrap(), Path::new("elsewhere"));
+    }
+
+    /// The same between a branch with links and one with files and folders.
+    #[cfg(unix)]
+    #[test]
+    fn a_branch_switch_never_writes_through_a_link() {
+        use std::os::unix::fs::symlink;
+        let (dir, repo) = init_test_repo();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        for rel in ["t", "o", "real/a", "real/sub/b", "other/a", "other/sub/b"] {
+            std::fs::create_dir_all(root.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(root.join(rel), format!("{rel}\n")).unwrap();
+        }
+        diff_git(&root, &["add", "-A"]);
+        diff_git(&root, &["commit", "-q", "-m", "start"]);
+        let files = (repo.current_branch().unwrap(), files_and_links(&root));
+        diff_git(&root, &["checkout", "-q", "-b", "links"]);
+        std::fs::remove_file(root.join("t")).unwrap();
+        std::fs::remove_dir_all(root.join("real")).unwrap();
+        symlink("o", root.join("t")).unwrap();
+        symlink("other", root.join("real")).unwrap();
+        diff_git(&root, &["add", "-A"]);
+        diff_git(&root, &["commit", "-q", "-m", "links"]);
+        let links = ("links".to_string(), files_and_links(&root));
+        for (branch, expected) in [&files, &links, &files] {
+            let before = files_and_links(&root);
+            let mut named = Vec::new();
+            repo.checkout(branch, &mut |path| named.push(path.to_path_buf())).unwrap();
+            let after = files_and_links(&root);
+            assert_eq!(after, *expected, "{branch}");
+            for rel in before.keys().chain(after.keys()).filter(|rel| before.get(*rel) != after.get(*rel)) {
+                assert!(named.contains(&root.join(rel)), "{rel} is not told: {named:?}");
+            }
+        }
+        // Not committed links stand where the other branch has files.
+        diff_git(&root, &["checkout", "-q", "-b", "without"]);
+        diff_git(&root, &["rm", "-q", "-r", "t", "real"]);
+        diff_git(&root, &["commit", "-q", "-m", "without"]);
+        symlink("o", root.join("t")).unwrap();
+        symlink("other", root.join("real")).unwrap();
+        let before = files_and_links(&root);
+        let switched = repo.checkout(&files.0, &mut |_| {});
+        assert!(switched.is_err());
+        assert_eq!(files_and_links(&root), before);
+    }
+
+    /// A name is no pattern, whatever git's patterns are made of.
+    #[test]
+    fn discarding_a_file_leaves_all_others_alone() {
+        let (dir, repo) = init_test_repo();
+        let mut files = vec!["[id].tsx", "i.tsx", "d.tsx", "#notes.md", "!x.txt", "x.txt", " a b", "año"];
+        if cfg!(unix) {
+            files.extend(["a*.txt", "ab.txt", "a?.txt", "a\\b.txt", "\\", "*", "!", "#", "tab\t", "x\ny"]);
+            files.extend(["cr", "cr\r", "cr\r\r", "\r", "c\rr", "\u{b}", "v\u{b}t", "f\u{c}", "# \\ "]);
+        }
+        let write = |text: &str| {
+            files.iter().for_each(|rel| std::fs::write(dir.path().join(rel), text).unwrap());
+        };
+        write("1\n");
+        diff_git(dir.path(), &["add", "-A"]);
+        diff_git(dir.path(), &["commit", "-q", "-m", "start"]);
+        for file in &files {
+            write("changed\n");
+            let mut named = Vec::new();
+            repo.discard_changes(file, &mut |path| named.push(path.to_path_buf())).unwrap();
+            assert_eq!(named, [repo.workdir().unwrap().join(file)]);
+            for other in &files {
+                let held = std::fs::read_to_string(dir.path().join(other)).unwrap();
+                assert_eq!(held.trim() == "1", other == file, "{file:?} discarded, {other:?}: {held}");
+            }
+        }
+    }
+
+    /// libgit2 would discard both.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_discarded_alone_is_refused() {
+        for (file, twin) in [("\\", "\\\\"), ("*", "\\*"), ("# 1", "\\# 1"), ("[a]", "\\[a\\]/in it")] {
+            let (dir, repo) = init_test_repo();
+            let [file_path, twin_path] = [file, twin].map(|rel| dir.path().join(rel));
+            std::fs::create_dir_all(twin_path.parent().unwrap()).unwrap();
+            let write = |text: &str| {
+                for path in [&file_path, &twin_path] {
+                    std::fs::write(path, text).unwrap();
+                }
+            };
+            write("1\n");
+            diff_git(dir.path(), &["add", "-A"]);
+            diff_git(dir.path(), &["commit", "-q", "-m", "start"]);
+            write("changed\n");
+            let refused = repo.discard_changes(file, &mut |path| panic!("{path:?} is told"));
+            assert!(refused.is_err(), "{file:?}");
+            let held = [&file_path, &twin_path].map(|path| std::fs::read_to_string(path).unwrap());
+            assert_eq!(held, ["changed\n"; 2], "{file:?}");
+            // The other one can be discarded: its own pattern is another text.
+            repo.discard_changes(twin, &mut |_| {}).unwrap();
+            let held = [&file_path, &twin_path].map(|path| std::fs::read_to_string(path).unwrap());
+            assert_eq!(held, ["changed\n", "1\n"], "{twin:?}");
+        }
+    }
+
+    #[test]
+    fn a_branch_switch_that_is_refused_changes_nothing() {
+        let (dir, repo) = init_test_repo();
+        let main_branch = repo.current_branch().unwrap();
+        let readme = dir.path().join("README.md");
+        repo.create_branch("side").unwrap();
+        repo.checkout("side", &mut |_| {}).unwrap();
+        std::fs::write(&readme, "side\n").unwrap();
+        repo.stage_file("README.md").unwrap();
+        repo.commit("side").unwrap();
+        std::fs::write(&readme, "not committed\n").unwrap();
+        assert!(repo.checkout(&main_branch, &mut |_| {}).is_err());
+        assert_eq!(repo.current_branch().unwrap(), "side");
+        assert_eq!(std::fs::read_to_string(&readme).unwrap(), "not committed\n");
     }
 
     #[test]
@@ -1833,7 +2372,10 @@ mod tests {
         std::fs::write(&path, "modified\n").unwrap();
         assert!(!repo.is_clean().unwrap());
 
-        repo.discard_changes("README.md").unwrap();
+        let mut held = Vec::new();
+        let mut note = |path: &Path| held.push(std::fs::read_to_string(path).unwrap());
+        repo.discard_changes("README.md", &mut note).unwrap();
+        assert_eq!(held, ["modified\n"]);
         assert!(repo.is_clean().unwrap());
         // Checkout may apply core.autocrlf (Git for Windows defaults it
         // to true) — compare content, not line endings.

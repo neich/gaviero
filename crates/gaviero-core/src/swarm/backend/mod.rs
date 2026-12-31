@@ -246,6 +246,10 @@ pub struct CompletionRequest {
     pub write_gate: Option<WriteGateHandle>,
     /// The agent's write-claim writer (swarm); dsh/agy filter their reconcile by it.
     pub claims: Option<crate::write_claims::ClaimHandle>,
+    /// The run's MCP servers, for a backend that runs in this process and has
+    /// to connect to them itself (`deepseek:`, `llamacpp:`). The others get
+    /// them through their config files.
+    pub mcp: Option<Arc<crate::mcp::McpConfigSynth>>,
 }
 
 /// Cloneable write-gate pointer that is `Debug` without dumping pipeline state.
@@ -408,6 +412,7 @@ mod tests {
             exposed_tools: None,
             write_gate: None,
             claims: None,
+            mcp: None,
         };
 
         let mut stream = backend.stream_completion(req).await.unwrap();
@@ -456,6 +461,7 @@ mod tests {
             exposed_tools: None,
             write_gate: None,
             claims: None,
+            mcp: None,
         };
 
         let mut stream = backend.stream_completion(req).await.unwrap();

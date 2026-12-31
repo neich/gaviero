@@ -471,6 +471,8 @@ pub enum TurnFileDecision {
     /// Accepted: the agent's version stays.
     Keep,
     /// Rejected: back to the pre-prompt version (already applied on disk).
+    /// What others changed in the file stays when the desktop knows which
+    /// lines are theirs.
     Revert,
     /// Some hunks reverted. The desktop no longer produces it (its review
     /// is whole-file only); kept so 1.2 clients that know it still decode.

@@ -3,12 +3,17 @@
 use std::path::{Path, PathBuf};
 
 use super::journal::{Before, Claim, WriterInfo, WriterKind, claim_key};
+use super::liveness::pid_alive;
+use crate::turn_capture::authors::Author;
 use crate::write_trace::TraceLine;
 
 /// Every writer relevant to a window, read once.
 #[derive(Debug, Clone, Default)]
 pub struct JournalSnapshot {
     pub writers: Vec<WriterRecord>,
+    /// Those that ended before the window. A later one may name them as its
+    /// parent.
+    pub earlier: Vec<WriterInfo>,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +52,18 @@ pub fn proves_change(before: &Before, after: Option<&str>) -> bool {
     }
 }
 
+/// `w` is another turn of the conversation of `own`. The same conversation can
+/// be open in a second gaviero, where it goes its own way: turns that two
+/// processes run at the same time are two agents.
+fn same_conversation(own: &WriterInfo, w: &WriterInfo) -> bool {
+    let elsewhere = || {
+        w.pid != own.pid
+            && w.ended_ns.is_none_or(|end| end > own.started_ns)
+            && pid_alive(w.pid)
+    };
+    w.conv.is_some() && w.conv == own.conv && !elsewhere()
+}
+
 fn sorted_labels<'a>(labels: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut out: Vec<String> = labels.map(str::to_string).collect();
     out.sort();
@@ -55,6 +72,43 @@ fn sorted_labels<'a>(labels: impl Iterator<Item = &'a str>) -> Vec<String> {
 }
 
 impl JournalSnapshot {
+    /// Who `w` writes for, seen from the turn `own`: the turn itself for its
+    /// own writer, for another turn of its conversation (whose processes may
+    /// go on) and for a gaviero run that one of these started; else the agent
+    /// at the start of the chain.
+    pub fn owner(&self, own: &WriterInfo, w: &WriterInfo) -> Author {
+        match self.other_starter(own, w) {
+            None => Author::Own,
+            Some(top) => Author::Other(top.label.clone()),
+        }
+    }
+
+    /// The topmost known writer that `w` was started by, itself when there is
+    /// none; `None` when `w` belongs to `own`.
+    pub(crate) fn other_starter<'a>(
+        &'a self,
+        own: &WriterInfo,
+        w: &'a WriterInfo,
+    ) -> Option<&'a WriterInfo> {
+        let mut top = w;
+        // No chain is longer than this; one that is goes in circles.
+        for _ in 0..=self.writers.len() + self.earlier.len() {
+            if top.id == own.id || same_conversation(own, top) {
+                return None;
+            }
+            let Some(parent) = top.parent.as_deref().and_then(|id| self.info(id)) else {
+                break;
+            };
+            top = parent;
+        }
+        Some(top)
+    }
+
+    fn info(&self, id: &str) -> Option<&WriterInfo> {
+        let mut known = self.writers.iter().map(|w| &w.info).chain(&self.earlier);
+        known.find(|w| w.id == id)
+    }
+
     /// Classify the change of `path` (now holding `current`, `None` =
     /// absent) for writer `own_id`, whose window is
     /// `window_start_ns..=until_ns`.
@@ -66,7 +120,18 @@ impl JournalSnapshot {
         path: &Path,
         current: Option<&str>,
     ) -> Verdict {
-        let key = claim_key(path);
+        self.classify_key(own_id, window_start_ns, until_ns, &claim_key(path), current)
+    }
+
+    /// [`Self::classify`] for the file with the key `key`.
+    pub(crate) fn classify_key(
+        &self,
+        own_id: &str,
+        window_start_ns: i64,
+        until_ns: i64,
+        key: &str,
+        current: Option<&str>,
+    ) -> Verdict {
         let in_window =
             |c: &Claim| c.key == key && window_start_ns <= c.at_ns && c.at_ns <= until_ns;
         let claimed = |w: &WriterRecord| w.claims.iter().any(in_window);
@@ -104,11 +169,14 @@ impl JournalSnapshot {
             return Verdict::Foreign(w.info.label.clone());
         }
 
+        let own = self.info(own_id);
         Verdict::Unclaimed(sorted_labels(
             self.writers
                 .iter()
                 .filter(|w| {
                     w.info.id != own_id
+                        // A turn before this one, with a process still at work.
+                        && !own.is_some_and(|own| same_conversation(own, &w.info))
                         && w.info.kind != WriterKind::Host
                         && w.info.started_ns <= until_ns
                         && w.effective_end_ns.is_none_or(|e| e >= window_start_ns)

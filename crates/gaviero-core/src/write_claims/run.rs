@@ -15,6 +15,9 @@ pub struct SwarmClaimConfig {
     /// Filter other writers' claimed files out of the dsh/agy reconcile
     /// (`turnReview.attribution`).
     pub consume: bool,
+    /// Trace what the agents' processes write
+    /// ([`Workspace::trace_writes`](crate::workspace::Workspace::trace_writes)).
+    pub trace: bool,
 }
 
 /// A running swarm's writers.
@@ -24,6 +27,7 @@ pub struct RunClaims {
     pub run_writer: Arc<ClaimWriter>,
     pub label: String,
     pub consume: bool,
+    pub trace: bool,
     next_agent: Arc<AtomicU64>,
 }
 
@@ -33,6 +37,7 @@ impl std::fmt::Debug for RunClaims {
             .field("run_writer", &self.run_writer.id())
             .field("label", &self.label)
             .field("consume", &self.consume)
+            .field("trace", &self.trace)
             .finish()
     }
 }
@@ -50,6 +55,7 @@ impl RunClaims {
                 run_writer,
                 label: cfg.label.clone(),
                 consume: cfg.consume,
+                trace: cfg.trace,
                 next_agent: Arc::new(AtomicU64::new(0)),
             }),
             Err(e) => {

@@ -647,6 +647,7 @@ pub async fn summarize_with(
         exposed_tools: None,
         write_gate: None,
         claims: None,
+        mcp: None,
     };
     let outcome = tokio::time::timeout(
         SUMMARY_TIMEOUT,

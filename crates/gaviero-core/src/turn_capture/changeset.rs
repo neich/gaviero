@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use super::authors::Author;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChangeKind {
@@ -59,6 +61,37 @@ pub struct FileChange {
     /// Concurrent agent writers whose activity may explain this unclaimed change (row flag ⚠shared).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub maybe_from: Vec<String>,
+    /// Who else changed the file during the turn (other agents, the editor),
+    /// proven by the write traces. Such a file is never restored whole.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_with: Vec<String>,
+    /// The versions of a shared file from `before` to `after`, one per run of
+    /// the same author, and one more where a file from before the turn got
+    /// this name; empty when they are not all known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<AuthorStep>,
+    /// Where the file really was, whatever links led the walk there: set when
+    /// it is not there anymore. It is deleted, or its folder has become a link
+    /// to another one, and `after` is the file of that name there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<PathBuf>,
+    /// The name (as in `rel`) that the file now here had before the turn, or can
+    /// have had, when a reject could not bring its text back there. Then this
+    /// change is not revertible: that could delete the only copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_copy_of: Option<String>,
+}
+
+/// `author` turned a file's last version into `after`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorStep {
+    pub author: Author,
+    /// `None` = the file is gone.
+    pub after: Option<BlobRef>,
+    /// The file got this name, with what it had held under another one before
+    /// the turn: these lines are not new.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moved_here: bool,
 }
 
 impl FileChange {
@@ -68,6 +101,11 @@ impl FileChange {
 
     pub fn after_hash(&self) -> Option<&str> {
         self.after.as_ref().and_then(|b| b.sha256.as_deref())
+    }
+
+    /// What is now where the file was before the turn.
+    pub(super) fn hash_in_place(&self) -> Option<&str> {
+        self.after_hash().filter(|_| self.place.is_none())
     }
 
     /// Key used for review decisions (absolute path, `/`-separated).

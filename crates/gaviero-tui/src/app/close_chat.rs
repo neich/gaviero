@@ -59,6 +59,11 @@ fn close(app: &mut App, conv_id: &str) {
     let session = super::auto_consolidate::on_close_request(app, conv_id);
     super::chat_memory::consolidate_conversation(app, conv_id, session);
     app.chat_state.close_conversation_at(idx);
+    if let Err(e) =
+        gaviero_core::session_state::delete_transcript(&app.workspace_key(), conv_id)
+    {
+        tracing::warn!("cannot remove the tool calls saved for a closed chat: {e:#}");
+    }
 }
 
 /// The question's text; `None` when it is not open.
@@ -132,6 +137,31 @@ mod tests {
         press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
         assert_eq!(ids(&app), before[..1]);
         assert!(app.close_chat_confirm.is_none());
+    }
+
+    #[test]
+    fn closing_a_chat_removes_the_tool_calls_saved_for_it() {
+        use gaviero_core::session_state::{state_dir_for, transcript_path};
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_two_chats(dir.path());
+        let files: Vec<_> = ids(&app)
+            .iter()
+            .map(|id| transcript_path(&app.workspace_key(), id).unwrap())
+            .collect();
+        for file in &files {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "{}\n").unwrap();
+        }
+
+        ctrl_w(&mut app);
+        press(&mut app, KeyCode::Char('n'), KeyModifiers::NONE);
+        assert!(files[1].exists(), "the chat is still open");
+        ctrl_w(&mut app);
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+
+        let left: Vec<bool> = files.iter().map(|f| f.exists()).collect();
+        let _ = std::fs::remove_dir_all(state_dir_for(dir.path()).unwrap());
+        assert_eq!(left, [true, false]);
     }
 
     #[test]

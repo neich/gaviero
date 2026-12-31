@@ -19,7 +19,9 @@ use super::builder::{SKIP_DIRS, is_excluded};
 use super::edges::{
     extract_file, extract_references_for_extension, is_test_file, node_kind_from_ts, resolve_and_insert_edges,
 };
-use super::extraction::{EXTRACTION_POLICY_META_KEY, EXTRACTION_POLICY_VERSION, extract, read_source};
+use super::extraction::{
+    EXTRACTION_POLICY_META_KEY, EXTRACTION_POLICY_VERSION, ExtractionOutcome, extract, read_source,
+};
 use super::resolve::{Lang, ResolveContext, ResolveStats, lang_of, reexports_of, resolve_and_insert};
 use super::store::{EdgeKind, FileExtraction, GraphStore, NodeKind};
 
@@ -284,8 +286,13 @@ fn index_files(
         let hash = hash_content(&content);
         let same_content = existing_hashes.get(&rel_str).map(|h| h.as_str()) == Some(hash.as_str());
 
-        // Skip if unchanged under the current policy
-        if same_content && policy_current {
+        // Skip if unchanged under the current policy. A parse that ran out of
+        // time says nothing about the file: on a less busy machine it passes.
+        let timed_out = || -> Result<bool> {
+            let last = store.file_extraction(&rel_str)?;
+            Ok(last.is_some_and(|e| e.outcome == ExtractionOutcome::ParseTimeout.as_str()))
+        };
+        if same_content && policy_current && !timed_out()? {
             result.files_unchanged += 1;
             continue;
         }

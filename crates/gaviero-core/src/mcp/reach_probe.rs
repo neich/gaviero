@@ -358,6 +358,7 @@ fn probe_request(
         exposed_tools: None,
         write_gate: None,
         claims: None,
+        mcp: None,
     }
 }
 

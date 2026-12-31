@@ -98,7 +98,14 @@ impl ApiClient for DeepseekClient {
         // request goes out, and the model decides the table.
         let pricing = cfg.price_for(&request.model);
         tokio::spawn(async move {
-            if let Err(e) = drive_sse_stream(resp, &tx, &pricing).await {
+            let driven = tokio::select! {
+                biased;
+                // Nobody reads the reply any more. Dropping `resp` closes the
+                // connection, so the server can stop generating.
+                _ = tx.closed() => return,
+                r = drive_sse_stream(resp, &tx, &pricing) => r,
+            };
+            if let Err(e) = driven {
                 let _ = tx.send(Ok(ApiEvent::Error(format!("{e:#}")))).await;
                 let _ = tx.send(Ok(ApiEvent::Done(StopReason::Error))).await;
             }
@@ -139,21 +146,134 @@ impl ApiClient for DeepseekClient {
             }
         }
     }
+
+    /// `GET /health` on a llama-server: 503 while it loads its model. A
+    /// server started on demand may take the connection long before it
+    /// answers, so no answer in time counts as loading too. A refused
+    /// connection, or a server without `/health`, does not: the request itself
+    /// then says what is wrong.
+    async fn is_loading(&self) -> bool {
+        let Ok(cfg) = self.cfg.as_ref() else {
+            return false;
+        };
+        if cfg.dialect != ApiDialect::LlamaCpp {
+            return false;
+        }
+        let url = root_url(&cfg.base_url, "health");
+        let mut req = self.http.get(&url).timeout(PROBE_TIMEOUT);
+        if !cfg.api_key.expose().is_empty() {
+            req = req.bearer_auth(cfg.api_key.expose());
+        }
+        match req.send().await {
+            Ok(resp) => resp.status().as_u16() == 503,
+            Err(e) => e.is_timeout(),
+        }
+    }
 }
 
-/// How long [`DeepseekClient::probe_server`] waits for `/props`.
+impl DeepseekClient {
+    /// The model ids of `GET /v1/models`, in the server's order.
+    /// [`ApiFailure::Loading`] while a server started on demand does not
+    /// answer yet, as in [`ApiClient::is_loading`].
+    pub(crate) async fn list_models(&self) -> Result<Vec<String>> {
+        let cfg = self.cfg.as_ref().map_err(|e| anyhow!(e.clone()))?;
+        let url = format!("{}/models", cfg.base_url);
+        let mut req = self.http.get(&url).timeout(PROBE_TIMEOUT);
+        if !cfg.api_key.expose().is_empty() {
+            req = req.bearer_auth(cfg.api_key.expose());
+        }
+        let answer = async {
+            let resp = req.send().await?;
+            Ok::<_, reqwest::Error>((resp.status(), resp.text().await?))
+        };
+        let (status, body) = match answer.await {
+            Ok(answer) => answer,
+            Err(e) if e.is_timeout() => return Err(anyhow::Error::new(ApiFailure::Loading)),
+            Err(e) => return Err(anyhow!("{url} cannot be reached ({e})")),
+        };
+        if status.as_u16() == 503 {
+            return Err(anyhow::Error::new(ApiFailure::Loading));
+        }
+        anyhow::ensure!(status.is_success(), "{url} answered HTTP {status}");
+        let body: Value =
+            serde_json::from_str(&body).map_err(|_| anyhow!("{url} did not answer with JSON"))?;
+        let models = body.get("data").and_then(|data| data.as_array());
+        let ids = models.into_iter().flatten().filter_map(|model| model.get("id")?.as_str());
+        Ok(ids.map(str::to_string).collect())
+    }
+}
+
+/// Failures of a request that the loop can do something about. Every other
+/// one ends the turn with the server's own text.
+#[derive(Debug)]
+pub(crate) enum ApiFailure {
+    /// The server is still loading its model.
+    Loading,
+    /// The request does not fit into the model's context window.
+    ContextExceeded {
+        /// How many tokens the server counted, when it says so.
+        prompt_tokens: Option<usize>,
+        /// What the user is told when shortening does not help.
+        detail: String,
+    },
+}
+
+impl std::fmt::Display for ApiFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Loading => f.write_str("the server is still loading its model"),
+            Self::ContextExceeded { detail, .. } => f.write_str(detail),
+        }
+    }
+}
+
+impl std::error::Error for ApiFailure {}
+
+impl ApiFailure {
+    /// The failure a refused request stands for, `None` for all the others.
+    fn from_refusal(dialect: ApiDialect, status: u16, body: &str, detail: &str) -> Option<Self> {
+        match status {
+            503 if dialect == ApiDialect::LlamaCpp
+                && (body.contains("\"unavailable_error\"") || body.contains("Loading model")) =>
+            {
+                Some(Self::Loading)
+            }
+            400 if body.contains("exceed_context_size_error")
+                || body.contains("maximum context length") =>
+            {
+                let prompt_tokens = serde_json::from_str::<Value>(body)
+                    .ok()
+                    .and_then(|v| v.pointer("/error/n_prompt_tokens")?.as_u64())
+                    .map(|n| n as usize);
+                Some(Self::ContextExceeded {
+                    prompt_tokens,
+                    detail: detail.to_string(),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// How long the client waits for `/props`, `/health` and `/v1/models`.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// `/props` lives at the server root, beside the OpenAI-compatible `/v1`.
 fn props_url(base_url: &str) -> String {
+    root_url(base_url, "props")
+}
+
+/// `/props` and `/health` live at the server root, beside the
+/// OpenAI-compatible `/v1`.
+fn root_url(base_url: &str, endpoint: &str) -> String {
     let base = base_url.trim_end_matches('/');
     let root = base.strip_suffix("/v1").unwrap_or(base);
-    format!("{root}/props")
+    format!("{root}/{endpoint}")
 }
 
 const MAX_API_RETRIES: u32 = 4;
 
-/// POST with exponential backoff + jitter on 429 / 5xx (Unit 15).
+/// POST with exponential backoff + jitter on 429 / 5xx (Unit 15). A failure
+/// the loop handles itself comes back at once as an [`ApiFailure`].
 async fn post_with_retry(
     http: &reqwest::Client,
     url: &str,
@@ -182,8 +302,14 @@ async fn post_with_retry(
 
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
+        let detail = format!("{server} returned {status}: {text}");
+        if let Some(failure) =
+            ApiFailure::from_refusal(cfg.dialect, status.as_u16(), &text, &detail)
+        {
+            return Err(anyhow::Error::new(failure));
+        }
         if !is_retryable_status(status.as_u16()) || attempt >= MAX_API_RETRIES {
-            anyhow::bail!("{server} returned {}: {}", status, text);
+            anyhow::bail!(detail);
         }
 
         let delay = retry_delay(attempt);
@@ -253,19 +379,24 @@ impl ToolCallAccumulator {
 
     /// Drain the accumulated calls, parsing each arguments string into JSON via
     /// [`parse_tool_arguments`]. Empty arguments parse to `{}`; a genuine parse
-    /// failure yields an `Err(message)` so the caller can surface it as an
-    /// [`ApiEvent::Error`]. Draining leaves the accumulator empty so a second
-    /// flush is a harmless no-op.
-    fn drain(&mut self) -> Vec<std::result::Result<ToolCall, String>> {
+    /// failure yields an [`ApiEvent::BadToolCall`] with the raw text, which the
+    /// loop answers with an error the model can act on. Draining leaves the
+    /// accumulator empty so a second flush is a harmless no-op.
+    fn drain(&mut self) -> Vec<ApiEvent> {
         std::mem::take(&mut self.calls)
             .into_values()
-            .map(|p| {
-                let args = parse_tool_arguments(&p.name, &p.args)?;
-                Ok(ToolCall {
+            .map(|p| match parse_tool_arguments(&p.name, &p.args) {
+                Ok(args) => ApiEvent::ToolCall(ToolCall {
                     id: p.id,
                     name: p.name,
                     args,
-                })
+                }),
+                Err(error) => ApiEvent::BadToolCall {
+                    id: p.id,
+                    name: p.name,
+                    raw_args: p.args,
+                    error,
+                },
             })
             .collect()
     }
@@ -283,7 +414,8 @@ impl ToolCallAccumulator {
 /// place; the decoded string is byte-identical to what the model meant.
 ///
 /// Returns `Err(message)` only when the arguments are unparseable even after
-/// that repair, so real model mistakes still surface as [`ApiEvent::Error`].
+/// that repair, so real model mistakes still reach the model, as the result of
+/// an [`ApiEvent::BadToolCall`].
 fn parse_tool_arguments(name: &str, raw: &str) -> std::result::Result<Value, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -351,11 +483,7 @@ fn escape_control_chars_in_strings(raw: &str) -> String {
 }
 
 async fn flush_tool_calls(acc: &mut ToolCallAccumulator, tx: &mpsc::Sender<Result<ApiEvent>>) {
-    for result in acc.drain() {
-        let event = match result {
-            Ok(call) => ApiEvent::ToolCall(call),
-            Err(msg) => ApiEvent::Error(msg),
-        };
+    for event in acc.drain() {
         let _ = tx.send(Ok(event)).await;
     }
 }
@@ -992,7 +1120,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn malformed_tool_arguments_emit_error() {
+    async fn malformed_tool_arguments_are_reported_as_a_bad_call() {
         let body = [
             r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"Read","arguments":"{not json"}}]},"finish_reason":null}]}"#,
             "",
@@ -1004,10 +1132,19 @@ mod tests {
 
         let events = run_sse(body).await;
         assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, ApiEvent::Error(m) if m.contains("malformed arguments"))),
-            "expected a malformed-arguments error, got {events:?}"
+            events.iter().any(|e| matches!(
+                e,
+                ApiEvent::BadToolCall { id, name, raw_args, error }
+                    if id == "c"
+                        && name == "Read"
+                        && raw_args == "{not json"
+                        && error.contains("malformed arguments")
+            )),
+            "expected a bad tool call, got {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, ApiEvent::Error(_))),
+            "a bad call must not fail the turn: {events:?}"
         );
     }
 
@@ -1115,6 +1252,144 @@ mod tests {
             }
         }
         assert!(saw_text);
+    }
+
+    /// The error of one request to a server that always answers `status` with
+    /// `body`, and how many requests it got.
+    async fn refusal(cfg_for: fn(&str) -> ApiClientConfig, status: u16, body: &str) -> (anyhow::Error, usize) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(body))
+            .mount(&server)
+            .await;
+        let client = DeepseekClient::new(Ok(cfg_for(&server.uri())));
+        let request = ApiRequest {
+            model: "x".into(),
+            messages: vec![json!({ "role": "user", "content": "hi" })],
+            tools: vec![],
+            max_tokens: None,
+            reasoning_effort: None,
+        };
+        let failure = match client.complete(request).await {
+            Ok(_) => panic!("the server refuses every request"),
+            Err(e) => e,
+        };
+        (failure, server.received_requests().await.unwrap().len())
+    }
+
+    /// A model that is loading is not retried four times and given up on: the
+    /// loop is told and waits as long as it takes.
+    #[tokio::test]
+    async fn a_loading_model_is_reported_at_once() {
+        for body in [
+            r#"{"error":{"code":503,"message":"Loading model","type":"unavailable_error"}}"#,
+            r#"{"error":{"code":503,"type":"unavailable_error"}}"#,
+        ] {
+            let (failure, requests) = refusal(llamacpp_cfg, 503, body).await;
+            assert!(
+                matches!(failure.downcast_ref(), Some(ApiFailure::Loading)),
+                "{failure:#}"
+            );
+            assert_eq!(requests, 1);
+        }
+    }
+
+    /// Any other 503 keeps its retries, and so does DeepSeek's whatever it says.
+    #[tokio::test]
+    async fn another_503_is_still_retried() {
+        let server = MockServer::start().await;
+        for (route, body) in [("/v1", "proxy: no backend"), ("/ds", "Loading model")] {
+            Mock::given(method("POST"))
+                .and(path(format!("{route}/chat/completions")))
+                .respond_with(ResponseTemplate::new(503).set_body_string(body))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path(format!("{route}/chat/completions")))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_string("data: [DONE]\n"),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let request = ApiRequest {
+            model: "x".into(),
+            messages: vec![json!({ "role": "user", "content": "hi" })],
+            tools: vec![],
+            max_tokens: None,
+            reasoning_effort: None,
+        };
+        let llama = DeepseekClient::new(Ok(llamacpp_cfg(&format!("{}/v1", server.uri()))));
+        let deepseek = DeepseekClient::new(Ok(cfg(&format!("{}/ds", server.uri()))));
+        let (a, b) = tokio::join!(llama.complete(request.clone()), deepseek.complete(request));
+        assert!(a.is_ok() && b.is_ok(), "{:?} {:?}", a.err(), b.err());
+    }
+
+    /// Both servers' way of saying "too long", with the text the user got
+    /// before; llama-server also says how many tokens it counted.
+    #[tokio::test]
+    async fn a_prompt_that_is_too_long_is_recognised() {
+        let (failure, requests) = refusal(
+            llamacpp_cfg,
+            400,
+            r#"{"error":{"code":400,"message":"the request exceeds the available context size","type":"exceed_context_size_error","n_prompt_tokens":140000,"n_ctx":131072}}"#,
+        )
+        .await;
+        assert_eq!(requests, 1);
+        match failure.downcast_ref() {
+            Some(ApiFailure::ContextExceeded { prompt_tokens, detail }) => {
+                assert_eq!(*prompt_tokens, Some(140_000));
+                assert!(detail.contains("400") && detail.contains("exceeds"), "{detail}");
+                assert_eq!(&failure.to_string(), detail);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let (failure, _) = refusal(
+            cfg,
+            400,
+            r#"{"error":{"message":"This model's maximum context length is 1048576 tokens."}}"#,
+        )
+        .await;
+        assert!(
+            matches!(
+                failure.downcast_ref(),
+                Some(ApiFailure::ContextExceeded { prompt_tokens: None, .. })
+            ),
+            "{failure:#}"
+        );
+
+        // Another 400 stays what it was.
+        let (failure, _) = refusal(llamacpp_cfg, 400, "bad reasoning_effort").await;
+        assert!(failure.downcast_ref::<ApiFailure>().is_none());
+        assert!(failure.to_string().contains("bad reasoning_effort"), "{failure:#}");
+    }
+
+    #[tokio::test]
+    async fn is_loading_reads_health_beside_v1() {
+        for (status, loading) in [(200, false), (503, true), (404, false)] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/health"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let client = DeepseekClient::new(Ok(llamacpp_cfg(&format!("{}/v1", server.uri()))));
+            assert_eq!(client.is_loading().await, loading, "HTTP {status}");
+        }
+        // Nobody listens: the request itself says so.
+        let client = DeepseekClient::new(Ok(llamacpp_cfg("http://127.0.0.1:9/v1")));
+        assert!(!client.is_loading().await);
+        // DeepSeek has no such endpoint and is not asked.
+        let deepseek = MockServer::start().await;
+        let client = DeepseekClient::new(Ok(cfg(&deepseek.uri())));
+        assert!(!client.is_loading().await);
+        assert!(deepseek.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

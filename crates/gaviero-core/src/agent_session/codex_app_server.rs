@@ -397,6 +397,8 @@ pub struct CodexAppServerSession {
     inner: Option<AppServerInner>,
     handle: Option<ContinuityHandle>,
     review: ReviewContext,
+    /// `AgentOptions::claims`: the turn's writer, which traces the process.
+    claims: Option<crate::write_claims::ClaimHandle>,
 }
 
 fn codex_app_server_args(workspace_root: &Path, additional_roots: &[PathBuf]) -> Vec<String> {
@@ -495,6 +497,7 @@ impl CodexAppServerSession {
             inner: None,
             handle,
             review,
+            claims: args.options.claims,
         }
     }
 
@@ -515,6 +518,9 @@ impl CodexAppServerSession {
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
 
+        if let Some(c) = &self.claims {
+            c.writer.trace_command(&mut cmd);
+        }
         let mut child = cmd.spawn().map_err(|e| {
             anyhow::anyhow!(
                 "spawning codex app-server: {e}\n\
@@ -1337,10 +1343,8 @@ fn unwrap_windows_shell_cargo_command(tokens: Vec<String>) -> Result<Vec<String>
     let Some(executable) = tokens.first() else {
         return Ok(tokens);
     };
-    let executable = Path::new(trim_matching_quotes(executable))
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
+    // A Windows path, whatever system reads it.
+    let executable = trim_matching_quotes(executable).rsplit(['/', '\\']).next().unwrap_or_default();
     if !matches!(
         executable.to_ascii_lowercase().as_str(),
         "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe"
@@ -2725,9 +2729,10 @@ url = "https://example/mcp/"
             serde_json::json!({ "host": "example.com", "protocol": "https" });
         assert!(parse_cargo_verification_request(&network, &review).is_err());
 
+        let outside = if cfg!(windows) { "C:\\outside" } else { "/outside" };
         let mut extra = command_request(serde_json::json!("cargo test"), dir.path());
         extra["params"]["additionalPermissions"] =
-            serde_json::json!({ "writableRoots": ["C:\\outside"] });
+            serde_json::json!({ "writableRoots": [outside] });
         assert!(parse_cargo_verification_request(&extra, &review).is_err());
     }
 

@@ -5,9 +5,9 @@
 //! The host brackets a turn with [`TurnCapture::begin`] / [`TurnCapture::end`]:
 //!
 //! 1. `begin` refreshes the **baseline** — every file in the capture scope
-//!    with its size, mtime and SHA-256, plus a stored copy of its content
-//!    (≤ [`MAX_BLOB_BYTES`]). Only files whose (size, mtime) moved since the
-//!    last scan are re-read, so a warm `begin` is a stat walk.
+//!    with its size, times and SHA-256, plus a stored copy of its content
+//!    (≤ [`MAX_BLOB_BYTES`]). Only files whose size, mtime or ctime moved since
+//!    the last scan are re-read, so a warm `begin` is a stat walk.
 //! 2. The agent edits the real tree freely during the turn.
 //! 3. `end` walks again and diffs against the turn's starting baseline,
 //!    storing the post-turn content of every changed file. The result is a
@@ -32,32 +32,47 @@
 //! Lock discipline: the inner `Mutex` guards small in-memory state only; every
 //! walk, hash and file write happens outside it.
 
+pub mod authors;
+mod chain;
 pub mod changeset;
+mod host;
 pub mod ledger;
 pub mod manifest;
+mod only_copy;
 pub mod revert;
 pub mod store;
+mod versions;
 pub mod walk;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
+pub use chain::OUTSIDE;
 pub use changeset::{
-    BlobRef, ChangeKind, FileChange, FileDecision, LeftOut, PendingReview, ResolvedDecision,
-    ReviewedTurn, TurnChangeSet, TurnOutcome,
+    AuthorStep, BlobRef, ChangeKind, FileChange, FileDecision, LeftOut, PendingReview,
+    ResolvedDecision, ReviewedTurn, TurnChangeSet, TurnOutcome,
 };
 
-use crate::write_claims::{Before, ClaimJournal, ClaimWriter, FileWrite, Verdict};
+use crate::write_claims::{
+    Before, ClaimJournal, ClaimWriter, FileWrite, JournalSnapshot, TraceState, Verdict, WriterInfo,
+};
 pub use ledger::HostWriteLedger;
-pub use revert::{RevertOutcome, file_hunks, file_texts, has_drifted, revert_file, revert_hunks};
+pub use revert::{
+    RevertOutcome, file_hunks, file_texts, has_drifted, labelled_rows, revert_file, revert_hunks,
+    undo_own_lines,
+};
 pub use walk::CaptureScope;
 
+use chain::{Chains, First, Traced};
+use ledger::path_key;
 use manifest::{Entry, Manifest, under_any};
+use only_copy::{Origin, Origins, Rest, Rests};
 use store::{BlobStore, atomic_write, hash_file};
-use walk::Observed;
+use walk::{Observed, Places};
 
 /// Largest file whose content is stored (and therefore revertible).
 pub const MAX_BLOB_BYTES: u64 = 8 * 1024 * 1024;
@@ -71,6 +86,12 @@ pub const RETAINED_TURNS: usize = 5;
 const RACY_WINDOW_NS: i64 = 2_000_000_000;
 /// Names listed in a note about many files.
 const NOTE_GROUPS: usize = 5;
+/// The user waits for the review. Working out whose a change is ([`chain`])
+/// can take very long when folders were renamed again and again.
+const ATTRIBUTION_TIME: Duration = Duration::from_secs(10);
+/// What the review says when that was not enough.
+const TOO_LONG: &str = "it took too long to work out from the write trace who changed what, so \
+    this review goes by what the agents reported and can list changes of others";
 
 pub(crate) fn now_ns() -> i64 {
     std::time::SystemTime::now()
@@ -90,6 +111,8 @@ pub struct TurnCapture {
     /// The host's write-claim writer (`editor`): host writes are published
     /// so other processes' turns can leave them out too.
     host_writer: OnceLock<Arc<ClaimWriter>>,
+    /// How long to work on whose the changes of a turn are.
+    attribution_time: Duration,
 }
 
 type IoJob = Box<dyn FnOnce() + Send>;
@@ -115,6 +138,8 @@ pub struct TurnHandle {
     conv_id: Option<String>,
     scope: CaptureScope,
     pre: Manifest,
+    /// Where the files of `pre` really are.
+    places: Places,
     /// What an ignore rule kept out of `pre`.
     hidden: walk::Hidden,
     started_ns: i64,
@@ -203,6 +228,7 @@ impl TurnCapture {
             state: Mutex::new(State::default()),
             io: OnceLock::new(),
             host_writer: OnceLock::new(),
+            attribution_time: ATTRIBUTION_TIME,
         })
     }
 
@@ -220,9 +246,23 @@ impl TurnCapture {
         let _ = self.host_writer.set(writer);
     }
 
+    /// The host is about to write or remove `path`: keep what is in it now
+    /// ([`ClaimWriter::record_before`]). [`Self::record_host_write`] follows.
+    pub fn host_write_begins(&self, path: &Path) {
+        if path.symlink_metadata().is_err() {
+            self.ledger.record_gone(&crate::write_claims::real_path(path));
+        }
+        if let Some(w) = self.host_writer.get() {
+            w.record_before(path);
+        }
+    }
+
     /// Record a host write (`None` = the host removed the file): in the
     /// in-process ledger, and as a claim of the host writer when one is set.
     pub fn record_host_write(&self, path: &Path, content: Option<&[u8]>) {
+        // Still a link: then the write went to the file that it leads to.
+        let written = path.is_symlink().then(|| std::fs::canonicalize(path).ok()).flatten();
+        let path = written.as_deref().unwrap_or(path);
         self.ledger.record(path, content);
         if let Some(w) = self.host_writer.get() {
             w.record(&FileWrite::unknown(path));
@@ -267,6 +307,7 @@ impl TurnCapture {
                     e.rel = o.rel.clone();
                     // A chmod leaves the mtime alone: always take the fresh stat's.
                     e.mode = o.mode;
+                    (e.changed_ns, e.id) = (o.changed_ns, o.id);
                     e
                 }
                 // A store that cannot be written fails the whole turn bracket,
@@ -319,6 +360,7 @@ impl TurnCapture {
         Ok(TurnHandle {
             turn_id: turn_id.to_string(),
             conv_id: conv_id.map(str::to_string),
+            places: Places::new(&scope),
             scope,
             pre: next,
             hidden,
@@ -336,6 +378,7 @@ impl TurnCapture {
             conv_id,
             scope,
             pre,
+            places: places_before,
             hidden,
             started_ns,
             mut warnings,
@@ -391,6 +434,8 @@ impl TurnCapture {
                         stored: false,
                         racy: o.mtime_ns >= scan_ns - RACY_WINDOW_NS,
                         mode: o.mode,
+                        changed_ns: o.changed_ns,
+                        id: o.id,
                     }
                 }
             };
@@ -400,6 +445,8 @@ impl TurnCapture {
             }
             match before {
                 Some(b) if b.sha256.is_some() && b.sha256 == after.sha256 => {}
+                // Past the cap, and nothing says that it holds something else.
+                Some(b) if after.sha256.is_none() && (b.size, b.mtime_ns) == (o.size, o.mtime_ns) => {}
                 Some(b) => files.push(change(path, ChangeKind::Modified, Some(b), Some(&after))),
                 None if hidden.contains(path) => {
                     if changed_at_ns(path).is_some_and(|at| at < started_ns - RACY_WINDOW_NS) {
@@ -430,21 +477,133 @@ impl TurnCapture {
             }
         }
 
-        files.retain(|c| !self.ledger.attributes(&c.path, c.after_hash(), started_ns));
-        let mut left_out = Vec::new();
-        if let Some(a) = &attribution {
-            files = attribute_files(a, files, started_ns, scan_ns, &mut left_out, &mut warnings);
+        let places = Places::new(&scope);
+        for c in &mut files {
+            c.binary =
+                self.is_binary_side(c.before.as_ref()) || self.is_binary_side(c.after.as_ref());
+            // A folder that the walk enters can have become a link: its files
+            // are gone, and what has their names now are other ones.
+            let was = c.before.as_ref().map(|_| places_before.real(&c.path));
+            c.place = was.filter(|was| c.after.is_none() || *was != places.real(&c.path));
         }
+        let mut left_out = Vec::new();
+        let real = |c: &FileChange| c.place.clone().unwrap_or_else(|| places.real(&c.path));
+        let by_the_host =
+            |c: &FileChange| self.ledger.left(&real(c), c.hash_in_place(), started_ns);
+        // The same without traces to tell what the agent had to do with it. The
+        // second part: files that an agent had taken away before the host used
+        // their names again.
+        let old = only_copy::old_files(&files);
+        let old_texts = only_copy::texts(&files);
+        let without_the_hosts = |files: Vec<FileChange>| -> (Vec<FileChange>, HashSet<PathBuf>) {
+            let hash = |places: &Places, of: &Manifest, name: &Path| {
+                places.listed(name).find_map(|path| of.entries.get(&path)?.sha256.clone())
+            };
+            let after: HashMap<PathBuf, Option<String>> =
+                files.iter().map(|c| (real(c), c.hash_in_place().map(str::to_string))).collect();
+            let before = |name: &Path| hash(&places_before, &pre, name);
+            let now = |name: &Path| match after.get(name) {
+                Some(after) => after.clone(),
+                // Its name can be one that the walk leaves out.
+                None => hash(&places, &scoped, name).or_else(|| host::hash_at(name)),
+            };
+            let taken_away = |c: &FileChange| {
+                !self.ledger.has_its_file(&real(c), started_ns, before, now)
+            };
+            let taken: HashSet<PathBuf> =
+                files.iter().filter(|c| taken_away(c)).map(|c| c.path.clone()).collect();
+            let explained = |c: &FileChange| self.ledger.explains(&real(c), started_ns, before, now);
+            (files.into_iter().filter(|c| !explained(c)).collect(), taken)
+        };
+        let origins = Origins::new(&pre, &places_before, &scope, started_ns, &observed);
+        let mut from_traces: Option<Moves> = None;
+        if let Some(a) = &attribution {
+            let snap = a.journal.snapshot(started_ns);
+            let own = a.writer.info();
+            let window = Window { snap: &snap, own, places: &places, started_ns, scan_ns };
+            // Asked after the traces are read: a gap in them is known by now.
+            let trace = a.writer.trace_state();
+            let traced = match trace {
+                TraceState::Complete => {
+                    let now = |key: &str| {
+                        let mut names = places.listed(Path::new(key));
+                        let listed = names.find_map(|path| scoped.entries.get(&path));
+                        held(listed.map(|entry| &entry.sha256))
+                    };
+                    let first = |key: &str| match origins.of_file(Path::new(key))? {
+                        Origin::Listed(path) => {
+                            Some(First::Listed(path_key(&places_before.real(&path))))
+                        }
+                        Origin::Elsewhere(_) => Some(First::Unlisted),
+                    };
+                    let until = Instant::now() + self.attribution_time;
+                    let known = Known { store: &self.store, now: &now, first: &first, until };
+                    let traced = window.attribute_traced(known, files, by_the_host, &mut left_out);
+                    traced.inspect_err(|_| warnings.push(TOO_LONG.into()))
+                }
+                _ => Err(files),
+            };
+            files = match traced {
+                Ok((files, moves)) => {
+                    from_traces = Some(moves);
+                    files
+                }
+                Err(files) => {
+                    let (files, taken) = without_the_hosts(files);
+                    window.attribute_claimed(files, &taken, &trace, &mut left_out, &mut warnings)
+                }
+            };
+        } else {
+            files = without_the_hosts(files).0;
+        }
+        let reviewed: HashSet<PathBuf> = files.iter().map(|c| c.path.clone()).collect();
+        let others = scoped.entries.iter().filter(|(path, _)| !reviewed.contains(*path));
+        let there: HashSet<&str> = others.filter_map(|(_, e)| e.sha256.as_deref()).collect();
+        let is_traced = from_traces.is_some();
+        let Moves { came_from, rests } = from_traces.unwrap_or_default();
+        // A copy.
+        let same_text = |c: &FileChange| {
+            if !c.shared_with.is_empty() {
+                return None;
+            }
+            let names = old_texts.get(c.after_hash()?)?;
+            // With a trace it is known that somebody else took away the others.
+            let any = names.first().filter(|_| !is_traced);
+            names.iter().find(|name| reviewed.contains(*name)).or(any).cloned()
+        };
+        let came_from = |c: &FileChange| {
+            let (key, says_itself) = came_from.get(&c.path).cloned().unzip();
+            let mut traced = key.map(|key| origins.of_key(&key));
+            let file = origins.of_file(&c.path).filter(|_| c.place.is_none());
+            if matches!(traced, Some(Origin::Listed(_))) {
+                if !matches!(file, Some(Origin::Elsewhere(_))) {
+                    return traced;
+                }
+                // No trace tells which file took the place of another one in a
+                // folder that the review does not list.
+                traced = None;
+            }
+            if matches!(file, Some(Origin::Listed(_))) {
+                return file;
+            }
+            if c.after_hash().is_some_and(|text| there.contains(text)) {
+                return None;
+            }
+            // A trace can know the name of the place, and not always whether the
+            // file was there before the turn.
+            let unlisted = match file {
+                Some(place) => traced.or(Some(place)),
+                None => traced.filter(|_| says_itself != Some(true) || !origins.is_new(&c.path)),
+            };
+            same_text(c).map(Origin::Listed).or(unlisted)
+        };
+        only_copy::mark(&self.store, &mut files, &old, &rests, came_from);
         let no_copy: Vec<String> = files
             .iter()
             .filter(|c| hidden.contains(&c.path))
             .map(|c| c.rel.clone())
             .collect();
         warnings.extend(un_ignored_notes(&untouched, &no_copy));
-        for c in &mut files {
-            c.binary =
-                self.is_binary_side(c.before.as_ref()) || self.is_binary_side(c.after.as_ref());
-        }
         files.sort_by(|a, b| a.path.cmp(&b.path));
 
         let keys: HashSet<String> = files.iter().map(|c| c.key()).collect();
@@ -527,7 +686,7 @@ impl TurnCapture {
                 kept.push(c);
                 continue;
             }
-            match revert_file(self, &c, true) {
+            match revert::restore_whole(self, &c, true) {
                 Ok(RevertOutcome::Reverted | RevertOutcome::AlreadyAtBefore) => {
                     set.warnings.push(format!(
                         "{}: sensitive path changed by the agent — reverted",
@@ -554,13 +713,18 @@ impl TurnCapture {
         set.files = kept;
     }
 
+    /// The file still holds what `e` says. The size and the mtime alone do not
+    /// tell that: another file with the same ones can have got its name, and a
+    /// program can set an mtime.
     fn reusable(&self, e: &Entry, o: &Observed) -> bool {
+        let is_untouched = e.changed_ns.is_none() || e.changed_ns == o.changed_ns;
         e.size == o.size
             && e.mtime_ns == o.mtime_ns
             && !e.racy
             && match (&e.sha256, e.stored) {
-                (Some(h), true) => self.store.contains(h),
-                _ => true,
+                (Some(h), true) => is_untouched && self.store.contains(h),
+                (Some(_), false) => is_untouched,
+                (None, _) => true,
             }
     }
 
@@ -580,6 +744,8 @@ impl TurnCapture {
                 stored: false,
                 racy,
                 mode: o.mode,
+                changed_ns: o.changed_ns,
+                id: o.id,
             }));
         }
         if o.size <= MAX_BLOB_BYTES {
@@ -599,6 +765,8 @@ impl TurnCapture {
                 stored: true,
                 racy,
                 mode: o.mode,
+                changed_ns: o.changed_ns,
+                id: o.id,
             }))
         } else {
             let Ok(hash) = hash_file(&o.path) else {
@@ -613,6 +781,8 @@ impl TurnCapture {
                 stored: false,
                 racy,
                 mode: o.mode,
+                changed_ns: o.changed_ns,
+                id: o.id,
             }))
         }
     }
@@ -921,13 +1091,15 @@ fn outcome_of(r: Result<RevertOutcome>, hunks: Option<usize>) -> ResolvedDecisio
             ResolvedDecision::Failed("file changed after the turn; revert not confirmed".into())
         }
         Ok(RevertOutcome::NotRevertible(why)) => ResolvedDecision::Failed(why),
+        Ok(RevertOutcome::Entangled(e)) => ResolvedDecision::Failed(e.to_string()),
         Err(e) => ResolvedDecision::Failed(format!("{e:#}")),
     }
 }
 
 fn pin_set(keep: &mut HashSet<String>, set: &TurnChangeSet) {
     for c in &set.files {
-        for side in [&c.before, &c.after].into_iter().flatten() {
+        let steps = c.steps.iter().map(|s| &s.after);
+        for side in [&c.before, &c.after].into_iter().chain(steps).flatten() {
             if let Some(h) = &side.sha256 {
                 keep.insert(h.clone());
             }
@@ -935,55 +1107,233 @@ fn pin_set(keep: &mut HashSet<String>, set: &TurnChangeSet) {
     }
 }
 
-/// Apply write-claim attribution to a turn's changes: drop what another
-/// writer provably made (into `left_out`), overlap-mark what both claimed,
-/// tag unclaimed changes made while other agent writers ran.
-fn attribute_files(
-    a: &ClaimAttribution,
-    files: Vec<FileChange>,
+/// What the journal holds about the time a turn ran.
+struct Window<'a> {
+    snap: &'a JournalSnapshot,
+    own: &'a WriterInfo,
+    places: &'a Places,
     started_ns: i64,
     scan_ns: i64,
-    left_out: &mut Vec<LeftOut>,
-    warnings: &mut Vec<String>,
-) -> Vec<FileChange> {
-    let snap = a.journal.snapshot(started_ns);
-    let mut kept = Vec::with_capacity(files.len());
-    for mut c in files {
-        match snap.classify(a.writer.id(), started_ns, scan_ns, &c.path, c.after_hash()) {
-            Verdict::Foreign(writer) => {
-                left_out.push(LeftOut {
-                    rel: c.rel.clone(),
-                    root: c.root.clone(),
-                    writer,
-                });
-                continue;
-            }
-            Verdict::Shared(labels) => {
-                for l in labels {
-                    if !c.overlap_with.contains(&l) {
-                        c.overlap_with.push(l);
-                    }
+}
+
+/// What the capture knows of the files, by the key that each has now.
+struct Known<'a> {
+    store: &'a BlobStore,
+    /// What a file that the capture lists holds.
+    now: &'a dyn Fn(&str) -> Before,
+    /// Which file of the baseline it is.
+    first: &'a dyn Fn(&str) -> Option<First>,
+    /// When to give up.
+    until: Instant,
+}
+
+/// What traces say of the files of a review ([`only_copy::mark`]).
+#[derive(Default)]
+struct Moves {
+    /// See [`Chains::came_from`].
+    came_from: HashMap<PathBuf, (String, bool)>,
+    rests: Rests,
+}
+
+/// What a file holds of which this is the hash, as far as that is known.
+fn held(hash: Option<&Option<String>>) -> Before {
+    match hash {
+        Some(Some(hash)) => Before::Hash(hash.clone()),
+        Some(None) => Before::Unknown,
+        None => Before::Absent,
+    }
+}
+
+/// What the files of a review held at some time.
+struct Told {
+    hashes: HashSet<String>,
+    /// The keys of those whose versions are not all known. The review says so.
+    unclear: HashSet<String>,
+}
+
+impl Told {
+    fn new<'c>(
+        files: impl Iterator<Item = (&'c FileChange, &'c Option<Traced>)>,
+        key: impl Fn(&FileChange) -> String,
+    ) -> Self {
+        let mut told = Self { hashes: HashSet::new(), unclear: HashSet::new() };
+        for (c, traced) in files {
+            let mut versions = vec![&c.before, &c.after];
+            if let Some(Traced::Shared { steps, .. }) = traced {
+                versions.extend(steps.iter().map(|step| &step.after));
+                if steps.is_empty() {
+                    told.unclear.insert(key(c));
                 }
             }
-            Verdict::Unclaimed(labels) if !labels.is_empty() => c.maybe_from = labels,
-            Verdict::Own | Verdict::Unclaimed(_) => {}
+            told.hashes.extend(versions.into_iter().filter_map(|v| v.as_ref()?.sha256.clone()));
         }
-        kept.push(c);
+        told
     }
-    let shared: Vec<&FileChange> = kept.iter().filter(|c| !c.maybe_from.is_empty()).collect();
-    if !shared.is_empty() {
-        let labels: std::collections::BTreeSet<&str> = shared
-            .iter()
-            .flat_map(|c| c.maybe_from.iter().map(String::as_str))
-            .collect();
-        let n = shared.len();
-        let s = if n == 1 { "" } else { "s" };
-        warnings.push(format!(
-            "{n} file{s} marked ⚠shared changed while {} also ran — they may not come from this agent",
-            labels.into_iter().collect::<Vec<_>>().join(", ")
-        ));
+
+    /// Whether the review tells of the text `hash` of the file `key`.
+    fn knows(&self, key: &str, hash: &str) -> bool {
+        self.hashes.contains(hash) || self.unclear.contains(key)
     }
-    kept
+}
+
+impl Window<'_> {
+    /// How claims and traces name the file of `change`: by where it was. A link
+    /// that has taken the place of its folder since then leads elsewhere.
+    fn key(&self, change: &FileChange) -> String {
+        match &change.place {
+            Some(place) => path_key(place),
+            None => path_key(&self.places.real(&change.path)),
+        }
+    }
+
+    /// For a turn whose trace is complete: leave out every file its agent has
+    /// no part in, and note who else changed the others. `by_the_host`: what
+    /// the editor or a review wrote last; it goes without a note, but only
+    /// when the agent was not in the file. `Err`: that takes too long; the files
+    /// as they were.
+    fn attribute_traced(
+        &self,
+        known: Known,
+        files: Vec<FileChange>,
+        by_the_host: impl Fn(&FileChange) -> bool,
+        left_out: &mut Vec<LeftOut>,
+    ) -> Result<(Vec<FileChange>, Moves), Vec<FileChange>> {
+        let Known { store, now, first, until } = known;
+        let chains = Chains::new(self.snap, store, self.own, self.started_ns, self.scan_ns, now);
+        let chains = chains.until(until);
+        let before = |c: &FileChange| held(c.before.as_ref().map(|b| &b.sha256));
+        let names = chains.names(files.iter().map(|c| (self.key(c), before(c))));
+        let chains = chains.with_hidden_moves(&names, first);
+        let mut kept = Vec::with_capacity(files.len());
+        let is_other_file = |c: &FileChange| c.place.is_some() && c.after.is_some();
+        let gone_from_there = |c: &FileChange| FileChange { after: None, ..c.clone() };
+        // `None`: the user's, which goes without a note.
+        let mut decided: Vec<Option<Traced>> = Vec::with_capacity(files.len());
+        for c in &files {
+            if chains.is_late() {
+                return Err(files);
+            }
+            let key = self.key(c);
+            decided.push(match by_the_host(c) && !chains.touched_by_own(&key, c) {
+                true => None,
+                false if is_other_file(c) => Some(chains.decide(&key, &gone_from_there(c))),
+                false => Some(chains.decide(&key, c)),
+            });
+        }
+        let not_in = |traced: &Option<Traced>| matches!(traced, None | Some(Traced::Foreign(_)));
+        let told = Told::new(files.iter().zip(&decided).filter(|(_, t)| !not_in(t)), |c| self.key(c));
+        for (c, traced) in files.iter().zip(&mut decided).filter(|(_, t)| not_in(t)) {
+            if chains.is_late() {
+                break;
+            }
+            let is_told = |key: &str, hash: &str| told.knows(key, hash);
+            let replaced = match is_other_file(c) {
+                true => chains.replaced(&self.key(c), &gone_from_there(c), is_told),
+                false => chains.replaced(&self.key(c), c, is_told),
+            };
+            if replaced.is_some() {
+                *traced = replaced;
+            }
+        }
+        let came_from = |(c, traced): (&FileChange, &Option<Traced>)| {
+            let is_asked = c.after.is_some() && !not_in(traced) && !chains.is_late();
+            is_asked.then(|| chains.came_from(&self.key(c)))?
+        };
+        let firsts: Vec<Option<(String, bool)>> =
+            files.iter().zip(&decided).map(came_from).collect();
+        if chains.gave_up() {
+            return Err(files);
+        }
+
+        let mut moves = Moves::default();
+        for ((mut c, traced), first) in files.into_iter().zip(decided).zip(firsts) {
+            let other_file = is_other_file(&c);
+            match traced {
+                None => continue,
+                Some(Traced::Own) => {}
+                Some(Traced::Foreign(writer)) => {
+                    left_out.push(LeftOut { rel: c.rel, root: c.root, writer });
+                    continue;
+                }
+                Some(Traced::Shared { with, steps }) => {
+                    c.overlap_with.extend(with.iter().cloned());
+                    c.shared_with = with;
+                    c.steps = if other_file { Vec::new() } else { steps };
+                    let weave = chain::weave(store, c.before.as_ref(), &c.steps);
+                    let weave = weave.filter(|_| !c.steps.is_empty());
+                    let rest = weave.and_then(|weave| {
+                        let text = weave.without_own().ok()?;
+                        Some(Rest { text, takes_old: weave.brought_old() > 0 })
+                    });
+                    moves.rests.insert(c.path.clone(), rest);
+                }
+            }
+            if let Some(first) = first {
+                moves.came_from.insert(c.path.clone(), first);
+            }
+            kept.push(c);
+        }
+        Ok((kept, moves))
+    }
+
+    /// Without a complete trace: drop what another writer provably made (into
+    /// `left_out`), overlap-mark what both claimed, tag unclaimed changes made
+    /// while other agent writers ran. What an agent has `taken` away before
+    /// somebody else used the name again stays in.
+    fn attribute_claimed(
+        &self,
+        files: Vec<FileChange>,
+        taken: &HashSet<PathBuf>,
+        trace: &TraceState,
+        left_out: &mut Vec<LeftOut>,
+        warnings: &mut Vec<String>,
+    ) -> Vec<FileChange> {
+        let mut kept = Vec::with_capacity(files.len());
+        for mut c in files {
+            let verdict = self.snap.classify_key(
+                &self.own.id,
+                self.started_ns,
+                self.scan_ns,
+                &self.key(&c),
+                c.hash_in_place(),
+            );
+            match verdict {
+                Verdict::Foreign(writer) if taken.contains(&c.path) => c.overlap_with.push(writer),
+                Verdict::Foreign(writer) => {
+                    left_out.push(LeftOut { rel: c.rel, root: c.root, writer });
+                    continue;
+                }
+                Verdict::Shared(labels) => {
+                    for l in labels {
+                        if !c.overlap_with.contains(&l) {
+                            c.overlap_with.push(l);
+                        }
+                    }
+                }
+                Verdict::Unclaimed(labels) if !labels.is_empty() => c.maybe_from = labels,
+                Verdict::Own | Verdict::Unclaimed(_) => {}
+            }
+            kept.push(c);
+        }
+        let shared: Vec<&FileChange> = kept.iter().filter(|c| !c.maybe_from.is_empty()).collect();
+        if !shared.is_empty() {
+            let labels: std::collections::BTreeSet<&str> = shared
+                .iter()
+                .flat_map(|c| c.maybe_from.iter().map(String::as_str))
+                .collect();
+            let n = shared.len();
+            let s = if n == 1 { "" } else { "s" };
+            let mut warning = format!(
+                "{n} file{s} marked ⚠shared changed while {} also ran — they may not come from this agent",
+                labels.into_iter().collect::<Vec<_>>().join(", ")
+            );
+            if let TraceState::Incomplete(why) = trace {
+                warning.push_str(&format!(" (its writes were not all traced: {why})"));
+            }
+            warnings.push(warning);
+        }
+        kept
+    }
 }
 
 fn change(
@@ -1014,6 +1364,10 @@ fn change(
         binary: false,
         overlap_with: Vec::new(),
         maybe_from: Vec::new(),
+        shared_with: Vec::new(),
+        steps: Vec::new(),
+        place: None,
+        only_copy_of: None,
     }
 }
 
@@ -1037,23 +1391,9 @@ fn still_there(entry: &Entry, path: &Path) -> Option<Observed> {
     in_place.then_some(observed)
 }
 
-/// When the file or its metadata last changed. On Unix this is the ctime,
-/// which, unlike the mtime, no program can set back.
+/// [`walk::changed_ns`] of the file `path`.
 fn changed_at_ns(path: &Path) -> Option<i64> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        meta.ctime()
-            .checked_mul(1_000_000_000)?
-            .checked_add(meta.ctime_nsec())
-    }
-    #[cfg(not(unix))]
-    {
-        let latest = meta.modified().ok()?.max(meta.created().ok()?);
-        let since = latest.duration_since(std::time::UNIX_EPOCH).ok()?;
-        i64::try_from(since.as_nanos()).ok()
-    }
+    walk::changed_ns(&std::fs::symlink_metadata(path).ok()?)
 }
 
 /// One line per group of files that an ignore rule hid when the turn started.

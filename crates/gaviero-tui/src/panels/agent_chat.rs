@@ -103,6 +103,10 @@ pub struct ChatMessage {
     /// click on the marker, or browse mode's →. View state only: not saved,
     /// so every marker starts closed after a restart.
     pub open_markers: BTreeSet<usize>,
+    /// The turn this prompt started, `None` for every other message and for
+    /// prompts saved before it was kept. Finds the turn's tool calls in the
+    /// chat's transcript ([`AgentChatState::context_turn_ids_at`]).
+    pub turn_id: Option<String>,
 }
 
 fn chat_render_trace_enabled() -> bool {
@@ -659,6 +663,13 @@ pub struct Conversation {
     /// Next `ChatMessage.seq` to assign — monotonic for the life of the
     /// conversation, never reset by `/compact` or `/reset` (§2.6).
     pub next_message_seq: u64,
+    /// The newest line of [`AgentChatState::add_note_at`], or the record of a
+    /// turn's background tasks. A system message that ends the turn does not
+    /// replace it.
+    kept_seq: Option<u64>,
+    /// The user message that opened the turn. A command sent while the reply
+    /// is written opens none.
+    turn_seq: u64,
     pub title: String,
     pub messages: Vec<ChatMessage>,
     /// Per-conversation model override (None = use global default).
@@ -804,6 +815,8 @@ impl Conversation {
             id,
             conv_revision: 1,
             next_message_seq: 1,
+            kept_seq: None,
+            turn_seq: 0,
             title,
             messages: Vec::new(),
             model_override: None,
@@ -884,7 +897,19 @@ impl Conversation {
             timestamp,
             kept: false,
             open_markers: BTreeSet::new(),
+            turn_id: None,
         });
+    }
+
+    /// The reply being written. Notes and commands that came meanwhile stand
+    /// below it: a second bubble would repeat its text once the reply is
+    /// finished.
+    fn open_reply(&mut self) -> Option<&mut ChatMessage> {
+        let turn_seq = self.turn_seq;
+        self.messages
+            .iter_mut()
+            .rfind(|m| m.role == ChatRole::Assistant)
+            .filter(|m| m.seq > turn_seq)
     }
 
     /// Bump the per-entity freshness token after a summary-visible change
@@ -1032,6 +1057,7 @@ impl Conversation {
             format!("{header}\n{}", lines.join("\n")),
             Vec::new(),
         );
+        self.kept_seq = self.messages.last().map(|m| m.seq);
     }
 }
 
@@ -1324,6 +1350,8 @@ impl AgentChatState {
             id: gaviero_core::session_state::new_conversation_id(),
             conv_revision: 1,
             next_message_seq: 1,
+            kept_seq: None,
+            turn_seq: 0,
             title: "New Chat".to_string(),
             messages: Vec::new(),
             model_override: None,
@@ -1445,8 +1473,9 @@ impl AgentChatState {
             if !options.iter().any(|opt| opt == &ollama_example) {
                 options.push(ollama_example);
             }
-            // A single-model llama-server ignores the id, so one entry reaches
-            // whatever it serves; a router/llama-swap takes `llamacpp:<alias>`.
+            // Until the server has said what it offers
+            // ([`Self::set_llamacpp_models`]): a single-model llama-server
+            // ignores the id, so this one reaches whatever it serves.
             let llamacpp_example = "llamacpp:default".to_string();
             if !options.iter().any(|opt| opt == &llamacpp_example) {
                 options.push(llamacpp_example);
@@ -1454,6 +1483,26 @@ impl AgentChatState {
             self.cli_model_options = Some(options);
         }
         self.cli_model_options.as_deref().unwrap_or(&[])
+    }
+
+    /// Put `specs`, the models of the user's llama.cpp server, in the place of
+    /// the `llamacpp:` entries known so far, also in a `/model` list that is
+    /// open. An empty list changes nothing.
+    pub(crate) fn set_llamacpp_models(&mut self, specs: Vec<String>) {
+        if specs.is_empty() {
+            return;
+        }
+        let mut options = self.model_options().to_vec();
+        options.retain(|spec| !spec.starts_with("llamacpp:"));
+        options.extend(specs);
+        self.update_model_autocomplete_matches(&options);
+        self.cli_model_options = Some(options);
+    }
+
+    /// The list [`Self::model_options`] gives, without asking any provider.
+    #[cfg(test)]
+    pub(crate) fn preset_model_options(&mut self, specs: &[&str]) {
+        self.cli_model_options = Some(specs.iter().map(|spec| spec.to_string()).collect());
     }
 
     /// Active conversation accessor guarded by the state invariant:
@@ -2415,6 +2464,7 @@ impl AgentChatState {
                         timestamp: gaviero_core::session_state::now_unix(),
                         kept: false,
                         open_markers: BTreeSet::new(),
+                        turn_id: None,
                     });
                     conv.messages.extend(kept);
 
@@ -3316,6 +3366,14 @@ impl AgentChatState {
         }
     }
 
+    /// A system message that stays, whatever the turn says after it.
+    pub fn add_note_at(&mut self, idx: usize, content: &str) {
+        self.add_system_message_at(idx, content);
+        if let Some(conv) = self.conversations.get_mut(idx) {
+            conv.kept_seq = conv.messages.last().map(|m| m.seq);
+        }
+    }
+
     // ── Active conversation helpers ─────────────────────────────
 
     fn messages(&self) -> &Vec<ChatMessage> {
@@ -3603,11 +3661,7 @@ impl AgentChatState {
     /// core (§2.2). Indexed because a remote prompt can target a
     /// conversation that is not the active tab.
     pub fn context_messages_at(&self, idx: usize) -> Vec<(&str, &str)> {
-        let conv = &self.conversations[idx];
-        conv.messages
-            .iter()
-            .filter(|m| m.seq >= conv.replay_from_seq)
-            .filter(|m| m.role == ChatRole::User || m.role == ChatRole::Assistant)
+        self.replayed_messages(idx)
             .map(|m| {
                 let role = match m.role {
                     ChatRole::User => "user",
@@ -3617,6 +3671,24 @@ impl AgentChatState {
                 (role, m.content.as_str())
             })
             .collect()
+    }
+
+    /// Where in [`Self::context_messages_at`] each prompt with a known turn
+    /// is, and that turn's id.
+    pub fn context_turn_ids_at(&self, idx: usize) -> Vec<(usize, String)> {
+        self.replayed_messages(idx)
+            .enumerate()
+            .filter_map(|(i, m)| Some((i, m.turn_id.clone()?)))
+            .collect()
+    }
+
+    /// What was said since the last reset.
+    fn replayed_messages(&self, idx: usize) -> impl Iterator<Item = &ChatMessage> {
+        let conv = &self.conversations[idx];
+        conv.messages
+            .iter()
+            .filter(|m| m.seq >= conv.replay_from_seq)
+            .filter(|m| m.role == ChatRole::User || m.role == ChatRole::Assistant)
     }
 
     // ── Input editing ──────────────────────────────────────────
@@ -4473,6 +4545,15 @@ impl AgentChatState {
         prompt_input::accept_autocomplete(&mut self.text_input, &mut self.autocomplete);
     }
 
+    /// Open the `/model` list again when the text so far names a provider and
+    /// no model of it (`/model claude:`); the caller fills it.
+    pub(crate) fn reopen_for_models(&mut self) {
+        let text = &self.text_input.text;
+        if text.starts_with("/model ") && text.ends_with(':') {
+            self.update_autocomplete();
+        }
+    }
+
     /// Move autocomplete selection up.
     pub fn autocomplete_up(&mut self) {
         self.autocomplete.select_previous();
@@ -4577,6 +4658,9 @@ impl AgentChatState {
             };
             conv.bump_revision();
         }
+        if !conv.is_streaming {
+            conv.turn_seq = conv.next_message_seq;
+        }
         conv.push_message(ChatRole::User, text.to_string(), Vec::new());
         if idx == self.active_conv {
             self.scroll_to_bottom();
@@ -4617,10 +4701,8 @@ impl AgentChatState {
         self.conversations[idx].streaming_status = "Writing...".to_string();
         let clean = crate::widgets::render_utils::strip_ansi(text);
         let conv = &mut self.conversations[idx];
-        if let Some(last) = conv.messages.last_mut()
-            && last.role == ChatRole::Assistant
-        {
-            last.content.push_str(&clean);
+        if let Some(reply) = conv.open_reply() {
+            reply.content.push_str(&clean);
             if idx == self.active_conv {
                 self.auto_scroll_during_stream();
             }
@@ -4641,11 +4723,9 @@ impl AgentChatState {
         // Inline tool call markers into the message content so they appear
         // in chronological order alongside text (not grouped at the end).
         let marker = format!("\n[{}]", tool_name);
-        if let Some(last) = conv.messages.last_mut()
-            && last.role == ChatRole::Assistant
-        {
-            last.content.push_str(&marker);
-            last.tool_calls.push(tool_name.to_string());
+        if let Some(reply) = conv.open_reply() {
+            reply.content.push_str(&marker);
+            reply.tool_calls.push(tool_name.to_string());
             return;
         }
         conv.push_message(ChatRole::Assistant, marker, vec![tool_name.to_string()]);
@@ -4730,10 +4810,8 @@ impl AgentChatState {
             .unwrap_or_else(|| path.to_string_lossy().to_string());
         let summary = format!("\n[wrote {} +{} -{}]", rel, additions, deletions);
         let conv = &mut self.conversations[idx];
-        if let Some(last) = conv.messages.last_mut()
-            && last.role == ChatRole::Assistant
-        {
-            last.content.push_str(&summary);
+        if let Some(reply) = conv.open_reply() {
+            reply.content.push_str(&summary);
             if idx == self.active_conv {
                 self.auto_scroll_during_stream();
             }
@@ -4746,10 +4824,10 @@ impl AgentChatState {
         }
     }
 
-    pub fn finalize_message_to(&mut self, conv_id: &str, role: &str, content: &str) {
-        let Some(idx) = self.find_conv_idx(conv_id) else {
-            return;
-        };
+    /// Returns the `seq` of the message that now holds `content`; `None` when
+    /// there is nothing to say.
+    pub fn finalize_message_to(&mut self, conv_id: &str, role: &str, content: &str) -> Option<u64> {
+        let idx = self.find_conv_idx(conv_id)?;
         let chat_role = match role {
             "user" => ChatRole::User,
             "assistant" => ChatRole::Assistant,
@@ -4757,74 +4835,51 @@ impl AgentChatState {
         };
 
         let clean = crate::widgets::render_utils::strip_ansi(content);
-        let msgs = &mut self.conversations[idx].messages;
-
-        // Assistant finalize must rewrite the last Assistant bubble even when
-        // a System message was appended after streaming (disk-drift warnings,
-        // etc.). Otherwise the streamed text — including a visible
+        let conv = &mut self.conversations[idx];
+        let next_seq = conv.next_message_seq;
+        let kept_seq = conv.kept_seq;
+        // Assistant finalize must rewrite this turn's Assistant bubble even
+        // when a System message was appended after streaming (disk-drift
+        // warnings, etc.). Otherwise the streamed text — including a visible
         // `<turn_annotations>` sidecar — stays on screen above a new bubble.
-        // Always apply `clean` (even when empty) so an annotations-only reply
-        // cannot leave the streamed sidecar behind.
-        if chat_role == ChatRole::Assistant {
-            if let Some(msg) = msgs
-                .iter_mut()
-                .rev()
-                .find(|m| m.role == ChatRole::Assistant)
-            {
-                if clean.is_empty() {
+        let open = match chat_role {
+            ChatRole::Assistant => conv.open_reply(),
+            _ => conv
+                .messages
+                .last_mut()
+                .filter(|last| last.role == chat_role && Some(last.seq) != kept_seq)
+                .filter(|_| !clean.is_empty()),
+        };
+        let done = match open {
+            Some(msg) => {
+                msg.content = match clean.is_empty() {
+                    false => clean,
                     // Keep streamed tool markers / subagent text when the
                     // model produced no prose (background-Task-only turns).
                     // Still strip a trailing annotations sidecar so that
                     // case does not leave JSON on screen.
-                    let stripped = gaviero_core::memory::parse_and_strip(&msg.content).stripped;
-                    if stripped.trim().is_empty() {
-                        msg.content = clean;
-                    } else {
-                        msg.content = stripped;
+                    true => {
+                        let stripped = gaviero_core::memory::parse_and_strip(&msg.content).stripped;
+                        if stripped.trim().is_empty() { clean } else { stripped }
                     }
-                } else {
-                    msg.content = clean;
-                }
-            } else if !clean.is_empty() {
-                self.conversations[idx].push_message(chat_role, clean, Vec::new());
+                };
+                Some(msg.seq)
             }
-            self.conversations[idx].is_streaming = false;
-            self.conversations[idx].streaming_status.clear();
-            self.conversations[idx].streaming_started_at = None;
-            self.conversations[idx].close_background_agents();
-            if idx == self.active_conv {
-                self.scroll_to_bottom();
+            None if clean.is_empty() => None,
+            None => {
+                conv.push_message(chat_role, clean, Vec::new());
+                Some(next_seq)
             }
-            return;
-        }
+        };
 
-        if let Some(last) = msgs.last_mut()
-            && last.role == chat_role
-        {
-            if !clean.is_empty() {
-                last.content = clean.clone();
-            }
-            self.conversations[idx].is_streaming = false;
-            self.conversations[idx].streaming_status.clear();
-            self.conversations[idx].streaming_started_at = None;
-            self.conversations[idx].close_background_agents();
-            if idx == self.active_conv {
-                self.scroll_to_bottom();
-            }
-            return;
-        }
-
-        if !clean.is_empty() {
-            self.conversations[idx].push_message(chat_role, clean, Vec::new());
-        }
-
-        self.conversations[idx].is_streaming = false;
-        self.conversations[idx].streaming_status.clear();
-        self.conversations[idx].streaming_started_at = None;
-        self.conversations[idx].close_background_agents();
+        conv.is_streaming = false;
+        conv.streaming_status.clear();
+        conv.streaming_started_at = None;
+        conv.close_background_agents();
         if idx == self.active_conv {
             self.scroll_to_bottom();
         }
+        done
     }
 
     /// Replace `<file>` blocks in the last assistant message with short summaries.
@@ -4832,12 +4887,10 @@ impl AgentChatState {
         let Some(idx) = self.find_conv_idx(conv_id) else {
             return;
         };
-        let msgs = &mut self.conversations[idx].messages;
-        if let Some(last) = msgs.last_mut()
-            && last.role == ChatRole::Assistant
-            && last.content.contains("<file path=\"")
+        if let Some(reply) = self.conversations[idx].open_reply()
+            && reply.content.contains("<file path=\"")
         {
-            last.content = collapse_file_blocks(&last.content);
+            reply.content = collapse_file_blocks(&reply.content);
         }
     }
 
@@ -4871,6 +4924,7 @@ impl AgentChatState {
                         timestamp: m.timestamp,
                         kept: m.kept,
                         open_markers: BTreeSet::new(),
+                        turn_id: m.turn_id,
                     })
                     .collect();
                 // V9 §11 M4: restore the planner ledger and legacy
@@ -4918,6 +4972,8 @@ impl AgentChatState {
                     id: stored.id,
                     conv_revision: 1,
                     next_message_seq,
+                    kept_seq: None,
+                    turn_seq: 0,
                     title: stored.title,
                     messages,
                     model_override: stored.model_override,
@@ -5101,6 +5157,7 @@ impl AgentChatState {
                         tool_calls: m.tool_calls.clone(),
                         timestamp: m.timestamp,
                         kept: m.kept,
+                        turn_id: m.turn_id.clone(),
                     })
                     .collect(),
                 created: 0,
@@ -6837,6 +6894,65 @@ mod tests {
             msgs[1].timestamp, 1_757_000_042,
             "each message keeps its own stamp, not the conversation's"
         );
+    }
+
+    #[test]
+    fn the_turn_of_a_prompt_is_saved_and_old_files_load_without() {
+        let scratch = JournalScratch::new();
+        let mut state = AgentChatState::new();
+        let conv_id = state.conversations[0].id.clone();
+        state.add_user_message("read it");
+        state.conversations[0].messages[0].turn_id = Some("turn-1".to_string());
+        push_assistant(&mut state, "done", Vec::new());
+        state.save_conversations(&scratch.key);
+
+        let load = || {
+            let mut reloaded = AgentChatState::new();
+            reloaded.load_conversations(&scratch.key);
+            let idx = reloaded.find_conv_idx(&conv_id).expect("conversation loads");
+            assert_eq!(reloaded.conversations[idx].messages.len(), 2);
+            reloaded.context_turn_ids_at(idx)
+        };
+        assert_eq!(load(), [(0, "turn-1".to_string())]);
+
+        // As gaviero wrote it before turns were kept.
+        let file = gaviero_core::session_state::state_dir_for(&scratch.key)
+            .unwrap()
+            .join(format!("conversations/{conv_id}.json"));
+        let mut old: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        for message in old["messages"].as_array_mut().unwrap() {
+            message.as_object_mut().unwrap().remove("turn_id");
+        }
+        std::fs::write(&file, old.to_string()).unwrap();
+        assert!(load().is_empty());
+    }
+
+    #[test]
+    fn turn_ids_point_at_the_replayed_prompts() {
+        let mut state = AgentChatState::new();
+        let ask = |state: &mut AgentChatState, text: &str, turn: Option<&str>| {
+            state.add_user_message(text);
+            state.conversations[0].messages.last_mut().unwrap().turn_id = turn.map(String::from);
+            push_assistant(state, &format!("answer to {text}"), Vec::new());
+        };
+        ask(&mut state, "before the reset", Some("t0"));
+        state.text_input.text = "/reset".to_string();
+        assert!(state.process_slash_command());
+        assert!(state.context_turn_ids_at(0).is_empty(), "a reset leaves no turn");
+
+        ask(&mut state, "one", Some("t1"));
+        state.add_system_message("a notice");
+        ask(&mut state, "without a turn", None);
+        ask(&mut state, "two", Some("t2"));
+
+        let ids = state.context_turn_ids_at(0);
+        assert_eq!(ids.len(), 2);
+        let context = state.context_messages_at(0);
+        for ((index, id), (turn, text)) in ids.iter().zip([("t1", "one"), ("t2", "two")]) {
+            assert_eq!(id, turn);
+            assert_eq!(context[*index], ("user", text));
+        }
     }
 
     #[test]

@@ -100,6 +100,7 @@ async fn records_each_write_with_the_content_before_it() {
         "python3 -c \"import os; os.rename('a.txt', 'b.txt')\"",
         "mv d e",
         "echo out > out.txt; { echo more > /dev/stdout; } >> out.txt",
+        "mkfifo pipe",
     ];
     for step in steps {
         if traced(&t, &fx.root, step).await.is_none() {
@@ -119,10 +120,63 @@ async fn records_each_write_with_the_content_before_it() {
     assert_eq!(of("sed.txt"), [hash("x\n")], "replaced by a rename: {got:?}");
     assert_eq!(of("gone.txt"), [hash("g\n")]);
     assert_eq!(of("b.txt"), [Before::Absent]);
+    assert_eq!(of("pipe"), [Before::Absent]);
     assert_eq!(of("out.txt").first(), Some(&Before::Absent));
     assert_eq!(of("out.txt").last(), Some(&hash("out\n")), "/dev/stdout is the file: {got:?}");
     let folders: Vec<&str> = got.iter().filter(|t| t.2).map(|t| t.0.as_str()).collect();
     assert_eq!(folders, ["d", "e"], "both names of the renamed folder");
+    let key = |name: &str| claim_key(&fx.root.join(name));
+    let moves: Vec<(String, String)> = lines(&fx.config)
+        .into_iter()
+        .filter_map(|l| match l {
+            TraceLine::Touch { key, from: Some(from), .. } => Some((from, key)),
+            _ => None,
+        })
+        .filter(|(_, to)| *to != key("sed.txt"))
+        .collect();
+    assert_eq!(moves, [(key("a.txt"), key("b.txt")), (key("d"), key("e"))]);
+
+    // Renames that a folder in the way makes fail are tried all the time. No
+    // folder can be moved into itself, onto one it is in, or change places
+    // with either.
+    let onto_folders = [
+        "mv sed.txt e",
+        "mkdir n && mv n e",
+        "mkdir full && mv -T e full",
+        "mkdir full/n/m && ! mv full full/n/x && ! mv -T full/n/m full",
+        "python3 -c \"import ctypes as c; r = c.CDLL(None).renameat2; \
+         assert r(-100, b'full', -100, b'full/n', 2) == -1; \
+         assert r(-100, b'full/n', -100, b'full', 2) == -1\"",
+    ];
+    let commands = steps.len() + onto_folders.len();
+    for step in onto_folders {
+        if traced(&t, &fx.root, step).await.is_none() {
+            return;
+        }
+    }
+    assert!(fx.root.join("full/n").is_dir());
+    let folders = touches(&fx).into_iter().filter(|t| t.2).skip(folders.len());
+    let folders: Vec<String> = folders.map(|t| t.0).collect();
+    assert_eq!(folders, ["n", "e/n", "e", "full"]);
+    let new = &lines(&fx.config);
+    let new: Vec<(&str, &Before, bool)> = new
+        .iter()
+        .filter_map(|l| match l {
+            TraceLine::Touch { key: k, before, dir, from: Some(_), .. } => {
+                Some((k.strip_prefix(&key(""))?.trim_start_matches('/'), before, *dir))
+            }
+            _ => None,
+        })
+        .skip(3)
+        .collect();
+    assert_eq!(
+        new,
+        [
+            ("e/sed.txt", &Before::Absent, false),
+            ("e/n", &Before::Absent, true),
+            ("full", &Before::Absent, true),
+        ]
+    );
 
     for text in ["one\n", "one\ntwo\n", grown, "x\n", "g\n"] {
         let object = fx.config.objects_dir.join(hash_bytes(text.as_bytes()));
@@ -130,7 +184,7 @@ async fn records_each_write_with_the_content_before_it() {
     }
     assert_eq!(
         t.status().unwrap(),
-        TraceStatus { attached: steps.len() as u32, failed: 0, lost: None }
+        TraceStatus { attached: commands as u32, failed: 0, lost: None }
     );
 }
 
@@ -189,6 +243,43 @@ async fn an_ignored_folder_is_noted_once_and_never_read() {
             format!("touch {}", key("target/y")),
         ]
     );
+}
+
+/// Who only takes a file out of there has done nothing in it.
+#[tokio::test]
+async fn a_file_that_goes_in_or_out_of_an_ignored_folder_is_noted_by_both_names() {
+    let fx = fx();
+    std::fs::write(fx.root.join(".gitignore"), "target/\n").unwrap();
+    std::fs::create_dir_all(fx.root.join("target")).unwrap();
+    for name in ["x", "y", "z"] {
+        std::fs::write(fx.root.join("target").join(name), name).unwrap();
+    }
+    std::fs::write(fx.root.join("a"), "a").unwrap();
+    let t = WriteTracer::start_in_thread(&fx.config).unwrap();
+    let steps = "mv target/x x; mv a target/a; mv target/y target/w; mv target/z z";
+    if traced(&t, &fx.root, steps).await.is_none() {
+        return;
+    }
+    let key = |rel: &str| claim_key(&fx.root.join(rel));
+    let noted = || -> Vec<(String, Option<String>, Option<Before>)> {
+        let line = |line| match line {
+            TraceLine::Touch { key, from, before, .. } => Some((key, from, Some(before))),
+            TraceLine::Ignored { key, .. } => Some((key, None, None)),
+            TraceLine::End => None,
+        };
+        lines(&fx.config).into_iter().filter_map(line).collect()
+    };
+    let told = [
+        ("x", Some("target/x"), Some(Before::Absent)),
+        ("a", None, Some(hash("a"))),
+        ("target/a", Some("a"), Some(Before::Absent)),
+        ("target", None, None),
+        ("z", Some("target/z"), Some(Before::Absent)),
+    ];
+    assert_eq!(noted(), told.map(|(rel, from, before)| (key(rel), from.map(key), before)));
+    // What it replaces there would be in no other place.
+    let _ = traced(&t, &fx.root, "mv x target/w").await;
+    assert_eq!(noted().last(), Some(&(key("target/w"), Some(key("x")), Some(hash("y")))));
 }
 
 #[tokio::test]
@@ -274,6 +365,63 @@ async fn a_traced_command_inside_a_traced_command_still_runs() {
     assert_eq!((status.attached, status.failed), (0, 1));
     assert_eq!(lines(&inner_config), []);
     assert_eq!(touches(&fx), [("inner.txt".to_string(), Before::Absent, false)]);
+}
+
+/// Files opened through a ring would not be reported, and every Node program
+/// asks for a ring when it starts.
+#[tokio::test]
+async fn io_uring_is_refused_and_the_trace_stays_whole() {
+    let fx = fx();
+    let t = WriteTracer::start_in_thread(&fx.config).unwrap();
+    let setup = libc::SYS_io_uring_setup;
+    let ring = format!(
+        "python3 -c \"import ctypes; c = ctypes.CDLL(None, use_errno=True); \
+         p = ctypes.create_string_buffer(120); print(c.syscall({setup}, 8, p), ctypes.get_errno())\""
+    );
+    let Some(out) = traced(&t, &fx.root, &ring).await else {
+        return;
+    };
+    let refused = format!("-1 {}\n", libc::ENOSYS);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), refused);
+
+    let node = "node -e \"require('fs').promises.writeFile('n.txt', 'x')\"";
+    if command(&fx.root, "node --version").output().await.is_ok_and(|o| o.status.success()) {
+        traced(&t, &fx.root, node).await.unwrap();
+        assert_eq!(touches(&fx), [("n.txt".to_string(), Before::Absent, false)]);
+    } else {
+        println!("no node here");
+    }
+    assert_eq!(t.status().unwrap().lost, None);
+}
+
+/// The signal for a child that ended can reach the thread that waits for a
+/// helper. The wait goes on, and is over in time all the same.
+#[test]
+fn a_signal_does_not_end_a_wait() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::{net::UnixDatagram, thread::JoinHandleExt as _};
+
+    extern "C" fn nothing(_: libc::c_int) {}
+    // SAFETY: the handler does nothing, and nothing else here uses `SIGURG`.
+    unsafe { libc::signal(libc::SIGURG, nothing as *const () as libc::sighandler_t) };
+    let wait_disturbed = |ms: i32, answered: bool| {
+        let (ours, theirs) = UnixDatagram::pair().unwrap();
+        let ours = OwnedFd::from(ours);
+        let waiter = std::thread::spawn(move || filter::readable(&ours, ms));
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(10));
+            // SAFETY: the thread is not joined yet, so its handle is valid.
+            unsafe { libc::pthread_kill(waiter.as_pthread_t(), libc::SIGURG) };
+        }
+        if answered {
+            theirs.send(b"R").ok(); // fails when the wait is over already
+        }
+        waiter.join().unwrap()
+    };
+    assert!(wait_disturbed(60_000, true));
+    let began = Instant::now();
+    assert!(!wait_disturbed(100, false));
+    assert!(began.elapsed() < Duration::from_secs(30));
 }
 
 /// A sandbox with the workspace at its usual path is traced like any other

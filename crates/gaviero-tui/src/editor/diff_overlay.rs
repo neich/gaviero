@@ -80,8 +80,12 @@ impl DiffReviewState {
         self.invalidate_cache();
     }
 
-    /// Reject the hunk at `index` (local mutation, no lock).
+    /// Reject the hunk at `index` (local mutation, no lock). An empty file has
+    /// none: then the proposal as a whole.
     pub fn reject_hunk(&mut self, index: usize) {
+        if self.proposal.structural_hunks.is_empty() {
+            return self.reject_all();
+        }
         if let Some(hunk) = self.proposal.structural_hunks.get_mut(index) {
             hunk.status = HunkStatus::Rejected;
         }
@@ -103,7 +107,7 @@ impl DiffReviewState {
         for hunk in &mut self.proposal.structural_hunks {
             hunk.status = HunkStatus::Rejected;
         }
-        update_proposal_status(&mut self.proposal);
+        self.proposal.status = gaviero_core::types::ProposalStatus::Rejected;
         self.invalidate_cache();
     }
 }

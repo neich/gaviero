@@ -78,6 +78,18 @@ pub trait AcpObserver: Send + Sync {
     /// Called when a text chunk arrives from the streaming response.
     fn on_stream_chunk(&self, text: &str);
 
+    /// The model's reasoning, from the in-process tool agent (`deepseek:`,
+    /// `llamacpp:`). By default it goes to [`Self::on_stream_chunk`], framed by
+    /// `<think>` / `</think>` as hosts show it. An observer that has to keep it
+    /// apart from the answer overrides this.
+    fn on_reasoning(&self, part: ReasoningPart<'_>) {
+        self.on_stream_chunk(match part {
+            ReasoningPart::Start => "<think>\n",
+            ReasoningPart::Text(text) => text,
+            ReasoningPart::End => "\n</think>\n",
+        });
+    }
+
     /// Called when the agent starts executing a tool (enriched summary with details).
     fn on_tool_call_started(&self, tool_name: &str);
 
@@ -189,6 +201,12 @@ pub trait AcpObserver: Send + Sync {
     /// Default no-op.
     fn on_files_written(&self, _writes: &[crate::write_claims::FileWrite]) {}
 
+    /// gaviero itself is about to write or delete this file for the agent: the
+    /// last moment at which its old content can be read. The host keeps it for
+    /// the turn review ([`crate::write_claims::ClaimWriter::record_before`]).
+    /// Default no-op.
+    fn on_file_write_begins(&self, _path: &Path) {}
+
     /// Fired once per in-process tool-agent turn with the accumulated USD
     /// cost (sum of per-round API usage). Drives the chat status-bar cost
     /// indicator for DeepSeek and future API providers.
@@ -224,6 +242,14 @@ pub trait AcpObserver: Send + Sync {
         _post_tokens: Option<u64>,
     ) {
     }
+}
+
+/// A piece of the model's reasoning, handed to [`AcpObserver::on_reasoning`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReasoningPart<'a> {
+    Start,
+    Text(&'a str),
+    End,
 }
 
 /// Raw payload of a finished tool call, handed to
@@ -386,21 +412,27 @@ pub trait SwarmObserver: Send + Sync {
 /// Test doubles shared by the claim-emitter tests.
 #[cfg(test)]
 pub(crate) mod test_support {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
     use super::AcpObserver;
     use crate::write_claims::FileWrite;
 
-    /// Records [`AcpObserver::on_files_written`]; every other callback is a no-op.
+    /// Records [`AcpObserver::on_files_written`] and what a file holds at
+    /// [`AcpObserver::on_file_write_begins`]; every other callback is a no-op.
     #[derive(Default)]
     pub(crate) struct FilesWrittenRecorder {
         writes: Mutex<Vec<FileWrite>>,
+        begun: Mutex<Vec<(PathBuf, Option<String>)>>,
     }
 
     impl FilesWrittenRecorder {
         pub(crate) fn writes(&self) -> Vec<FileWrite> {
             self.writes.lock().unwrap().clone()
+        }
+
+        pub(crate) fn begun(&self) -> Vec<(PathBuf, Option<String>)> {
+            self.begun.lock().unwrap().clone()
         }
     }
 
@@ -412,6 +444,10 @@ pub(crate) mod test_support {
         fn on_proposal_deferred(&self, _: &Path, _: Option<&str>, _: &str) {}
         fn on_files_written(&self, writes: &[FileWrite]) {
             self.writes.lock().unwrap().extend_from_slice(writes);
+        }
+        fn on_file_write_begins(&self, path: &Path) {
+            let now = std::fs::read_to_string(path).ok();
+            self.begun.lock().unwrap().push((path.to_path_buf(), now));
         }
     }
 }

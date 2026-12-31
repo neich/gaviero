@@ -121,6 +121,7 @@ impl TestGenerator {
             false,
             None,
             None, // write claims: test generation is not a swarm agent writer
+            None, // MCP servers: test generation does not pull
         )
         .await
         {

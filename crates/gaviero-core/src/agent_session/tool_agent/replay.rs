@@ -1,27 +1,13 @@
 //! Cross-turn replay for the in-process tool-agent (DeepSeek plan Unit 14).
 //!
 //! Builds the OpenAI-compatible `messages` array from prior turns
-//! (`Turn.replay_history`) plus the current user prompt. Compaction is applied
-//! at the session boundary before messages are assembled (mirrors
-//! [`super::super::ollama::OllamaSession`]).
+//! (`Turn.replay_history`) plus the current user prompt. All of them go in:
+//! [`super::conversation::Conversation`] fits them into the context window.
 
 use serde_json::{Value, json};
 
 use crate::context_planner::ReplayPayload;
-use crate::context_planner::compaction::CompactionPolicy;
 use crate::context_planner::ledger::Role;
-
-use crate::agent_session::Turn;
-use crate::agent_session::replay_compaction::compact_turn_replay;
-
-/// Apply replay compaction to `turn` when any policy threshold is exceeded.
-pub(crate) fn apply_replay_compaction(
-    turn: &mut Turn,
-    policy: &CompactionPolicy,
-    max_context_tokens: Option<usize>,
-) {
-    compact_turn_replay(turn, policy, max_context_tokens, "deepseek");
-}
 
 /// Assemble the initial message array for one API turn.
 ///
@@ -43,26 +29,28 @@ pub(crate) fn build_messages(
 ) -> Vec<Value> {
     let mut messages = vec![json!({ "role": "system", "content": system })];
     if let Some(payload) = replay {
-        for (role, content) in &payload.entries {
-            messages.push(match role {
-                Role::User => json!({ "role": "user", "content": content }),
-                Role::Assistant => json!({
-                    "role": "assistant",
-                    "content": content,
-                    "reasoning_content": "",
-                }),
-                Role::System => json!({ "role": "system", "content": content }),
-            });
-        }
+        messages.extend(payload.entries.iter().map(|(role, text)| replay_message(role, text)));
     }
     messages.push(json!({ "role": "user", "content": user_content.into() }));
     messages
 }
 
+/// One entry of the replay, of which only the text is known.
+pub(crate) fn replay_message(role: &Role, content: &str) -> Value {
+    match role {
+        Role::User => json!({ "role": "user", "content": content }),
+        Role::Assistant => json!({
+            "role": "assistant",
+            "content": content,
+            "reasoning_content": "",
+        }),
+        Role::System => json!({ "role": "system", "content": content }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context_planner::compaction::CompactionPolicy;
 
     #[test]
     fn build_messages_interleaves_replay_before_current_user() {
@@ -92,37 +80,5 @@ mod tests {
         assert_eq!(msgs[2].get("reasoning_content"), Some(&json!("")));
         assert!(msgs[1].get("reasoning_content").is_none());
         assert!(msgs[3].get("reasoning_content").is_none());
-    }
-
-    #[test]
-    fn compaction_drops_oldest_pairs_under_pressure() {
-        let policy = CompactionPolicy {
-            max_context_tokens_fraction: 0.6,
-            max_turn_pairs: 100,
-            max_replay_chars: 1_000_000,
-            keep_turn_pairs: 2,
-        };
-        let big: Vec<(Role, String)> = (0..10)
-            .flat_map(|i| {
-                vec![
-                    (Role::User, "q".repeat(1_000)),
-                    (Role::Assistant, format!("{i} {}", "a".repeat(1_000))),
-                ]
-            })
-            .collect();
-        let mut turn = Turn {
-            user_message: "now".into(),
-            memory_selections: vec![],
-            graph_selections: vec![],
-            file_refs: vec![],
-            skill_selections: vec![],
-            replay_history: Some(ReplayPayload { entries: big }),
-            effort: None,
-            auto_approve: false,
-            metadata: Default::default(),
-        };
-        apply_replay_compaction(&mut turn, &policy, Some(8_192));
-        let kept = turn.replay_history.as_ref().unwrap().entries.len();
-        assert_eq!(kept, 4, "keep_turn_pairs=2 → 4 entries");
     }
 }

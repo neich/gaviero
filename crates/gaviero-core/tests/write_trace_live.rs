@@ -1,8 +1,7 @@
 //! Live checks of write tracing with the installed agent CLIs: two Claude
 //! turns that work in one folder at the same time must be told apart, and a
 //! traced CLI must start like an untraced one. Re-run after every Claude Code
-//! upgrade: a CLI that starts to open files through `io_uring` can no longer
-//! be traced.
+//! upgrade: a traced CLI gets no `io_uring` and must do without it.
 //!
 //! `cargo build -p gaviero-cli && cargo test -p gaviero-core --test write_trace_live -- --ignored --nocapture`
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -18,7 +17,9 @@ use gaviero_core::agent_session::registry::{SessionConstruction, create_session}
 use gaviero_core::context_planner::types::ModelSpec;
 use gaviero_core::context_planner::{PlannerMetadata, RuntimeConfig, build_provider_profile};
 use gaviero_core::observer::{AcpObserver, PermissionDecision, WriteGateObserver};
-use gaviero_core::turn_capture::walk::CaptureScope;
+use gaviero_core::turn_capture::{
+    CaptureScope, RevertOutcome, TurnCapture, TurnChangeSet, TurnHandle, TurnOutcome, revert_file,
+};
 use gaviero_core::types::WriteProposal;
 use gaviero_core::write_claims::{
     ClaimHandle, ClaimJournal, ClaimWriter, FileWrite, TraceState, WriterKind,
@@ -81,11 +82,22 @@ fn scope(ws: &Path) -> CaptureScope {
     }
 }
 
-/// One traced chat turn of `claude:haiku`, as the TUI runs it.
-async fn turn(journal: &ClaimJournal, ws: &Path, id: &str, prompt: &str) -> TraceState {
+/// One traced chat turn of `claude:haiku`, as the TUI runs it. Its capture is
+/// still open: [`end`] closes it.
+async fn turn(
+    cap: &TurnCapture,
+    journal: &ClaimJournal,
+    ws: &Path,
+    id: &str,
+    prompt: &str,
+) -> (TurnHandle, Arc<ClaimWriter>) {
+    let handle = cap.begin(id, Some(id), scope(ws)).unwrap();
+    let label = format!("chat '{id}'");
     let writer = journal
-        .register_for(id, WriterKind::ChatTurn, id, vec![ws.to_path_buf()], Some(id))
+        .register_for(id, WriterKind::ChatTurn, &label, vec![ws.to_path_buf()], Some(id))
         .unwrap();
+    let (roots, entries) = handle.claim_baseline();
+    writer.set_baseline(roots, entries);
     assert!(writer.start_tracing_from(&helper(), &scope(ws)));
     let messages = Arc::new(Mutex::new(Vec::new()));
     let model = "claude:haiku";
@@ -141,10 +153,16 @@ async fn turn(journal: &ClaimJournal, ws: &Path, id: &str, prompt: &str) -> Trac
         .expect("send_turn");
     session.close().await;
     println!("{id}: {:#?}", messages.lock().unwrap());
-    let state = writer.trace_state();
-    println!("{id}: {state:?}");
-    writer.finish();
-    state
+    (handle.attribute(journal.clone(), writer.clone()), writer)
+}
+
+/// What the turn's review would show.
+fn end(cap: &TurnCapture, turn: (TurnHandle, Arc<ClaimWriter>)) -> TurnChangeSet {
+    let (handle, writer) = turn;
+    assert_eq!(writer.trace_state(), TraceState::Complete, "{}", writer.id());
+    let set = cap.end(handle, TurnOutcome::Completed).unwrap().set;
+    println!("{}: {set:#?}", writer.id());
+    set
 }
 
 /// The workspace files a writer's trace names.
@@ -172,9 +190,11 @@ async fn two_claude_turns_are_told_apart() {
     std::fs::create_dir_all(&ws).unwrap();
     let lines: String = (1..=10).map(|i| format!("line {i}\n")).collect();
     std::fs::write(ws.join("shared.txt"), lines).unwrap();
+    let cap = TurnCapture::for_workspace(&ws);
 
-    let (state_a, state_b) = tokio::join!(
+    let (turn_a, turn_b) = tokio::join!(
         turn(
+            &cap,
             &journal,
             &ws,
             "a",
@@ -183,6 +203,7 @@ async fn two_claude_turns_are_told_apart() {
              sleep 3; sed -i 's/line 2/line 2 by A/' shared.txt",
         ),
         turn(
+            &cap,
             &journal,
             &ws,
             "b",
@@ -192,15 +213,34 @@ async fn two_claude_turns_are_told_apart() {
              the file was modified meanwhile, read it again and retry.",
         ),
     );
-    let shared = std::fs::read_to_string(ws.join("shared.txt")).unwrap();
-    println!("shared.txt:\n{shared}");
-    assert!(shared.contains("line 2 by A") && shared.contains("line 9 by B"));
+    let shared = || std::fs::read_to_string(ws.join("shared.txt")).unwrap();
+    println!("shared.txt:\n{}", shared());
+    assert!(shared().contains("line 2 by A") && shared().contains("line 9 by B"));
 
     let (a, b) = (touched(&journal, &ws, "a"), touched(&journal, &ws, "b"));
-    assert_eq!(state_a, TraceState::Complete);
-    assert_eq!(state_b, TraceState::Complete);
     assert!(a.contains("a.txt") && a.contains("shared.txt") && !a.contains("b.txt"), "{a:?}");
     assert!(b.contains("b.txt") && b.contains("shared.txt") && !b.contains("a.txt"), "{b:?}");
+
+    // What each review shows.
+    let (a, b) = (end(&cap, turn_a), end(&cap, turn_b));
+    let file = |set: &TurnChangeSet, rel: &str| set.files.iter().find(|c| c.rel == rel).cloned();
+    for (set, own, others, with) in
+        [(&a, "a.txt", "b.txt", "chat 'b'"), (&b, "b.txt", "a.txt", "chat 'a'")]
+    {
+        assert!(file(set, own).is_some() && file(set, others).is_none());
+        let left_out = set.left_out.iter().find(|l| l.rel == others).expect(others);
+        assert_eq!(left_out.writer, with);
+        let shared = file(set, "shared.txt").expect("shared.txt");
+        assert_eq!(shared.shared_with, [with]);
+        assert!(!shared.steps.is_empty());
+    }
+
+    // A reject in A's review leaves B's line alone.
+    let change = file(&a, "shared.txt").unwrap();
+    assert_eq!(revert_file(&cap, &change, false).unwrap(), RevertOutcome::Reverted);
+    println!("shared.txt after the reject in A's review:\n{}", shared());
+    assert!(shared().contains("line 2\n") && !shared().contains(" by A"));
+    assert!(shared().contains("line 9 by B\n"));
 }
 
 /// No model is called.
@@ -237,6 +277,7 @@ async fn installed_agents_start_under_the_tracer() {
         );
         assert_eq!(traced.status, plain.status, "{cli}");
         assert_eq!(traced.stdout, plain.stdout, "{cli}");
+        assert_eq!(writer.trace_state(), TraceState::Complete, "{cli}");
         checked += 1;
     }
     assert!(checked > 0, "no agent CLI is installed");

@@ -43,6 +43,7 @@ mod instance_status;
 pub(crate) mod key_route;
 mod layout;
 mod left_panel;
+pub(crate) mod llamacpp_models;
 mod nav;
 mod observers;
 pub(crate) mod projection;
@@ -67,6 +68,7 @@ mod turn_review;
 #[path = "pictures/app_tests.rs"]
 mod picture_tests;
 
+pub(crate) use self::turn_review::write_hook_files;
 use self::observers::{TuiAcpObserver, TuiWriteGateObserver};
 use self::state::{
     BatchReviewState, BulkOpState, ChangesEntry, ChangesState, CodexTrustDialog,
@@ -279,6 +281,8 @@ pub struct App {
 
     // Agent chat
     pub chat_state: AgentChatState,
+    /// Whether the llama.cpp server was asked for its models.
+    llamacpp_lookup: llamacpp_models::Lookup,
     /// Remote sidecar state: global revision, per-proposal freshness
     /// tokens, and the outbound frame buffer (Plan A A3/A4).
     pub remote: remote::RemoteState,
@@ -656,6 +660,7 @@ impl App {
                 };
                 cs
             },
+            llamacpp_lookup: Default::default(),
             remote: remote::RemoteState::default(),
             acp_tasks: HashMap::new(),
             memory: None,

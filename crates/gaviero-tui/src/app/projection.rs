@@ -541,6 +541,7 @@ pub fn project_hot_event(app: &App, event: &Event) -> Option<ServerFrame> {
         | Event::BatchProposalSynced { .. }
         | Event::ProposalFinalized(_)
         | Event::MessageComplete { .. }
+        | Event::ConversationNote { .. }
         | Event::FileProposalDeferred { .. }
         | Event::PermissionRequest { .. }
         | Event::AcpTaskCompleted { .. }
@@ -585,6 +586,7 @@ pub fn project_hot_event(app: &App, event: &Event) -> Option<ServerFrame> {
         | Event::RemoteClientDisconnected
         | Event::RemoteStarted(_)
         | Event::RemoteUnavailable(_)
+        | Event::LlamacppModels(_)
         // Egress warnings land as system messages; an `ask` is re-raised as
         // a `PermissionRequest`, which is projected on its own.
         | Event::Egress(_)

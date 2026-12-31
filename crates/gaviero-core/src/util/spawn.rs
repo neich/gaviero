@@ -171,9 +171,8 @@ static JOB_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new
 /// No-op on Unix, where the terminal already delivers SIGINT to the whole
 /// foreground process group (children inherit the pgid — nothing in this
 /// module calls `setsid`/`process_group`), which is the platform's native
-/// tree-teardown contract. Prefer [`install_cli_interrupt_handler`] plus
-/// [`terminate_agent_tree`] so a swallowed tokio Ctrl+C still reaps the
-/// group.
+/// tree-teardown contract. The commands of an in-process agent have sessions
+/// of their own; [`install_cli_interrupt_handler`] sees to them.
 ///
 /// Idempotent. Nested jobs are fine on Windows 8+ — the process may
 /// already sit in a terminal- or CI-managed job.
@@ -239,11 +238,10 @@ pub fn kill_tree_on_exit() -> std::io::Result<()> {
 ///
 /// On Windows: `TerminateJobObject` when [`kill_tree_on_exit`] armed the
 /// job (kills the CLI too); otherwise walks the process tree via Toolhelp
-/// and terminates descendants. On Unix this is a no-op — the terminal
-/// already delivered SIGINT to the foreground process group, and the CLI
-/// exits immediately afterward.
+/// and terminates descendants. On Unix this is a no-op
+/// ([`install_cli_interrupt_handler`] says what ends them there).
 ///
-/// Safe to call from a console-control handler or after `ctrl_c().await`.
+/// Safe to call from a console-control handler.
 /// May not return on Windows when the job is armed.
 pub fn terminate_agent_tree() {
     #[cfg(windows)]
@@ -267,13 +265,44 @@ pub fn terminate_agent_tree() {
 ///
 /// Windows: `SetConsoleCtrlHandler` runs on the console control thread and
 /// calls [`terminate_agent_tree`] immediately — more reliable than waiting
-/// for a tokio task to be polled after `ctrl_c` wakes. Unix: no-op here;
-/// the CLI still awaits `tokio::signal::ctrl_c` and then calls
-/// [`terminate_agent_tree`].
+/// for a tokio task to be polled after `ctrl_c` wakes.
+///
+/// Unix: Ctrl+C, `SIGTERM` and a closed terminal (`SIGHUP`) end the process
+/// through `exit`, with 128 + the signal as its code. The commands of an
+/// in-process agent run in sessions of their own, which the terminal does not
+/// signal; `exit` ends them ([`crate::turn_check`]), the default action of a
+/// signal would leave them running. Must run inside the tokio runtime.
 ///
 /// Do **not** call from the TUI (it installs its own forwarder that turns
 /// Ctrl+C into a key event).
 pub fn install_cli_interrupt_handler() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        for kind in [SignalKind::interrupt(), SignalKind::terminate(), SignalKind::hangup()] {
+            let number = kind.as_raw_value();
+            // What `nohup` is for.
+            if number == libc::SIGHUP && is_ignored(number) {
+                continue;
+            }
+            match signal(kind) {
+                Ok(mut signal) => {
+                    tokio::spawn(async move {
+                        if signal.recv().await.is_some() {
+                            // `eprintln!` panics when the terminal is gone.
+                            let _ = std::io::Write::write_all(
+                                &mut std::io::stderr(),
+                                "Interrupted — terminating agent process tree.\n".as_bytes(),
+                            );
+                            std::process::exit(128 + number);
+                        }
+                    });
+                }
+                Err(e) => tracing::warn!("could not watch for signal {number}: {e}"),
+            }
+        }
+    }
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::TRUE;
@@ -286,6 +315,17 @@ pub fn install_cli_interrupt_handler() {
                 std::io::Error::last_os_error()
             );
         }
+    }
+}
+
+/// Whether this process was started with `signal` ignored.
+#[cfg(unix)]
+fn is_ignored(signal: i32) -> bool {
+    // SAFETY: without a new action the call only fills in `now`, plain data.
+    unsafe {
+        let mut now: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &mut now) == 0
+            && now.sa_sigaction == libc::SIG_IGN
     }
 }
 

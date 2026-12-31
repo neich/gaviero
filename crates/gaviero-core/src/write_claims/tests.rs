@@ -259,11 +259,15 @@ fn claim_key_matches_through_a_symlinked_parent() -> R {
         claim_key(&real.join("x").join("..").join("a.txt")),
         claim_key(&real.join("a.txt"))
     );
-    // A missing parent falls back to the lexical path.
+    // Of a missing parent, what is above it still counts.
     let missing = f.ws.join("nope").join("b.txt");
     assert_eq!(
         claim_key(&missing),
         missing.to_string_lossy().replace('\\', "/")
+    );
+    assert_eq!(
+        claim_key(&link.join("gone/deep/b.txt")),
+        claim_key(&real.join("gone/deep/b.txt"))
     );
     Ok(())
 }
@@ -588,6 +592,178 @@ fn record_before_keeps_the_old_content() -> R {
     Ok(())
 }
 
+/// Two running chat turns, `a.txt` and `b.txt` with "zero" in them, and a
+/// watch for each turn.
+struct Pair {
+    f: Fx,
+    one: std::sync::Arc<ClaimWriter>,
+    two: std::sync::Arc<ClaimWriter>,
+    watch_one: SharedWriteWatch,
+    watch_two: SharedWriteWatch,
+}
+
+fn pair() -> anyhow::Result<Pair> {
+    let f = fx()?;
+    write(&f.ws.join("a.txt"), "zero");
+    write(&f.ws.join("b.txt"), "zero");
+    let turn = |id: &str| {
+        let (label, conv) = (format!("chat '{id}'"), format!("conv-{id}"));
+        let kind = WriterKind::ChatTurn;
+        f.journal.register_for(id, kind, &label, vec![f.ws.clone()], Some(&conv))
+    };
+    let (one, two) = (turn("one")?, turn("two")?);
+    let watch = |w: &std::sync::Arc<ClaimWriter>| SharedWriteWatch::new(f.journal.clone(), w.clone());
+    let (watch_one, watch_two) = (watch(&one), watch(&two));
+    Ok(Pair { f, one, two, watch_one, watch_two })
+}
+
+fn change(w: &ClaimWriter, path: &Path, text: &str) {
+    w.record_before(path);
+    write(path, text);
+    tick();
+}
+
+fn shared(with: &str, path: &str) -> SharedWrite {
+    SharedWrite { with: with.into(), path: path.into() }
+}
+
+#[test]
+fn two_running_agents_are_told_once_each() -> R {
+    let mut p = pair()?;
+    let (a, b) = (p.f.ws.join("a.txt"), p.f.ws.join("b.txt"));
+    let new = p.f.ws.join("sub/new.txt");
+    change(&p.one, &a, "one");
+    change(&p.two, &b, "two");
+    assert_eq!((p.watch_one.poll(), p.watch_two.poll()), (vec![], vec![]), "a file each");
+
+    // The second one has noted the write but not made it yet.
+    p.two.record_before(&a);
+    assert_eq!((p.watch_one.poll(), p.watch_two.poll()), (vec![], vec![]));
+    write(&a, "one two");
+    tick();
+    assert_eq!(p.watch_one.poll(), [shared("chat 'two'", "a.txt")]);
+    assert_eq!(p.watch_two.poll(), [shared("chat 'one'", "a.txt")]);
+
+    // The same file again is no news, another one is, and so is a third agent.
+    change(&p.one, &a, "three");
+    change(&p.two, &a, "four");
+    assert_eq!((p.watch_one.poll(), p.watch_two.poll()), (vec![], vec![]));
+    change(&p.one, &new, "one");
+    change(&p.two, &new, "two");
+    change(&p.one, &b, "one");
+    let run = p.f.journal.register("run", WriterKind::SwarmAgent, "run · u1", vec![p.f.ws.clone()])?;
+    change(&run, &a, "five");
+    assert_eq!(
+        p.watch_one.poll(),
+        [shared("chat 'two'", "b.txt"), shared("chat 'two'", "sub/new.txt"), shared("run · u1", "a.txt")]
+    );
+
+    // A turn that starts now has nothing to do with what came before.
+    let late = p.f.journal.register("late", WriterKind::ChatTurn, "late", vec![p.f.ws.clone()])?;
+    let mut watch = SharedWriteWatch::new(p.f.journal.clone(), late.clone());
+    change(&late, &a, "late");
+    assert_eq!(watch.poll(), []);
+    assert_eq!(p.watch_two.poll().len(), 4, "late and the run on a.txt, one on the other two");
+    Ok(())
+}
+
+#[test]
+fn opening_without_changing_is_not_reported() -> R {
+    let mut p = pair()?;
+    let a = p.f.ws.join("a.txt");
+    p.two.record_before(&a);
+    tick();
+    change(&p.one, &a, "one");
+    // Opened and saved as it was.
+    change(&p.two, &a, "one");
+    assert_eq!((p.watch_one.poll(), p.watch_two.poll()), (vec![], vec![]));
+    change(&p.one, &a, "one more");
+    assert_eq!((p.watch_one.poll(), p.watch_two.poll()), (vec![], vec![]));
+    // It is told as soon as the other one does change it.
+    change(&p.two, &a, "two");
+    assert_eq!(p.watch_one.poll(), [shared("chat 'two'", "a.txt")]);
+    assert_eq!(p.watch_two.poll(), [shared("chat 'one'", "a.txt")]);
+    Ok(())
+}
+
+#[test]
+fn a_renamed_folder_counts_for_the_files_in_it() -> R {
+    let mut p = pair()?;
+    let (old, new) = (p.f.ws.join("old"), p.f.ws.join("new"));
+    for name in ["x.txt", "opened.txt", "later.txt"] {
+        write(&old.join(name), "zero");
+    }
+    change(&p.one, &old.join("x.txt"), "one");
+    // As the helper notes it.
+    let mut trace = crate::write_trace::open_trace(&p.f.journal.trace_of("two"))?;
+    for (path, before, from) in
+        [(&old, Before::Unknown, None), (&new, Before::Absent, Some(claim_key(&old)))]
+    {
+        let (key, made_ns, at_ns) = (claim_key(path), None, now_ns());
+        let line = TraceLine::Touch { key, before, dir: true, stored: false, from, made_ns, at_ns };
+        crate::write_trace::append_line(&mut trace, &line)?;
+    }
+    assert_eq!((p.watch_one.poll(), p.watch_two.poll()), (vec![], vec![]), "not renamed yet");
+    std::fs::rename(&old, &new)?;
+    tick();
+    assert_eq!(p.watch_one.poll(), [shared("chat 'two'", "old/x.txt")]);
+    assert_eq!(p.watch_two.poll(), [shared("chat 'one'", "old/x.txt")]);
+
+    p.one.record_before(&new.join("opened.txt"));
+    tick();
+    assert_eq!((p.watch_one.poll(), p.watch_two.poll()), (vec![], vec![]));
+    change(&p.one, &new.join("later.txt"), "one");
+    assert_eq!(p.watch_one.poll(), [shared("chat 'two'", "new/later.txt")]);
+    assert_eq!(p.watch_two.poll(), [shared("chat 'one'", "new/later.txt")]);
+    Ok(())
+}
+
+#[test]
+fn the_editor_is_not_reported() -> R {
+    let mut p = pair()?;
+    let a = p.f.ws.join("a.txt");
+    let editor = p.f.journal.register("editor", WriterKind::Host, "editor", vec![p.f.ws.clone()])?;
+    change(&p.one, &a, "one");
+    change(&editor, &a, "typed");
+    assert_eq!(p.watch_one.poll(), []);
+    // What the editor changed is not counted for an agent that only opened it.
+    p.two.record_before(&a);
+    tick();
+    change(&editor, &a, "typed more");
+    assert_eq!((p.watch_one.poll(), p.watch_two.poll()), (vec![], vec![]));
+    Ok(())
+}
+
+/// Else the file that was in the way would count as the one to be renamed.
+#[test]
+fn only_a_rename_that_went_well_is_noted() -> R {
+    let f = fx()?;
+    let editor = f.journal.register("editor", WriterKind::Host, "editor", vec![f.ws.clone()])?;
+    let (a, b) = (f.ws.join("a.txt"), f.ws.join("b.txt"));
+    write(&a, "one");
+    let moves = || -> Vec<(String, i64)> {
+        let snap = f.journal.snapshot(0);
+        let touch = |line: &TraceLine| match line {
+            TraceLine::Touch { key, from: Some(_), at_ns, .. } => Some((key.clone(), *at_ns)),
+            _ => None,
+        };
+        snap.writers[0].trace.iter().filter_map(touch).collect()
+    };
+    let taken = || Err(std::io::ErrorKind::AlreadyExists.into());
+    assert!(editor.record_move(&a, &b, taken).is_err());
+    assert_eq!(moves(), []);
+
+    let mut renamed_ns = 0;
+    editor.record_move(&a, &b, || {
+        renamed_ns = now_ns();
+        std::fs::rename(&a, &b)
+    })?;
+    // With the time before it, for whoever changes the file right after.
+    let noted = moves();
+    assert!(matches!(&noted[..], [(key, at)] if *key == claim_key(&b) && *at <= renamed_ns), "{noted:?}");
+    Ok(())
+}
+
 #[test]
 fn gc_removes_contents_nobody_needs_any_more() -> R {
     let f = fx()?;
@@ -710,22 +886,40 @@ mod traced {
             .arg(source)
             .status()?;
         assert!(made.success());
-        let w = f.journal.register("w2", WriterKind::ChatTurn, "w2", vec![f.ws.clone()])?;
-        assert!(w.start_tracing_from(&helper, &scope(&f)));
-        w.trace_in_process();
-        assert!(!w.tracer_died());
-        assert!(matches!(w.trace_state(), TraceState::Incomplete(why) if why.contains("stopped")));
+        let start = |id: &str| -> anyhow::Result<_> {
+            let w = f.journal.register(id, WriterKind::ChatTurn, id, vec![f.ws.clone()])?;
+            assert!(w.start_tracing_from(&helper, &scope(&f)));
+            assert!(!w.tracer_died());
+            Ok(w)
+        };
+        let stopped = |w: &ClaimWriter| {
+            matches!(w.trace_state(), TraceState::Incomplete(why) if why.contains("stopped"))
+        };
+        let early = start("w2")?;
+        assert!(stopped(&early));
+        // What starts now can still write.
+        let mut cmd = command(&f, "echo x > a.txt");
+        early.trace_command(&mut cmd);
+        assert!(cmd.status().await?.success());
+        assert!(!early.tracer_died());
+
+        let w = start("w3")?;
+        let mut cmd = command(&f, "true");
+        w.trace_command(&mut cmd);
+        cmd.status().await?;
         for _ in 0..100 {
             if w.tracer_died() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(w.tracer_died());
-        // What starts now can still write.
-        let mut cmd = command(&f, "echo x > a.txt");
+        assert!(w.tracer_died() && stopped(&w));
+        w.trace_in_process();
+        assert!(!w.tracer_died() && stopped(&w), "gaviero writes for this agent");
+        let w = start("w4")?;
+        let mut cmd = command(&f, "true");
         w.trace_command(&mut cmd);
-        assert!(cmd.status().await?.success());
+        cmd.status().await?;
         w.finish();
         assert!(!w.tracer_died(), "the turn is over");
         Ok(())
@@ -774,6 +968,7 @@ fn run_claims_register_run_and_agent_writers() -> R {
         journal: f.journal.clone(),
         label: "gaviero-cli 'fix'".into(),
         consume: true,
+        trace: false,
     };
     let run = RunClaims::start(&cfg, "r1", &f.ws).expect("run writer");
     assert_eq!(

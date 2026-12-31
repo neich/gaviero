@@ -114,6 +114,8 @@ mod tests {
             auto_approve: false,
             observer: None,
             sensitive: crate::scope_enforcer::SensitivePolicy::default(),
+            claims: None,
+            background: Default::default(),
         };
 
         let out = GlobTool.run(json!({ "pattern": "**/*.rs" }), &ctx).await;
@@ -138,6 +140,8 @@ mod tests {
             auto_approve: false,
             observer: None,
             sensitive: Default::default(),
+            claims: None,
+            background: Default::default(),
         };
         let out = GlobTool.run(json!({ "pattern": "**/*.toml" }), &ctx).await;
         assert!(out.content.contains("config/app.toml"), "{}", out.content);

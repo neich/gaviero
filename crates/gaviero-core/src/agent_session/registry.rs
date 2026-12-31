@@ -333,10 +333,17 @@ pub fn create_session(args: SessionConstruction) -> Box<dyn AgentSession> {
         ContinuityMode::StatelessReplay => {
             if args.profile.provider == "codex" {
                 create_observed_codex_session(args)
-            } else if args.profile.provider == "deepseek" || args.profile.provider == "llamacpp" {
-                Box::new(ToolAgentSession::new(args))
             } else {
-                Box::new(OllamaSession::new(args))
+                // These agents run in this process. Their own writes are
+                // claimed, and only the commands they start are traced.
+                if let Some(c) = &args.options.claims {
+                    c.writer.trace_in_process();
+                }
+                if args.profile.provider == "deepseek" || args.profile.provider == "llamacpp" {
+                    Box::new(ToolAgentSession::new(args))
+                } else {
+                    Box::new(OllamaSession::new(args))
+                }
             }
         }
     }

@@ -7,9 +7,9 @@
 //! file for writing, renames or removes one, and reports it to a helper
 //! process (`gaviero-cli --write-tracer`). The helper reads the path, saves the
 //! content the file has at that moment, appends a [`TraceLine`] and lets the
-//! call continue unchanged. Nothing is forbidden and nothing is guessed from
-//! times. [`crate::write_claims`] keeps one trace per writer; a turn's review
-//! reads all of them ([`crate::turn_capture`]).
+//! call continue unchanged. Nothing is guessed from times.
+//! [`crate::write_claims`] keeps one trace per writer; a turn's review reads
+//! all of them ([`crate::turn_capture`]).
 //!
 //! **The helper must outlive the processes it traces.** When it is gone the
 //! kernel has nobody to ask and fails every traced call with `ENOSYS`: the
@@ -28,13 +28,19 @@
 //! - A traced process cannot gain rights: `sudo` and other setuid programs
 //!   fail in it. The kernel allows an unprivileged filter only on that
 //!   condition.
+//! - A traced process gets no `io_uring`: the call that sets it up fails with
+//!   `ENOSYS`, as on a system without it, because files opened through it are
+//!   not reported. Programs that can do without it, like Node, do so.
 //! - Not traced: containers run by a daemon (Docker), daemons that already
-//!   ran, 32-bit programs, and files opened through `io_uring` (its use marks
-//!   the trace as lost).
+//!   ran, and 32-bit programs. The helper does not notice them, so the trace
+//!   still counts as complete.
 //! - Opening a file is what gets reported, not each write to it. A program
 //!   that keeps a file open while another agent writes it can have its later
 //!   lines counted for that agent, and what a program outside gaviero changes
 //!   in a file that an agent also changes can count as that agent's.
+//! - Another agent that could not be traced is known by its claims alone. What
+//!   it wrote with a shell command reads as a program outside gaviero.
+//! - A line that one agent added and another one rewrote is the second one's.
 //! - A file with several names (hard links) is known only under the name that
 //!   was written.
 //! - A tracer inside a traced process cannot attach (`EBUSY`). The command
@@ -51,6 +57,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::turn_capture::MAX_BLOB_BYTES;
 use crate::turn_capture::store::{atomic_write, hash_bytes};
+use crate::turn_capture::walk;
 use crate::write_claims::Before;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -107,10 +114,19 @@ pub enum TraceLine {
         /// The old content is in the objects folder.
         #[serde(default)]
         stored: bool,
+        /// It gets this name in a rename: the key it had. The line before is
+        /// about that one, but there is none when the review does not list it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        /// When the file `from` was made ([`made_ns`]). 0: it is on another file
+        /// system, which does not say. Not of a folder.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        made_ns: Option<i64>,
         at_ns: i64,
     },
     /// Something was written in this folder (or to this file), which the
-    /// review does not list. Noted once.
+    /// review does not list. Noted once, and not when something was only moved
+    /// between there and a name that the review lists: that has a `Touch`.
     Ignored { key: String, at_ns: i64 },
     /// Nothing follows: the last traced process is gone.
     End,
@@ -137,33 +153,56 @@ pub(crate) fn save_before(
     path: &Path,
     budget: &AtomicU64,
 ) -> (Before, bool, bool) {
+    let (state, bytes, dir) = look_at(path);
+    let stored = match &state {
+        Before::Hash(hash) => store(objects_dir, hash, &bytes, budget),
+        _ => false,
+    };
+    (state, stored, dir)
+}
+
+/// What [`save_before`] would note about `path` now.
+pub(crate) fn state_now(path: &Path) -> Before {
+    look_at(path).0
+}
+
+/// When the file `path` was made ([`walk::made_ns`]): that tells whether what is
+/// in it can be older than a turn, also when no trace names what is done in the
+/// place it is in. `None`: it is a folder, or the system does not say.
+pub(crate) fn made_ns(path: &Path) -> Option<i64> {
+    let meta = std::fs::symlink_metadata(path).ok().filter(|meta| !meta.is_dir())?;
+    walk::made_ns(&meta)
+}
+
+/// The state of `path`, its content when that has a hash, and whether it is a
+/// folder.
+fn look_at(path: &Path) -> (Before, Vec<u8>, bool) {
     use io::ErrorKind::{NotADirectory, NotFound};
+    let without = |state| (state, Vec::new(), false);
     let absent = |e: &io::Error| matches!(e.kind(), NotFound | NotADirectory);
     // Asked first: opening a pipe would wait for its other end.
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(e) if absent(&e) => return (Before::Absent, false, false),
-        Err(_) => return (Before::Unknown, false, false),
+        Err(e) if absent(&e) => return without(Before::Absent),
+        Err(_) => return without(Before::Unknown),
     };
     if meta.is_dir() {
-        return (Before::Unknown, false, true);
+        return (Before::Unknown, Vec::new(), true);
     }
     if meta.is_symlink() {
         // For the capture a link is no file, so nothing is there yet.
-        return (Before::Absent, false, false);
+        return without(Before::Absent);
     }
     if !meta.is_file() || meta.len() > MAX_BLOB_BYTES {
-        return (Before::Unknown, false, false);
+        return without(Before::Unknown);
     }
     let mut bytes = Vec::new();
     match File::open(path).and_then(|f| f.take(MAX_BLOB_BYTES + 1).read_to_end(&mut bytes)) {
         Ok(_) if bytes.len() as u64 <= MAX_BLOB_BYTES => {}
-        Err(e) if absent(&e) => return (Before::Absent, false, false),
-        _ => return (Before::Unknown, false, false),
+        Err(e) if absent(&e) => return without(Before::Absent),
+        _ => return without(Before::Unknown),
     }
-    let hash = hash_bytes(&bytes);
-    let stored = store(objects_dir, &hash, &bytes, budget);
-    (Before::Hash(hash), stored, false)
+    (Before::Hash(hash_bytes(&bytes)), bytes, false)
 }
 
 fn store(objects_dir: &Path, hash: &str, bytes: &[u8], budget: &AtomicU64) -> bool {
@@ -191,10 +230,18 @@ pub(crate) fn open_trace(path: &Path) -> io::Result<File> {
     opts.open(path)
 }
 
-/// Append a line in one piece: the helper and gaviero write to the same file.
+/// [`append_lines`] for one line.
 pub(crate) fn append_line(file: &mut File, line: &TraceLine) -> io::Result<()> {
-    let mut text = serde_json::to_string(line)?;
-    text.push('\n');
+    append_lines(file, std::slice::from_ref(line))
+}
+
+/// Append lines in one piece: the helper and gaviero write to the same file.
+pub(crate) fn append_lines(file: &mut File, lines: &[TraceLine]) -> io::Result<()> {
+    let mut text = String::new();
+    for line in lines {
+        text += &serde_json::to_string(line)?;
+        text.push('\n');
+    }
     file.write_all(text.as_bytes())
 }
 

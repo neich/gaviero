@@ -310,6 +310,7 @@ pub(super) fn handle_editor_action(app: &mut App, action: Action) {
                 buf.select_all();
             }
         }
+        Action::InsertChar('m') if active_labelled_diff(app) => switch_own_only(app),
         Action::FormatBuffer if !read_only => {
             if let Some(buf) = app.buffers.get_mut(app.active_buffer) {
                 let msg = if buf.selection_range().is_some() {
@@ -2960,6 +2961,10 @@ pub(super) fn handle_file_changed(app: &mut App, path: &Path) {
 /// recomputed against the latest contents). A separate writable buffer for
 /// the same path can coexist as another tab.
 pub(super) fn open_diff_view(app: &mut App, path: &Path, original: String, current: String) {
+    show_diff_tab(app, path, Buffer::open_diff_view(path, original, current));
+}
+
+fn show_diff_tab(app: &mut App, path: &Path, opened: anyhow::Result<Buffer>) {
     // An existing diff-view tab for the same path is rebuilt in place rather
     // than reused as it stands: one path can be diffed against several pairs of
     // revisions (another git ref, another history turn), and a tab left holding
@@ -2969,7 +2974,7 @@ pub(super) fn open_diff_view(app: &mut App, path: &Path, original: String, curre
         .iter()
         .position(|b| b.diff_view.is_some() && b.path.as_deref() == Some(path));
 
-    match Buffer::open_diff_view(path, original, current) {
+    match opened {
         Ok(mut buf) => {
             configure_diff_buffer(app, &mut buf);
             match existing {
@@ -3035,17 +3040,59 @@ pub(super) const NO_TEXT: &str = "binary, over 8 MiB, or reclaimed (the turn sto
 /// The workspace's copy of the file is never substituted for a side the store
 /// has lost: content that is gone is reported, not approximated from what is
 /// on disk now.
+///
+/// In a file that others changed during the turn, too, each changed line says
+/// who changed it.
 pub(super) fn open_change_diff(
     app: &mut App,
     change: &gaviero_core::turn_capture::FileChange,
 ) -> Result<(), &'static str> {
-    let Some((before, after)) = gaviero_core::turn_capture::file_texts(&app.turn_capture, change)
-    else {
-        return Err(NO_TEXT);
-    };
-    open_diff_view(app, &change.path, before, after);
+    if let Some(rows) = gaviero_core::turn_capture::labelled_rows(&app.turn_capture, change) {
+        show_diff_tab(app, &change.path, Buffer::open_labelled_diff(&change.path, rows, false));
+    } else {
+        let Some((before, after)) =
+            gaviero_core::turn_capture::file_texts(&app.turn_capture, change)
+        else {
+            return Err(NO_TEXT);
+        };
+        open_diff_view(app, &change.path, before, after);
+    }
     app.focus = Focus::Editor;
     Ok(())
+}
+
+/// The active tab is a diff that says who changed each line.
+pub(super) fn active_labelled_diff(app: &App) -> bool {
+    app.buffers
+        .get(app.active_buffer)
+        .and_then(|buf| buf.diff_view.as_ref())
+        .is_some_and(|dv| dv.labelled.is_some())
+}
+
+/// `m` in a labelled diff: only this agent's changes, or everybody's again.
+/// What the user is reading stays at the top.
+fn switch_own_only(app: &mut App) {
+    let top = visible_top_source_line(app);
+    let Some(buf) = app.buffers.get_mut(app.active_buffer) else {
+        return;
+    };
+    let labelled = buf.diff_view.as_ref().and_then(|dv| dv.labelled.as_ref());
+    let top = top.zip(labelled).map(|(line, labelled)| labelled.line_when_switched(line));
+    let Some(own_only) = buf.switch_own_only() else {
+        return;
+    };
+    match (top, buf.preview_mode) {
+        (Some(line), MarkdownPreviewMode::PreviewOnly) => buf.preview_top_request = Some(line),
+        (Some(line), _) => buf.request_top_line(line, false),
+        (None, _) => {}
+    }
+    app.preview_synced_top = None;
+    let msg = if own_only {
+        "only this agent's changes · m: all changes"
+    } else {
+        "all changes · m: only this agent's changes"
+    };
+    app.status_message = Some((msg.to_string(), std::time::Instant::now()));
 }
 
 /// Alt+P: move the active markdown buffer to the next preview layout, keeping
@@ -3357,6 +3404,9 @@ pub(super) fn save_current_buffer(app: &mut App) {
         .buffers
         .get(app.active_buffer)
         .and_then(|b| b.path.clone());
+    if let Some(path) = &saved {
+        super::turn_review::host_write_begins(app, path);
+    }
     let mut syntax_warning = None;
     if let Some(buf) = app.buffers.get_mut(app.active_buffer) {
         if let Err(e) = buf.save() {
@@ -4805,6 +4855,182 @@ mod tests {
         cleanup_session(dir.path());
     }
 
+    /// Diffs of a file that several agents changed.
+    mod labelled_diff {
+        use gaviero_core::turn_capture::authors::{Author, Row, RowChange};
+
+        use super::*;
+        use crate::editor::view::{
+            DIFF_ADD_BG, DIFF_OTHER_ADD_BG, DIFF_OTHER_ADD_GUTTER_FG, DIFF_OTHER_REM_BG,
+            DIFF_REM_BG,
+        };
+
+        const OTHER: &str = "chat 'opus-2'";
+
+        /// `+`/`-` this agent's, `>`/`<` added / removed by the other one.
+        fn rows(lines: &[&str]) -> Vec<Row> {
+            let row = |line: &&str| {
+                let other = || Some(Author::Other(OTHER.into()));
+                let (change, author) = match &line[..1] {
+                    "+" => (RowChange::Added, Some(Author::Own)),
+                    "-" => (RowChange::Removed, Some(Author::Own)),
+                    ">" => (RowChange::Added, other()),
+                    "<" => (RowChange::Removed, other()),
+                    _ => (RowChange::Context, None),
+                };
+                Row { change, text: line[1..].into(), author }
+            };
+            lines.iter().map(row).collect()
+        }
+
+        const CHANGES: [&str; 7] =
+            [" keep", "-mine old", "+mine new", "<theirs old", ">theirs new", " tail", " end"];
+
+        fn show(app: &mut App, name: &str, lines: &[&str]) {
+            let path = app.workspace.roots()[0].join(name);
+            show_diff_tab(app, &path, Buffer::open_labelled_diff(&path, rows(lines), false));
+            app.focus = Focus::Editor;
+        }
+
+        fn press_m(app: &mut App) {
+            super::super::super::controller::handle_action(app, Action::InsertChar('m'));
+        }
+
+        /// The editor's lines as drawn, without the scrollbar.
+        fn drawn(app: &mut App) -> Vec<String> {
+            let screen = render_app(app);
+            let area = app.layout.editor_area;
+            let line = |y| {
+                let cells = (area.x..area.right() - 1).map(|x| screen[(x, y)].symbol());
+                cells.collect::<String>().trim_end().to_string()
+            };
+            (area.y..area.bottom()).map(line).filter(|l| !l.is_empty()).collect()
+        }
+
+        #[test]
+        fn a_labelled_diff_names_each_changed_line() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = agent_edit_app(dir.path());
+            show(&mut app, "a.txt", &CHANGES);
+            let lines = drawn(&mut app);
+            println!("{}", lines.join("\n"));
+            assert_eq!(
+                lines[..7],
+                [
+                    "  1 keep",
+                    "  2-mine old  ← this agent",
+                    "  3+mine new  ← this agent",
+                    "  4-theirs old  ← chat 'opus-2'",
+                    "  5+theirs new  ← chat 'opus-2'",
+                    "  6 tail",
+                    "  7 end",
+                ]
+            );
+            cleanup_session(dir.path());
+        }
+
+        #[test]
+        fn m_shows_only_this_agents_changes_and_back() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = agent_edit_app(dir.path());
+            show(&mut app, "a.txt", &CHANGES);
+            let all = drawn(&mut app);
+            app.buffers[app.active_buffer].cursor.line = 4;
+            press_m(&mut app);
+            assert_eq!(status_text(&app), "only this agent's changes · m: all changes");
+            assert_eq!(
+                drawn(&mut app)[..6],
+                ["  1 keep", "  2-mine old", "  3+mine new", "  4 theirs new", "  5 tail", "  6 end"]
+            );
+            let buf = &app.buffers[app.active_buffer];
+            assert_eq!(buf.cursor.line, 3, "on the same text");
+            assert!(buf.read_only && buf.diff_view.is_some());
+            press_m(&mut app);
+            assert_eq!(status_text(&app), "all changes · m: only this agent's changes");
+            assert_eq!(drawn(&mut app), all);
+            assert_eq!(app.buffers[app.active_buffer].cursor.line, 4);
+
+            // What was at the top stays there, in a file longer than the pane.
+            let mut long = vec!["<gone"; 50];
+            long.extend(vec![" line"; 100]);
+            long.push("+here");
+            long.extend(vec![" line"; 100]);
+            show(&mut app, "long.txt", &long);
+            app.buffers[app.active_buffer].scroll.top_line = 150;
+            assert!(drawn(&mut app)[0].contains("+here"));
+            for _ in 0..2 {
+                press_m(&mut app);
+                assert!(drawn(&mut app)[0].contains("+here"));
+            }
+            cleanup_session(dir.path());
+        }
+
+        #[test]
+        fn other_agents_lines_have_their_own_colour() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = agent_edit_app(dir.path());
+            // Blank lines between them, or the preview makes one paragraph.
+            let spaced: Vec<&str> = CHANGES.iter().flat_map(|&line| [line, " "]).collect();
+            show(&mut app, "a.md", &spaced);
+            let colours = [
+                ("mine old", DIFF_REM_BG),
+                ("mine new", DIFF_ADD_BG),
+                ("theirs old", DIFF_OTHER_REM_BG),
+                ("theirs new", DIFF_OTHER_ADD_BG),
+            ];
+
+            let screen = render_app(&mut app);
+            let area = app.layout.editor_area;
+            for (text, bg) in colours {
+                let y = 2 * CHANGES.iter().position(|line| &line[1..] == text).unwrap() as u16;
+                let row: String = (area.x..area.right())
+                    .map(|x| screen[(x, area.y + y)].symbol())
+                    .collect();
+                let x = area.x + row[..row.find(text).unwrap()].chars().count() as u16;
+                assert_eq!(screen[(x, area.y + y)].bg, bg, "{text}");
+            }
+            let sign = (area.y..area.bottom())
+                .flat_map(|y| (area.x..area.right()).map(move |x| (x, y)))
+                .filter(|&at| screen[at].symbol() == "+")
+                .map(|at| screen[at].fg)
+                .nth(1);
+            assert_eq!(sign, Some(DIFF_OTHER_ADD_GUTTER_FG));
+
+            app.set_preview_mode(MarkdownPreviewMode::PreviewOnly);
+            let screen = render_app(&mut app);
+            for (text, bg) in colours {
+                let at = preview_cell_of(&app, &screen, text);
+                assert_eq!(screen[at].bg, bg, "{text} in the preview");
+            }
+            press_m(&mut app);
+            let screen = render_app(&mut app);
+            let theirs = screen[preview_cell_of(&app, &screen, "theirs new")].bg;
+            assert!(!colours.iter().any(|(_, bg)| *bg == theirs), "{theirs:?}");
+            cleanup_session(dir.path());
+        }
+
+        #[test]
+        fn m_does_nothing_in_a_plain_diff() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = agent_edit_app(dir.path());
+            let path = dir.path().join("a.txt");
+            open_diff_view(&mut app, &path, "old\n".into(), "new\n".into());
+            app.focus = Focus::Editor;
+            let before = drawn(&mut app);
+            press_m(&mut app);
+            assert_eq!(drawn(&mut app), before);
+            assert_eq!(status_text(&app), "");
+
+            // And in a file it is a letter.
+            std::fs::write(&path, "").unwrap();
+            app.buffers.clear();
+            open_file(&mut app, &path);
+            press_m(&mut app);
+            assert_eq!(app.buffers[app.active_buffer].text.to_string(), "m");
+            cleanup_session(dir.path());
+        }
+    }
+
     #[test]
     fn preview_shows_diff_rows_like_the_source_pane() {
         use crate::editor::view::{DIFF_ADD_BG, DIFF_REM_BG};
@@ -5183,6 +5409,149 @@ mod tests {
         app.syntax_error_dialog = None;
         save_current_buffer(app);
         app.syntax_error_dialog.take()
+    }
+
+    /// A review of a turn that changed the same file tells the user's save and
+    /// the agent's lines apart with it.
+    #[test]
+    fn saving_a_buffer_keeps_the_old_content() {
+        use gaviero_core::write_claims::{Before, ClaimJournal, WriterKind};
+        use gaviero_core::write_trace::TraceLine;
+
+        let dir = tempfile::tempdir().unwrap();
+        let claims = tempfile::tempdir().unwrap();
+        let target = dir.path().join("note.md");
+        std::fs::write(&target, "old\n").unwrap();
+        let mut app = agent_edit_app(dir.path());
+        let journal = ClaimJournal::at(claims.path().join("claims"));
+        let roots = vec![dir.path().to_path_buf()];
+        let editor = journal.register("editor", WriterKind::Host, "editor", roots).unwrap();
+        app.turn_capture.set_host_writer(editor);
+        open_file(&mut app, &target);
+
+        save_with_content(&mut app, "new\n");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new\n");
+        let snapshot = journal.snapshot(0);
+        let writer = &snapshot.writers[0];
+        let [TraceLine::Touch { before: Before::Hash(hash), stored: true, .. }] =
+            writer.trace.as_slice()
+        else {
+            panic!("one noted write: {:?}", writer.trace);
+        };
+        assert_eq!(
+            std::fs::read_to_string(writer.objects_dir.join(hash)).unwrap(),
+            "old\n"
+        );
+        cleanup_session(dir.path());
+    }
+
+    /// Type `input` into the file tree's dialog and confirm it.
+    fn confirm_in_tree(app: &mut App, kind: TreeDialogKind, dir: &Path, original: Option<&Path>, input: &str) {
+        let mut dialog = TreeDialog::new(kind, dir.to_path_buf());
+        dialog.original_path = original.map(Path::to_path_buf);
+        dialog.input = input.to_string();
+        app.tree_dialog = Some(dialog);
+        app.confirm_tree_dialog();
+    }
+
+    #[test]
+    fn the_file_tree_never_takes_a_name_that_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        for (rel, text) in [("a.txt", "a\n"), ("b.txt", "b\n"), ("sub/a.txt", "sub a\n")] {
+            std::fs::write(root.join(rel), text).unwrap();
+        }
+        let mut app = agent_edit_app(root);
+        let a = root.join("a.txt");
+        let unchanged = |app: &App, what: &str| {
+            for (rel, text) in [("a.txt", "a\n"), ("b.txt", "b\n"), ("sub/a.txt", "sub a\n")] {
+                assert_eq!(std::fs::read_to_string(root.join(rel)).unwrap(), text, "{what}");
+            }
+            assert!(status_text(app).contains("exists already"), "{what}: {}", status_text(app));
+        };
+
+        confirm_in_tree(&mut app, TreeDialogKind::NewFile, root, None, "a.txt");
+        unchanged(&app, "new file");
+        assert!(app.buffers.iter().all(|b| b.path.as_deref() != Some(&a)));
+        app.status_message = None;
+        confirm_in_tree(&mut app, TreeDialogKind::NewFolder, root, None, "sub");
+        unchanged(&app, "new folder");
+        app.status_message = None;
+        confirm_in_tree(&mut app, TreeDialogKind::Rename, root, Some(&a), "b.txt");
+        unchanged(&app, "rename");
+        app.status_message = None;
+        app.execute_move(a.clone(), root.join("sub"));
+        unchanged(&app, "move");
+        app.status_message = None;
+        app.execute_bulk_move(&[a.clone(), root.join("b.txt")], &root.join("sub"));
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\n");
+        assert_eq!(std::fs::read_to_string(root.join("sub/a.txt")).unwrap(), "sub a\n");
+        assert_eq!(std::fs::read_to_string(root.join("sub/b.txt")).unwrap(), "b\n");
+        assert_eq!(
+            status_text(&app),
+            "Moved 1 item(s) → sub, 1 left: the name exists there already"
+        );
+        cleanup_session(root);
+    }
+
+    /// The reviews of running turns learn what the user does in the file tree.
+    #[test]
+    fn what_the_file_tree_changes_is_noted() {
+        use gaviero_core::write_claims::{Before, ClaimJournal, WriterKind};
+        use gaviero_core::write_trace::TraceLine;
+
+        let dir = tempfile::tempdir().unwrap();
+        let claims = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("old.txt"), "old\n").unwrap();
+        let mut app = agent_edit_app(&root);
+        let journal = ClaimJournal::at(claims.path().join("claims"));
+        let editor =
+            journal.register("editor", WriterKind::Host, "editor", vec![root.clone()]).unwrap();
+        app.turn_capture.set_host_writer(editor);
+
+        confirm_in_tree(&mut app, TreeDialogKind::NewFile, &root, None, "deep/new.txt");
+        assert!(root.join("deep/new.txt").is_file(), "{}", status_text(&app));
+        let old = root.join("old.txt");
+        confirm_in_tree(&mut app, TreeDialogKind::Rename, &root, Some(&old), "name.txt");
+        app.execute_move(root.join("name.txt"), root.join("sub"));
+        app.execute_bulk_move(&[root.join("sub/name.txt")], &root);
+        let name = root.join("name.txt");
+        assert_eq!(std::fs::read_to_string(&name).unwrap(), "old\n");
+        confirm_in_tree(&mut app, TreeDialogKind::Delete, &root, Some(&name), "");
+        app.execute_bulk_delete(&[root.join("deep")]);
+        assert!(!name.exists() && !root.join("deep").exists());
+
+        let snapshot = journal.snapshot(0);
+        let rel = |key: &str| Path::new(key).strip_prefix(&root).unwrap().display().to_string();
+        let noted: Vec<(String, Option<String>, bool)> = snapshot.writers[0]
+            .trace
+            .iter()
+            .filter_map(|line| match line {
+                TraceLine::Touch { key, before, from, .. } => {
+                    Some((rel(key), from.as_deref().map(rel), *before == Before::Absent))
+                }
+                _ => None,
+            })
+            .collect();
+        let line = |rel: &str, from: Option<&str>, absent| (rel.to_string(), from.map(String::from), absent);
+        assert_eq!(
+            noted,
+            [
+                line("deep/new.txt", None, true),
+                line("old.txt", None, false),
+                line("name.txt", Some("old.txt"), true),
+                line("name.txt", None, false),
+                line("sub/name.txt", Some("name.txt"), true),
+                line("sub/name.txt", None, false),
+                line("name.txt", Some("sub/name.txt"), true),
+                line("name.txt", None, false),
+                line("deep/new.txt", None, false),
+            ]
+        );
+        cleanup_session(&root);
     }
 
     #[test]

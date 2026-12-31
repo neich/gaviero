@@ -75,6 +75,10 @@ pub struct IterationConfig {
     /// agent dispatch registers its own writer through it.
     #[serde(skip)]
     pub claims: Option<crate::write_claims::RunClaims>,
+    /// The run's MCP servers (set by `pipeline::execute`), for the agents that
+    /// run in this process and read no config file.
+    #[serde(skip)]
+    pub mcp: Option<std::sync::Arc<crate::mcp::McpConfigSynth>>,
 }
 
 impl Default for IterationConfig {
@@ -88,6 +92,7 @@ impl Default for IterationConfig {
             expensive_model: "claude-sonnet-4-6".into(),
             escalate_after: 3,
             claims: None,
+            mcp: None,
         }
     }
 }
@@ -214,6 +219,7 @@ impl IterationEngine {
             skip_repo_context,
             skill_catalog,
             self.config.claims.as_ref(),
+            self.config.mcp.as_ref(),
         )
         .await;
         IterationResult::of(&unit, outcome)
@@ -303,6 +309,7 @@ impl IterationEngine {
                     skip_repo_context,
                     skill_catalog,
                     self.config.claims.as_ref(),
+                    self.config.mcp.as_ref(),
                 )
                 .await
             }

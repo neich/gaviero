@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use serde_json::{Value, json};
 
+use super::config::ApiDialect;
 use crate::context_planner::FileAttachment;
 use crate::swarm::backend::shared::build_enriched_prompt;
 
@@ -27,7 +28,17 @@ const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// The current user message's `content`: a plain string, or a
 /// `[text, image_url…]` part array when at least one image was embedded.
-pub(crate) async fn user_content(prompt: String, file_refs: &[FileAttachment], vision: bool) -> Value {
+/// `vision`: whether the model of `dialect` views images.
+pub(crate) async fn user_content(
+    prompt: String,
+    file_refs: &[FileAttachment],
+    vision: bool,
+    dialect: ApiDialect,
+) -> Value {
+    let cannot_view = match dialect {
+        ApiDialect::Deepseek => "this model cannot view images; deepseek-flash can",
+        ApiDialect::LlamaCpp => "this server's model cannot view images",
+    };
     let mut text_refs: Vec<(String, String)> = Vec::new();
     let mut paths: Vec<PathBuf> = Vec::new();
     for attachment in file_refs {
@@ -59,10 +70,7 @@ pub(crate) async fn user_content(prompt: String, file_refs: &[FileAttachment], v
                     path.display()
                 )),
             },
-            Some(_) => notes.push(format!(
-                "- {} (image: this model cannot view images; deepseek-flash can)",
-                path.display()
-            )),
+            Some(_) => notes.push(format!("- {} (image: {cannot_view})", path.display())),
             None => notes.push(format!("- {}", path.display())),
         }
     }
@@ -127,6 +135,7 @@ mod tests {
             "explain".into(),
             &[attach(Path::new("src/a.rs"), Some("fn a() {}"))],
             false,
+            ApiDialect::Deepseek,
         )
         .await;
         let text = content.as_str().expect("plain string without images");
@@ -140,7 +149,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let png = dir.path().join("shot.png");
         std::fs::write(&png, [0x89, b'P', b'N', b'G']).unwrap();
-        let content = user_content("what is this?".into(), &[attach(&png, None)], true).await;
+        let content =
+            user_content("what is this?".into(), &[attach(&png, None)], true, ApiDialect::Deepseek)
+                .await;
         let parts = content.as_array().expect("part array");
         assert_eq!(parts[0]["type"], "text");
         assert_eq!(parts[0]["text"], "what is this?");
@@ -154,10 +165,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let png = dir.path().join("shot.png");
         std::fs::write(&png, [0x89]).unwrap();
-        let content = user_content("look".into(), &[attach(&png, None)], false).await;
-        let text = content.as_str().expect("no image parts for a text-only model");
-        assert!(text.contains("<attached_files>"));
-        assert!(text.contains("cannot view images"));
+        for (dialect, note) in [
+            (ApiDialect::Deepseek, "(image: this model cannot view images; deepseek-flash can)"),
+            (ApiDialect::LlamaCpp, "(image: this server's model cannot view images)"),
+        ] {
+            let content = user_content("look".into(), &[attach(&png, None)], false, dialect).await;
+            let text = content.as_str().expect("no image parts for a text-only model");
+            assert!(text.contains("<attached_files>"));
+            assert!(text.contains(note), "{text}");
+        }
     }
 
     #[tokio::test]
@@ -169,6 +185,7 @@ mod tests {
             "read these".into(),
             &[attach(&missing, None), attach(&doc, None)],
             true,
+            ApiDialect::Deepseek,
         )
         .await;
         let text = content.as_str().expect("nothing embeddable");

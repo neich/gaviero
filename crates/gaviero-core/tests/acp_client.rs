@@ -950,27 +950,22 @@ async fn direct_write_outside_fs_channel_emits_paths_modified() {
     let mut session = AcpClientSession::new_with_scope(args, FileScope::default())
         .with_extra(extra("direct_write"));
     let events = drain(&mut session, true).await;
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, UnifiedStreamEvent::PathsModified(p) if !p.is_empty())),
-        "{events:?}"
-    );
-    // AutoAccept: the reconcile pass restores the path and the gate writes it
-    // straight back, so a headless turn still leaves the agent's file on disk —
-    // but it is now a finalized proposal instead of an invisible write.
+    // AutoAccept: the file stays as the agent left it, and the turn names it.
+    // There is no proposal, as there is nothing to decide.
+    let modified: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            UnifiedStreamEvent::PathsModified(p) => Some(p),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(modified.iter().any(|p| p.ends_with("leaked.txt")), "{events:?}");
     assert_eq!(
         std::fs::read_to_string(dir.path().join("leaked.txt")).unwrap(),
         "bypassed fs channel\n"
     );
-    assert!(
-        rec.lock()
-            .unwrap()
-            .iter()
-            .any(|p| p.ends_with("leaked.txt")),
-        "expected a proposal for the direct write, got {:?}",
-        rec.lock().unwrap()
-    );
+    assert!(rec.lock().unwrap().is_empty(), "{:?}", rec.lock().unwrap());
 }
 
 /// The complaint this pass exists for: `dsh` edits land on disk with nothing to
@@ -1073,6 +1068,46 @@ async fn direct_write_is_restored_to_its_turn_start_dirty_content() {
     assert!(cargo.proposed_content.contains("9.9.9"), "{cargo:?}");
 }
 
+/// What was changed before the turn is named only when the agent changed it
+/// again, and gaviero's own state never is.
+#[tokio::test]
+async fn a_file_changed_before_the_turn_counts_only_when_the_agent_changed_it() {
+    let dir = workspace();
+    let write = |rel: &str, bytes: &[u8]| {
+        std::fs::create_dir_all(dir.path().join(rel).parent().unwrap()).unwrap();
+        std::fs::write(dir.path().join(rel), bytes).unwrap();
+    };
+    commit_all(dir.path());
+    write("Cargo.toml", b"# the user's\n");
+    write("other.txt", b"the user's\n");
+    write("picture.png", b"\xff\xfe\0");
+    write(".gaviero/history/turns.ndjson", b"{}\n");
+    let args = construction(
+        dir.path(),
+        Box::new(NoopAcp),
+        Box::new(RecWrite { paths: Arc::new(Mutex::new(Vec::new())) }),
+        true,
+    );
+    let mut session = AcpClientSession::new_with_scope(args, FileScope::default())
+        .with_extra(extra("direct_write_multi"));
+    let _ = drain(&mut session, true).await;
+    // The second turn finds every file of the first one changed already.
+    write("Cargo.toml", b"# the user's again\n");
+    write(".gaviero/history/turns.ndjson", b"{}\n{}\n");
+    let events = drain(&mut session, true).await;
+    let mut names: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            UnifiedStreamEvent::PathsModified(p) => Some(p),
+            _ => None,
+        })
+        .flatten()
+        .map(|p| p.file_name().unwrap().to_str().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["Cargo.toml"]);
+}
+
 #[tokio::test]
 async fn dsh_backend_happy_turn_with_fake_agent() {
     let dir = workspace();
@@ -1106,6 +1141,7 @@ async fn dsh_backend_happy_turn_with_fake_agent() {
             ),
         )))),
         claims: None,
+        mcp: None,
     };
     let mut stream = backend.stream_completion(req).await.unwrap();
     let mut events = Vec::new();

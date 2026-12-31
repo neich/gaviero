@@ -7,7 +7,9 @@
 //! [`crate::agent_session::tool_agent::policy::ToolPolicy`]; PR-7: the gaviero
 //! MCP retrieval tools via [`mcp`].
 
+pub mod agent;
 pub mod ask;
+pub mod background;
 pub mod bash;
 pub mod context7;
 pub mod glob;
@@ -15,6 +17,8 @@ pub mod grep;
 pub mod mcp;
 pub mod read;
 pub mod remote_mcp;
+pub mod web_fetch;
+pub mod web_search;
 pub mod write;
 
 use std::path::{Path, PathBuf};
@@ -25,18 +29,22 @@ use tokio::sync::Mutex;
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 
+use self::background::BackgroundCommands;
 use crate::agent_session::tool_agent::policy::ToolPolicy;
 use crate::agent_session::tool_agent::snapshot::TurnSnapshot;
 use crate::mcp::server::GavieroMcpServer;
 use crate::observer::AcpObserver;
 use crate::scope_enforcer::{ScopeEnforcer, SensitivePolicy};
 use crate::types::FileScope;
+use crate::write_claims::ClaimWriter;
 
 /// Result of running a tool. `content` is fed back to the model as the `tool`
 /// message; `is_error` is advisory (logging / future telemetry).
 pub struct ToolOutcome {
     pub content: String,
     pub is_error: bool,
+    /// What the call itself cost; the loop adds it to the turn's.
+    pub cost_usd: f64,
 }
 
 impl ToolOutcome {
@@ -44,6 +52,7 @@ impl ToolOutcome {
         Self {
             content: content.into(),
             is_error: false,
+            cost_usd: 0.0,
         }
     }
 
@@ -51,11 +60,13 @@ impl ToolOutcome {
         Self {
             content: format!("Error: {}", msg.into()),
             is_error: true,
+            cost_usd: 0.0,
         }
     }
 }
 
 /// Execution context shared by all tools for one turn.
+#[derive(Clone)]
 pub struct ToolCtx {
     pub workspace_root: PathBuf,
     pub additional_roots: Vec<PathBuf>,
@@ -68,11 +79,18 @@ pub struct ToolCtx {
     pub policy: ToolPolicy,
     /// Per-turn `/autoapprove` — bypasses Bash permission prompts (not denylist).
     pub auto_approve: bool,
-    /// Observer for Bash permission prompts. Required for the `Bash` tool.
+    /// Observer for the questions of `Bash` and `AskUserQuestion`. `None` when
+    /// nobody can answer (swarm): `Bash` then refuses what it would ask about.
     pub observer: Option<Arc<dyn AcpObserver>>,
     /// The workspace's `agent.permissions.sensitivePaths.allow` exemptions
     /// ([`SensitivePolicy::resolve`]); the default exempts nothing.
     pub sensitive: SensitivePolicy,
+    /// The writer this agent's file changes belong to. It traces the commands
+    /// the tools start, and keeps what was in a file before a tool writes it.
+    pub claims: Option<Arc<ClaimWriter>>,
+    /// What `Bash` started with `run_in_background`. Whoever makes the context
+    /// calls [`BackgroundCommands::stop_all`] when the turn is over.
+    pub background: Arc<BackgroundCommands>,
 }
 
 impl ToolCtx {
@@ -132,29 +150,42 @@ pub trait Tool: Send + Sync {
     fn name(&self) -> &str;
     /// OpenAI function-tool schema: `{ "type": "function", "function": { … } }`.
     fn schema(&self) -> Value;
+    /// [`Self::schema`] for a turn, where it names what the settings say.
+    fn schema_in(&self, _ctx: &ToolCtx) -> Value {
+        self.schema()
+    }
     async fn run(&self, args: Value, ctx: &ToolCtx) -> ToolOutcome;
 }
 
 /// The `agent.availableTools` names [`ToolRegistry::from_names`] turns into
 /// in-process tools.
-pub const REGISTRY_TOOLS: [&str; 7] = ["Read", "Glob", "Grep", "Write", "Edit", "MultiEdit", "Bash"];
+pub const REGISTRY_TOOLS: [&str; 8] =
+    ["Read", "Glob", "Grep", "Write", "Edit", "MultiEdit", "Bash", "WebFetch"];
 
 /// `agent.availableTools` entries the in-process loop serves through some
 /// other channel than the registry, if at all: the ask tool rides the prompt
-/// channel, and `mcp__<server>` names belong to the MCP adapters.
+/// channel, `WebSearch` needs an address ([`ToolRegistry::extend_web_search`]),
+/// `Agent` is built for each turn ([`agent::AgentTool`]), `BashOutput` and
+/// `KillShell` come with `Bash` whether they are named or not, and
+/// `mcp__<server>` names belong to the MCP adapters.
 pub(crate) fn served_outside_registry(name: &str) -> bool {
-    name == ask::AskQuestionTool.name() || name.starts_with("mcp__")
+    matches!(name, "WebSearch" | "Agent" | "BashOutput" | "KillShell")
+        || name == ask::AskQuestionTool.name()
+        || name.starts_with("mcp__")
 }
 
 /// Holds the active tool set and emits the `tools` array sent to the API.
-#[derive(Default)]
+/// A clone shares the tools.
+#[derive(Default, Clone)]
 pub struct ToolRegistry {
-    tools: Vec<Box<dyn Tool>>,
+    tools: Vec<Arc<dyn Tool>>,
 }
 
 impl ToolRegistry {
     pub fn new(tools: Vec<Box<dyn Tool>>) -> Self {
-        Self { tools }
+        Self {
+            tools: tools.into_iter().map(Arc::from).collect(),
+        }
     }
 
     /// The default read-only filesystem tool set (PR-3).
@@ -163,18 +194,6 @@ impl ToolRegistry {
             Box::new(read::ReadTool),
             Box::new(grep::GrepTool),
             Box::new(glob::GlobTool),
-        ])
-    }
-
-    /// Read-only tools plus `Write`/`Edit`/`MultiEdit` (PR-4).
-    pub fn with_writes() -> Self {
-        Self::new(vec![
-            Box::new(read::ReadTool),
-            Box::new(grep::GrepTool),
-            Box::new(glob::GlobTool),
-            Box::new(write::WriteTool),
-            Box::new(write::EditTool),
-            Box::new(write::MultiEditTool),
         ])
     }
 
@@ -188,6 +207,8 @@ impl ToolRegistry {
             Box::new(write::EditTool),
             Box::new(write::MultiEditTool),
             Box::new(bash::BashTool),
+            Box::new(background::BashOutputTool),
+            Box::new(background::KillShellTool),
         ])
     }
 
@@ -208,7 +229,12 @@ impl ToolRegistry {
                 "Write" => tools.push(Box::new(write::WriteTool)),
                 "Edit" => tools.push(Box::new(write::EditTool)),
                 "MultiEdit" => tools.push(Box::new(write::MultiEditTool)),
-                "Bash" => tools.push(Box::new(bash::BashTool)),
+                "Bash" => {
+                    tools.push(Box::new(bash::BashTool));
+                    tools.push(Box::new(background::BashOutputTool));
+                    tools.push(Box::new(background::KillShellTool));
+                }
+                "WebFetch" => tools.push(Box::new(web_fetch::WebFetchTool::default())),
                 other if served_outside_registry(other) => {
                     tracing::debug!("tool '{other}' is not a registry tool; served elsewhere");
                 }
@@ -216,6 +242,16 @@ impl ToolRegistry {
             }
         }
         Self::new(tools)
+    }
+
+    /// Append `WebSearch` when the tool list `names` has it and the user set
+    /// the address of a search server.
+    pub fn extend_web_search(&mut self, names: &[String], policy: &ToolPolicy) {
+        if let Some(base) = &policy.searxng_url
+            && names.iter().any(|name| name == "WebSearch")
+        {
+            self.tools.push(Arc::new(web_search::WebSearchTool::new(base)));
+        }
     }
 
     /// Append the gaviero MCP retrieval tools held by `server`, returning the
@@ -244,7 +280,7 @@ impl ToolRegistry {
         for spec in server.in_process_tool_specs() {
             added.push(spec.name.clone());
             self.tools
-                .push(Box::new(mcp::McpTool::new(Arc::clone(server), spec)));
+                .push(Arc::new(mcp::McpTool::new(Arc::clone(server), spec)));
         }
         added
     }
@@ -257,9 +293,7 @@ impl ToolRegistry {
     /// caller (provider row + `mcp.context7.enabled` + `mcp.permissions`), and
     /// this method is only reached when all three allow it.
     pub fn extend_context7(&mut self, base_url: &str) -> Vec<String> {
-        for tool in context7::tools(base_url) {
-            self.tools.push(tool);
-        }
+        self.extend_remote(context7::tools(base_url));
         context7::tool_names()
     }
 
@@ -274,7 +308,7 @@ impl ToolRegistry {
     /// registering it off anything else would let the tool outlive the
     /// capability it depends on.
     pub fn extend_ask(&mut self) -> Vec<String> {
-        self.tools.push(Box::new(ask::AskQuestionTool));
+        self.tools.push(Arc::new(ask::AskQuestionTool));
         vec![ask::AskQuestionTool.name().to_string()]
     }
 
@@ -284,12 +318,24 @@ impl ToolRegistry {
     /// and with them DeepSeek's prefix cache — stay byte-stable.
     pub fn extend_remote(&mut self, tools: Vec<Box<dyn Tool>>) -> Vec<String> {
         let names = tools.iter().map(|t| t.name().to_string()).collect();
-        self.tools.extend(tools);
+        self.tools.extend(tools.into_iter().map(Arc::from));
         names
     }
 
-    pub fn schemas(&self) -> Vec<Value> {
-        self.tools.iter().map(|t| t.schema()).collect()
+    /// Append one tool.
+    pub fn push(&mut self, tool: impl Tool + 'static) {
+        self.tools.push(Arc::new(tool));
+    }
+
+    /// The same tools without those whose name is `hidden`.
+    pub fn without(&self, hidden: impl Fn(&str) -> bool) -> Self {
+        let mut tools = self.tools.clone();
+        tools.retain(|tool| !hidden(tool.name()));
+        Self { tools }
+    }
+
+    pub fn schemas(&self, ctx: &ToolCtx) -> Vec<Value> {
+        self.tools.iter().map(|t| t.schema_in(ctx)).collect()
     }
 
     pub fn get(&self, name: &str) -> Option<&dyn Tool> {
@@ -477,6 +523,26 @@ mod tests {
             reg.names().contains(&"Read"),
             "dropping the allow-list must not cost the fs surface"
         );
+    }
+
+    /// Without an address there is nothing to search with, so the model must
+    /// not be offered the tool.
+    #[test]
+    fn web_search_needs_its_name_and_an_address() {
+        let with_address = ToolPolicy {
+            searxng_url: Some(Arc::new("http://127.0.0.1:8888".to_string())),
+            ..ToolPolicy::default()
+        };
+        let named = ["Read".to_string(), "WebSearch".to_string()];
+        for (names, policy, offered) in [
+            (&named[..], &with_address, vec!["Read", "WebSearch"]),
+            (&named[..], &ToolPolicy::default(), vec!["Read"]),
+            (&named[..1], &with_address, vec!["Read"]),
+        ] {
+            let mut reg = ToolRegistry::from_names(names);
+            reg.extend_web_search(names, policy);
+            assert_eq!(reg.names(), offered);
+        }
     }
 
     /// Removing the caller-side filter must not over-expose: the server's own

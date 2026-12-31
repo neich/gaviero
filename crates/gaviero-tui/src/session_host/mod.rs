@@ -2598,10 +2598,8 @@ mod tests {
     #[test]
     fn a_host_on_its_own_state_file_logs_beside_it() {
         let fallback = || PathBuf::from("default-logs");
-        assert_eq!(
-            log_dir_for(Some(Path::new("C:\\demo\\out\\session-host.json")), fallback),
-            PathBuf::from("C:\\demo\\out")
-        );
+        let folder = PathBuf::from(if cfg!(windows) { "C:\\demo\\out" } else { "/demo/out" });
+        assert_eq!(log_dir_for(Some(&folder.join("session-host.json")), fallback), folder);
         // No override, or a bare file name with no folder: the usual folder.
         assert_eq!(log_dir_for(None, fallback), PathBuf::from("default-logs"));
         assert_eq!(

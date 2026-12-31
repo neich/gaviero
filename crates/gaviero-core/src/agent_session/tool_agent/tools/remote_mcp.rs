@@ -5,6 +5,8 @@
 //! and dsh's own MCP client use, so `agent.availableTools` entries and prompts
 //! read the same for every provider — sanitised to the `[A-Za-z0-9_-]{1,64}`
 //! function-name alphabet. The call goes out under the tool's **wire** name.
+//! Gaviero's own server, reached the same way by swarm agents, is the
+//! exception: its tools keep their names ([`gaviero_tools`]).
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -73,13 +75,33 @@ pub fn tools_for(
     allowed: impl Fn(&str) -> bool,
     taken: &mut HashSet<String>,
 ) -> Vec<Box<dyn Tool>> {
+    let name = server.name().to_string();
+    wrap(server, allowed, taken, |tool| alias_for(&name, tool))
+}
+
+/// The same for gaviero's own server, whose tools keep their names
+/// (`memory_search`, …): the system prompt calls them by these.
+pub fn gaviero_tools(
+    server: Arc<RemoteMcpServer>,
+    allowed: impl Fn(&str) -> bool,
+    taken: &mut HashSet<String>,
+) -> Vec<Box<dyn Tool>> {
+    wrap(server, allowed, taken, str::to_string)
+}
+
+fn wrap(
+    server: Arc<RemoteMcpServer>,
+    allowed: impl Fn(&str) -> bool,
+    taken: &mut HashSet<String>,
+    alias: impl Fn(&str) -> String,
+) -> Vec<Box<dyn Tool>> {
     let mut out: Vec<Box<dyn Tool>> = Vec::new();
     for tool in server.tools() {
         let wire_name = tool.name.to_string();
         if !allowed(&wire_name) {
             continue;
         }
-        let alias = unique_alias(&alias_for(server.name(), &wire_name), taken);
+        let alias = unique_alias(&alias(&wire_name), taken);
         let description = tool
             .description
             .as_deref()
@@ -171,6 +193,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gavieros_own_tools_keep_their_names() {
+        let server = Arc::new(crate::mcp::client::tests::connect_echo("gaviero").await);
+        let mut taken = HashSet::new();
+        let tools = gaviero_tools(Arc::clone(&server), |_| true, &mut taken);
+        assert_eq!(tools[0].name(), "echo");
+        assert_eq!(tools[0].schema()["function"]["name"], "echo");
+        assert!(gaviero_tools(server, |tool| tool != "echo", &mut taken).is_empty());
+    }
+
+    #[tokio::test]
     async fn remote_tools_round_trip_under_their_alias() {
         let server = Arc::new(crate::mcp::client::tests::connect_echo("fixture").await);
         let mut taken = HashSet::new();
@@ -190,6 +222,8 @@ mod tests {
             auto_approve: false,
             observer: None,
             sensitive: Default::default(),
+            claims: None,
+            background: Default::default(),
         };
         let out = tool.run(json!({ "text": "ping" }), &ctx).await;
         assert!(!out.is_error, "{}", out.content);

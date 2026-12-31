@@ -331,11 +331,10 @@ pub(super) fn handle_chat_action(app: &mut App, action: Action) {
         Action::Rename => {
             app.chat_state.start_rename();
         }
-        Action::Tab if ac_active => {
+        Action::Tab | Action::Enter if ac_active => {
             app.chat_state.accept_autocomplete();
-        }
-        Action::Enter if ac_active => {
-            app.chat_state.accept_autocomplete();
+            app.chat_state.reopen_for_models();
+            app.refresh_chat_autocomplete();
         }
         Action::CursorUp if ac_active => {
             app.chat_state.autocomplete_up();
@@ -601,7 +600,10 @@ pub(super) fn handle_git_panel_action(app: &mut App, action: Action) {
                 if let Some(name) = app.git_panel.selected_branch_name()
                     && let Some(entry) = app.git_repos.get(app.git_panel.active_repo)
                 {
-                    if let Err(e) = entry.repo.checkout(&name) {
+                    let switched = app
+                        .turn_capture
+                        .host_change(|about_to_change| entry.repo.checkout(&name, about_to_change));
+                    if let Err(e) = switched {
                         app.git_panel.error_message = Some(format!("{}", e));
                     }
                     app.git_panel.refresh(&entry.repo);
@@ -649,7 +651,10 @@ pub(super) fn handle_git_panel_action(app: &mut App, action: Action) {
             if let Some(path) = app.git_panel.selected_path().map(|s| s.to_string())
                 && let Some(entry) = app.git_repos.get(app.git_panel.active_repo)
             {
-                if let Err(e) = entry.repo.discard_changes(&path) {
+                let discarded = app.turn_capture.host_change(|about_to_change| {
+                    entry.repo.discard_changes(&path, about_to_change)
+                });
+                if let Err(e) = discarded {
                     app.git_panel.error_message = Some(format!("{}", e));
                 }
                 app.git_panel.refresh(&entry.repo);
@@ -1879,6 +1884,8 @@ pub(super) fn refresh_chat_autocomplete(app: &mut App) {
         let discovered = app.chat_state.model_options().to_vec();
         app.chat_state
             .update_model_autocomplete_matches(&discovered);
+        let query = app.chat_state.autocomplete.query.clone();
+        super::llamacpp_models::ask_when_named(app, &query);
         return;
     }
 
@@ -2406,6 +2413,9 @@ pub(crate) fn dispatch_prompt_with(
     });
 
     app.chat_state.add_user_message_at(conv_idx, &prompt);
+    if let Some(message) = app.chat_state.conversations[conv_idx].messages.last_mut() {
+        message.turn_id = Some(turn_id.clone());
+    }
     // Remote projection: the prompt itself is a message the mirror must see.
     // The observer-driven `MessageComplete` path only covers the agent's
     // reply (and projects `messages.last()`, which by then is the assistant),
@@ -2832,6 +2842,8 @@ pub(crate) fn dispatch_prompt_with(
         session_read_folders: app.chat_state.conversations[conv_idx]
             .session_read_folders
             .clone(),
+        transcript: transcript_options(app, conv_idx, &turn_id, &provider_profile.provider)
+            .map(Box::new),
         ..gaviero_core::acp::session::AgentOptions::default()
     };
 
@@ -3044,6 +3056,11 @@ pub(crate) fn dispatch_prompt_with(
         )
         .as_bool()
         .unwrap_or(true);
+    let trace_writes = app.workspace.trace_writes(Some(&root));
+    let hook_files = {
+        use gaviero_core::swarm::backend::shared::{is_agy_model, is_cursor_model};
+        (is_cursor_model(&model), is_agy_model(&model))
+    };
     // The command to run on this turn's result, as it is set now.
     let check = super::turn_check::for_turn(app).unwrap_or_else(|why| {
         app.chat_state.add_system_message_at(conv_idx, &why);
@@ -3431,7 +3448,12 @@ pub(crate) fn dispatch_prompt_with(
             let scope = capture_scope.clone();
             let tid = turn_id_clone.clone();
             let cid = conv_id_clone.clone();
-            match tokio::task::spawn_blocking(move || tc.begin(&tid, Some(&cid), scope)).await {
+            let begin = move || {
+                // Before the snapshot, so that they are no change of the turn.
+                super::turn_review::write_hook_files(&tc, &scope.roots, hook_files);
+                tc.begin(&tid, Some(&cid), scope)
+            };
+            match tokio::task::spawn_blocking(begin).await {
                 Ok(Ok(handle)) => Some(handle),
                 Ok(Err(e)) => {
                     tracing::warn!("turn capture unavailable, using the Write Gate: {e:#}");
@@ -3443,32 +3465,66 @@ pub(crate) fn dispatch_prompt_with(
                 }
             }
         };
-        let turn_claims = match (&capture_handle, &claims_journal) {
-            (Some(_), Some(j)) => j
-                .register(
-                    &format!("chat-{}-{}", std::process::id(), turn_id_clone),
-                    gaviero_core::write_claims::WriterKind::ChatTurn,
-                    &format!("chat '{conv_title}'"),
-                    capture_scope.roots.clone(),
-                )
-                .map_err(|e| tracing::warn!("write claims unavailable: {e:#}"))
-                .ok(),
-            _ => None,
-        };
-        let capture_handle = capture_handle.map(|h| match (&turn_claims, &claims_journal) {
-            (Some(w), Some(j)) => {
-                let (roots, entries) = h.claim_baseline();
-                w.set_baseline(roots, entries);
-                if attribution_on {
-                    h.attribute(j.clone(), w.clone())
-                } else {
-                    h
+        let (capture_handle, turn_claims) = match (capture_handle, &claims_journal) {
+            (Some(handle), Some(j)) => {
+                let (j, roots) = (j.clone(), capture_scope.roots.clone());
+                let id = format!("chat-{}-{}", std::process::id(), turn_id_clone);
+                let label = format!("chat '{conv_title}'");
+                let conv = conv_id_clone.clone();
+                // It clears out what old writers left, and works out the key of
+                // every file.
+                let registered = tokio::task::spawn_blocking(move || {
+                    let kind = gaviero_core::write_claims::WriterKind::ChatTurn;
+                    let writer = match j.register_for(&id, kind, &label, roots, Some(&conv)) {
+                        Ok(writer) => writer,
+                        Err(e) => {
+                            tracing::warn!("write claims unavailable: {e:#}");
+                            return (handle, None);
+                        }
+                    };
+                    let (roots, entries) = handle.claim_baseline();
+                    writer.set_baseline(roots, entries);
+                    let handle = match attribution_on {
+                        true => handle.attribute(j, writer.clone()),
+                        false => handle,
+                    };
+                    (handle, Some(writer))
+                });
+                match registered.await {
+                    Ok((handle, writer)) => (Some(handle), writer),
+                    Err(e) => {
+                        tracing::warn!("turn capture task failed, using the Write Gate: {e}");
+                        (None, None)
+                    }
                 }
             }
-            _ => h,
-        });
+            (handle, _) => (handle, None),
+        };
+        // From here on the kernel tells which files the agent's processes
+        // write. When that cannot start, the agent runs without it.
+        let mut traced = false;
+        if trace_writes && let Some(w) = turn_claims.clone() {
+            let scope = capture_scope.clone();
+            let started = tokio::task::spawn_blocking(move || w.start_tracing(&scope)).await;
+            traced = started.unwrap_or(false);
+        }
+        let watched = turn_claims.clone().filter(|_| traced);
+        let shared = match (&watched, &claims_journal) {
+            (Some(w), Some(j)) if attribution_on => Some(
+                gaviero_core::write_claims::SharedWriteWatch::new(j.clone(), w.clone()),
+            ),
+            _ => None,
+        };
         let mut options = options;
         options.host_capture = capture_handle.is_some();
+        // The session traces what it starts. The turn review looks after the
+        // files of others (`attribute` above), so there is nothing to consume.
+        options.claims = turn_claims.clone().map(|writer| {
+            gaviero_core::write_claims::ClaimHandle {
+                writer,
+                consume: false,
+            }
+        });
         if options.host_capture {
             // Gate-routed writes (Ollama file blocks, ACP fs) land immediately
             // and are reviewed with the rest of the turn.
@@ -3528,6 +3584,8 @@ pub(crate) fn dispatch_prompt_with(
                 None
             }
             r = session.send_turn(turn) => Some((session, r)),
+            // Ends with this `select!`, however the turn ends.
+            never = watch_writes(tx.clone(), conv_id.clone(), watched, shared) => match never {},
         };
         if let Some((session, result)) = send_result {
             if let Err(e) = result {
@@ -3592,18 +3650,11 @@ pub(crate) fn dispatch_prompt_with(
                             between_turns,
                         )),
                     );
-                    if let Some(content) = left_out_notice(&end.set.left_out) {
-                        let _ = tx.send(Event::MessageComplete {
+                    let warnings = end.set.warnings.iter().map(|w| format!("⚠ {w}"));
+                    for message in left_out_notice(&end.set.left_out).into_iter().chain(warnings) {
+                        let _ = tx.send(Event::ConversationNote {
                             conv_id: conv_id.clone(),
-                            role: "system".to_string(),
-                            content,
-                        });
-                    }
-                    for w in &end.set.warnings {
-                        let _ = tx.send(Event::MessageComplete {
-                            conv_id: conv_id.clone(),
-                            role: "system".to_string(),
-                            content: format!("⚠ {w}"),
+                            message,
                         });
                     }
                     if !end.set.is_empty() {
@@ -3706,6 +3757,27 @@ pub(crate) fn dispatch_prompt_with(
     Ok(turn_id)
 }
 
+/// Where the turn that is starting saves its tool calls, and which earlier
+/// ones it continues. Only gaviero's own loop needs this: the other providers
+/// keep the conversation themselves.
+fn transcript_options(
+    app: &App,
+    conv_idx: usize,
+    turn_id: &str,
+    provider: &str,
+) -> Option<gaviero_core::acp::session::TranscriptOptions> {
+    gaviero_core::agent_session::tool_agent::config::ApiDialect::from_provider(provider)?;
+    let conv_id = &app.chat_state.conversations[conv_idx].id;
+    let path = gaviero_core::session_state::transcript_path(&app.workspace_key(), conv_id)?;
+    let mut replayed = app.chat_state.context_turn_ids_at(conv_idx);
+    replayed.retain(|(_, id)| id != turn_id);
+    Some(gaviero_core::acp::session::TranscriptOptions {
+        path,
+        turn_id: turn_id.to_string(),
+        replayed,
+    })
+}
+
 /// The skills in a turn's prompt for its history record: the first `called`
 /// were named by the user, the rest attached by their path rule.
 fn skills_used(
@@ -3722,20 +3794,92 @@ fn skills_used(
         .collect()
 }
 
+/// Look once a second, while the turn of `writer` runs, whether another agent
+/// changes the same files (`shared`) and whether the tracer still works, and
+/// say so in the conversation. Does not end by itself.
+async fn watch_writes(
+    tx: mpsc::UnboundedSender<Event>,
+    conv_id: String,
+    writer: Option<std::sync::Arc<gaviero_core::write_claims::ClaimWriter>>,
+    mut shared: Option<gaviero_core::write_claims::SharedWriteWatch>,
+) -> std::convert::Infallible {
+    let Some(writer) = writer else {
+        match std::future::pending::<std::convert::Infallible>().await {}
+    };
+    let note = |message: String| {
+        let conv_id = conv_id.clone();
+        let _ = tx.send(Event::ConversationNote { conv_id, message });
+    };
+    let mut told_dead = false;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let (watch, w) = (shared.take(), writer.clone());
+        let look = move || {
+            let mut watch = watch;
+            let found = watch.as_mut().map(|watch| watch.poll()).unwrap_or_default();
+            (watch, found, w.tracer_died())
+        };
+        let Ok((watch, found, dead)) = tokio::task::spawn_blocking(look).await else {
+            tracing::warn!("looking for files that two agents change failed");
+            continue;
+        };
+        shared = watch;
+        shared_write_notes(&found).into_iter().for_each(&note);
+        if dead && !told_dead {
+            told_dead = true;
+            note(TRACER_DIED.to_string());
+        }
+    }
+}
+
+const TRACER_DIED: &str = "⚠ The write tracer stopped, so this agent can no longer write files. \
+                           Stop the turn and send the prompt again.";
+
+/// One line per agent that changes the same files as this conversation's.
+fn shared_write_notes(found: &[gaviero_core::write_claims::SharedWrite]) -> Vec<String> {
+    found
+        .chunk_by(|a, b| a.with == b.with)
+        .map(|files| {
+            let names: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+            format!(
+                "⚠ {} is changing the same files as this agent: {}. \
+                 The review will show who changed which line.",
+                files[0].with,
+                some_names(&names)
+            )
+        })
+        .collect()
+}
+
 /// The conversation's system line for the changes left out of a turn's
 /// review because another writer provably made them.
 fn left_out_notice(left_out: &[gaviero_core::turn_capture::LeftOut]) -> Option<String> {
     if left_out.is_empty() {
         return None;
     }
-    let labels: std::collections::BTreeSet<&str> =
-        left_out.iter().map(|l| l.writer.as_str()).collect();
+    let mut by_writer: std::collections::BTreeMap<_, Vec<&str>> = Default::default();
+    for l in left_out {
+        // Agents first, what nobody can be asked about last.
+        let outside = l.writer == gaviero_core::turn_capture::OUTSIDE;
+        by_writer.entry((outside, l.writer.as_str())).or_default().push(&l.rel);
+    }
+    let parts: Vec<String> = by_writer
+        .into_iter()
+        .map(|((_, writer), files)| format!("{} ({writer})", some_names(&files)))
+        .collect();
     let n = left_out.len();
     let s = if n == 1 { "" } else { "s" };
-    Some(format!(
-        "{n} file{s} left out of this review — changed by {}",
-        labels.into_iter().collect::<Vec<_>>().join(", ")
-    ))
+    Some(format!("{n} file{s} left out of this review: {}", parts.join("; ")))
+}
+
+/// The first five of `names`, and how many more there are.
+fn some_names(names: &[&str]) -> String {
+    const SHOWN: usize = 5;
+    let shown = names[..names.len().min(SHOWN)].join(", ");
+    match names.len().saturating_sub(SHOWN) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
 }
 
 /// History form of a turn's change set (`files_changed` record).
@@ -4556,6 +4700,369 @@ mod tests {
             "gated-batch, lint (by path)"
         );
         assert!(super::skills_used(&[], 0).is_empty());
+    }
+
+    /// A llama-server that asks for `note.txt` in its first answer and says
+    /// "done" from then on. Returns its base URL and the chat requests it got.
+    fn fake_llama_server() -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        use std::io::{BufRead, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut head = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    head.push(line.to_ascii_lowercase());
+                }
+                let length = head.iter().find_map(|l| l.strip_prefix("content-length:"));
+                let mut body = vec![0u8; length.map_or(0, |l| l.trim().parse().unwrap())];
+                reader.read_exact(&mut body).unwrap();
+                let (status, answer) = if head[0].contains("/chat/completions") {
+                    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let has_result = request["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|m| m["role"] == "tool");
+                    seen.lock().unwrap().push(request);
+                    let delta = if has_result {
+                        serde_json::json!({ "content": "done" })
+                    } else {
+                        serde_json::json!({ "tool_calls": [{
+                            "index": 0, "id": "call", "type": "function",
+                            "function": { "name": "Read", "arguments": "{\"file_path\":\"note.txt\"}" }
+                        }] })
+                    };
+                    let chunk = serde_json::json!({
+                        "choices": [{ "index": 0, "delta": delta, "finish_reason": "stop" }]
+                    });
+                    ("200 OK", format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+                } else {
+                    ("404 Not Found", String::new())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+            }
+        });
+        (url, requests)
+    }
+
+    /// Two turns through the dispatch: the second one sends what the first
+    /// one read, in the place where it was read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_next_prompt_sends_the_tool_results_of_the_last_one() {
+        let (url, requests) = fake_llama_server();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".gaviero")).unwrap();
+        let settings = serde_json::json!({ "providers": { "llamacpp": { "baseUrl": url } } });
+        std::fs::write(dir.path().join(".gaviero/settings.json"), settings.to_string()).unwrap();
+        std::fs::write(dir.path().join("note.txt"), "the word is quartz\n").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let workspace = gaviero_core::workspace::Workspace::single_folder(dir.path().to_path_buf());
+        let mut app = crate::app::App::new(workspace, tx);
+        app.chat_state.agent_settings.model = "llamacpp:dispatch-test".into();
+        let conv = app.chat_state.conversations[0].id.clone();
+        // It was there before the turns were kept.
+        app.chat_state.add_user_message_at(0, "an old question");
+
+        let mut turns = Vec::new();
+        for prompt in ["read the note", "what is the word?"] {
+            let turn = super::dispatch_prompt_core(&mut app, &conv, prompt.into(), vec![], false);
+            turns.push(turn.unwrap());
+            while !app.acp_tasks.is_empty() {
+                let event = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv());
+                app.handle_event(event.await.expect("no event for 30 s").unwrap());
+            }
+            app.chat_state.add_system_message_at(0, "a note between the turns");
+        }
+
+        let requests = requests.lock().unwrap().clone();
+        let [_, _, second_turn] = requests.as_slice() else {
+            panic!("a call, its answer and one more answer: {requests:#?}");
+        };
+        let messages = second_turn["messages"].as_array().unwrap();
+        let roles: Vec<&str> = messages.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(
+            roles,
+            ["system", "user", "user", "assistant", "tool", "assistant", "user"],
+            "{messages:#?}"
+        );
+        assert_eq!(messages[1]["content"], "an old question");
+        assert!(messages[4]["content"].as_str().unwrap().contains("quartz"));
+        let ids = app.chat_state.context_turn_ids_at(0);
+        assert_eq!(ids, [(1, turns[0].clone()), (3, turns[1].clone())]);
+        cleanup_session(dir.path());
+    }
+
+    #[test]
+    fn only_gavieros_own_loop_saves_a_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = chat_app(dir.path());
+        for provider in ["claude", "codex", "cursor", "ollama", "dsh", "agy"] {
+            assert!(super::transcript_options(&app, 0, "t", provider).is_none(), "{provider}");
+        }
+        for provider in ["llamacpp", "deepseek"] {
+            let options = super::transcript_options(&app, 0, "t", provider).unwrap();
+            assert!(!options.path.starts_with(dir.path()), "never in the workspace");
+        }
+    }
+
+    #[test]
+    fn left_out_files_are_named_per_writer() {
+        let left_out = |files: &[(&str, &str)]| -> Vec<gaviero_core::turn_capture::LeftOut> {
+            let of = |(rel, writer): &(&str, &str)| gaviero_core::turn_capture::LeftOut {
+                rel: rel.to_string(),
+                root: "/ws".into(),
+                writer: writer.to_string(),
+            };
+            files.iter().map(of).collect()
+        };
+        assert_eq!(super::left_out_notice(&[]), None);
+        assert_eq!(
+            super::left_out_notice(&left_out(&[
+                ("Cargo.lock", gaviero_core::turn_capture::OUTSIDE),
+                ("src/b.rs", "chat 'opus-2'"),
+                ("src/c.rs", "chat 'opus-2'"),
+            ]))
+            .unwrap(),
+            "3 files left out of this review: src/b.rs, src/c.rs (chat 'opus-2'); \
+             Cargo.lock (a program outside gaviero)"
+        );
+        let many = ["1", "2", "3", "4", "5", "6", "7"].map(|n| (n, "SWARM 'x'"));
+        assert_eq!(
+            super::left_out_notice(&left_out(&many)).unwrap(),
+            "7 files left out of this review: 1, 2, 3, 4, 5 and 2 more (SWARM 'x')"
+        );
+        assert_eq!(
+            super::left_out_notice(&left_out(&many[..1])).unwrap(),
+            "1 file left out of this review: 1 (SWARM 'x')"
+        );
+    }
+
+    #[test]
+    fn a_shared_file_warning_names_the_agent_and_five_files() {
+        let shared = |with: &str, path: &str| gaviero_core::write_claims::SharedWrite {
+            with: with.into(),
+            path: path.into(),
+        };
+        assert!(super::shared_write_notes(&[]).is_empty());
+        let mut found = vec![shared("chat 'opus-2'", "src/a.rs"), shared("chat 'opus-2'", "src/b.rs")];
+        found.extend((1..=7).map(|n| shared("gaviero-cli 'fix' · u1", &n.to_string())));
+        assert_eq!(
+            super::shared_write_notes(&found),
+            [
+                "⚠ chat 'opus-2' is changing the same files as this agent: src/a.rs, src/b.rs. \
+                 The review will show who changed which line.",
+                "⚠ gaviero-cli 'fix' · u1 is changing the same files as this agent: \
+                 1, 2, 3, 4, 5 and 2 more. The review will show who changed which line.",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_running_turn_is_told_that_another_agent_changes_its_file() {
+        use gaviero_core::write_claims::{ClaimJournal, SharedWriteWatch, WriterKind};
+        let dir = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(dir.path()).unwrap().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        let journal = ClaimJournal::at(dir.path().join("claims"));
+        let turn = |id: &str| {
+            let label = format!("chat '{id}'");
+            journal.register(id, WriterKind::ChatTurn, &label, vec![ws.clone()]).unwrap()
+        };
+        let (own, other) = (turn("own"), turn("opus-2"));
+        for w in [&own, &other] {
+            w.record_before(&ws.join("a.txt"));
+            std::fs::write(ws.join("a.txt"), w.id()).unwrap();
+        }
+        let watch = SharedWriteWatch::new(journal.clone(), own.clone());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let watching = super::watch_writes(tx, "conv".into(), Some(own), Some(watch));
+        // Two rounds, and it is told once.
+        let ended = tokio::time::timeout(std::time::Duration::from_millis(2600), watching).await;
+        assert!(ended.is_err());
+        match rx.try_recv().unwrap() {
+            crate::event::Event::ConversationNote { conv_id, message } => {
+                assert_eq!(conv_id, "conv");
+                assert!(message.contains("chat 'opus-2'") && message.contains("a.txt"), "{message}");
+            }
+            _ => panic!("another event"),
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// The warning comes while the reply is written: it must not end it, split
+    /// it or get lost when the turn is over.
+    #[test]
+    fn a_note_leaves_the_running_reply_alone() {
+        use crate::event::Event;
+        use crate::panels::agent_chat::ChatRole;
+        use gaviero_remote::envelope::ServerFrame;
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = chat_app(dir.path());
+        let conv_id = app.chat_state.conversations[0].id.clone();
+        let done = |role: &str, content: &str| Event::MessageComplete {
+            conv_id: conv_id.clone(),
+            role: role.into(),
+            content: content.into(),
+        };
+        let note = |message: &str| Event::ConversationNote {
+            conv_id: conv_id.clone(),
+            message: message.into(),
+        };
+        // What the phone got since the last call.
+        let on_phone = |app: &mut crate::app::App| -> Vec<String> {
+            let frames = std::mem::take(&mut app.remote.pending_frames);
+            let text = |f: &ServerFrame| match f {
+                ServerFrame::MessageComplete(m) => Some(m.message.content.clone()),
+                _ => None,
+            };
+            frames.iter().filter_map(text).collect()
+        };
+        app.chat_state.add_user_message_at(0, "prompt");
+        app.chat_state.conversations[0].is_streaming = true;
+        app.chat_state.append_stream_chunk_to(&conv_id, "One. ");
+        let handle = crate::app::controller::handle_event;
+        handle(&mut app, note("⚠ first"));
+        assert!(app.chat_state.conversations[0].is_streaming);
+        assert_eq!(on_phone(&mut app), ["⚠ first"]);
+        app.chat_state.append_stream_chunk_to(&conv_id, "Two.");
+        app.chat_state.add_tool_call_to(&conv_id, "Edit");
+        app.chat_state.background_task_started_to(&conv_id, "task_1", "search");
+        app.remote.pending_frames.clear();
+        handle(&mut app, done("assistant", "One. Two."));
+        // The line below the reply is there already; the last one is new.
+        let tasks = app.chat_state.conversations[0].messages.last().unwrap().content.clone();
+        assert!(tasks.contains("Background task this turn"), "{tasks}");
+        assert_eq!(on_phone(&mut app), ["One. Two.", &tasks]);
+        handle(&mut app, done("system", "Error: x"));
+        assert_eq!(on_phone(&mut app), ["Error: x"]);
+        handle(&mut app, note("⚠ second"));
+        handle(&mut app, note("⚠ third"));
+        assert_eq!(on_phone(&mut app), ["⚠ second", "⚠ third"]);
+        handle(&mut app, done("system", "Error: y"));
+
+        let messages = &app.chat_state.conversations[0].messages;
+        let got: Vec<_> = messages.iter().map(|m| (m.role.clone(), m.content.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                (ChatRole::User, "prompt"),
+                (ChatRole::Assistant, "One. Two."),
+                (ChatRole::System, "⚠ first"),
+                (ChatRole::System, tasks.as_str()),
+                (ChatRole::System, "Error: x"),
+                (ChatRole::System, "⚠ second"),
+                (ChatRole::System, "⚠ third"),
+                (ChatRole::System, "Error: y"),
+            ]
+        );
+        cleanup_session(&app.workspace_key());
+    }
+
+    /// A command sent while a reply is written stands below it, and the reply
+    /// is not there twice.
+    #[test]
+    fn a_command_sent_meanwhile_leaves_the_running_reply_alone() {
+        use crate::event::Event;
+        use crate::panels::agent_chat::ChatRole;
+        let dir = tempfile::tempdir().unwrap();
+        for more in [None, Some("ond")] {
+            let mut app = chat_app(dir.path());
+            let conv_id = app.chat_state.conversations[0].id.clone();
+            app.chat_state.add_user_message_at(0, "prompt");
+            app.chat_state.conversations[0].is_streaming = true;
+            app.chat_state.append_stream_chunk_to(&conv_id, "Sec");
+            let sent = crate::app::remote::apply_remote_slash(&mut app, &conv_id, "/skills", true);
+            assert!(sent.is_ok());
+            if let Some(text) = more {
+                app.chat_state.append_stream_chunk_to(&conv_id, text);
+            }
+            let done = Event::MessageComplete {
+                conv_id,
+                role: "assistant".into(),
+                content: "Second.".into(),
+            };
+            crate::app::controller::handle_event(&mut app, done);
+            let messages = &app.chat_state.conversations[0].messages;
+            let got: Vec<_> = messages.iter().map(|m| (m.role.clone(), m.content.as_str())).collect();
+            assert_eq!(got.len(), 4, "{more:?}: {got:?}");
+            assert_eq!(
+                got[..3],
+                [
+                    (ChatRole::User, "prompt"),
+                    (ChatRole::Assistant, "Second."),
+                    (ChatRole::User, "/skills"),
+                ]
+            );
+            assert_eq!(got[3].0, ChatRole::System);
+            cleanup_session(&app.workspace_key());
+        }
+    }
+
+    /// The reply of the turn before is not this turn's: it stays as it is, and
+    /// the phone does not get it again.
+    #[test]
+    fn a_turn_without_a_reply_leaves_the_earlier_one_alone() {
+        use crate::event::Event;
+        use crate::panels::agent_chat::ChatRole;
+        use gaviero_remote::envelope::ServerFrame;
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = chat_app(dir.path());
+        let conv_id = app.chat_state.conversations[0].id.clone();
+        // Finish a turn, and see what the phone gets.
+        let finish = |app: &mut crate::app::App, role: &str, content: &str| -> Vec<String> {
+            app.remote.pending_frames.clear();
+            let done = Event::MessageComplete {
+                conv_id: conv_id.clone(),
+                role: role.into(),
+                content: content.into(),
+            };
+            crate::app::controller::handle_event(app, done);
+            let frames = std::mem::take(&mut app.remote.pending_frames);
+            let text = |f: &ServerFrame| match f {
+                ServerFrame::MessageComplete(m) => Some(m.message.content.clone()),
+                _ => None,
+            };
+            frames.iter().filter_map(text).collect()
+        };
+        app.chat_state.add_user_message_at(0, "one");
+        app.chat_state.append_stream_chunk_to(&conv_id, "First");
+        assert_eq!(finish(&mut app, "assistant", "First."), ["First."]);
+        app.chat_state.add_user_message_at(0, "two");
+        assert_eq!(finish(&mut app, "assistant", ""), [""; 0]);
+        // Nothing of this one was streamed.
+        app.chat_state.add_user_message_at(0, "three");
+        assert_eq!(finish(&mut app, "assistant", "Third."), ["Third."]);
+        assert_eq!(finish(&mut app, "system", "Error: x"), ["Error: x"]);
+        assert_eq!(finish(&mut app, "system", ""), [""; 0]);
+
+        let messages = &app.chat_state.conversations[0].messages;
+        let got: Vec<_> = messages.iter().map(|m| (m.role.clone(), m.content.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                (ChatRole::User, "one"),
+                (ChatRole::Assistant, "First."),
+                (ChatRole::User, "two"),
+                (ChatRole::User, "three"),
+                (ChatRole::Assistant, "Third."),
+                (ChatRole::System, "Error: x"),
+            ]
+        );
+        cleanup_session(&app.workspace_key());
     }
 
     #[test]

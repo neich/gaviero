@@ -327,6 +327,9 @@ pub enum Event {
     /// The post-turn egress scan found a secret-looking value in a request a
     /// provider sent for this conversation.
     EgressWarning { conv_id: String, message: String },
+    /// A system line for a conversation, whether its agent works or not: unlike
+    /// [`Event::MessageComplete`] it ends no reply and replaces no line.
+    ConversationNote { conv_id: String, message: String },
     /// `agent.network.mode = "ask"`: may `provider` reach `host`? Answered
     /// through the active conversation's permission overlay.
     EgressAsk {
@@ -334,6 +337,9 @@ pub enum Event {
         host: String,
         respond: tokio::sync::oneshot::Sender<bool>,
     },
+    /// What the llama.cpp server said when the `/model` list asked for its
+    /// models.
+    LlamacppModels(crate::app::llamacpp_models::LlamacppModels),
 
     // Internal
     Tick,

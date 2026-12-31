@@ -145,6 +145,8 @@ mod tests {
             auto_approve: false,
             observer: None,
             sensitive: crate::scope_enforcer::SensitivePolicy::default(),
+            claims: None,
+            background: Default::default(),
         };
 
         let out = GrepTool
@@ -166,6 +168,8 @@ mod tests {
             auto_approve: false,
             observer: None,
             sensitive,
+            claims: None,
+            background: Default::default(),
         }
     }
 
@@ -203,6 +207,8 @@ mod tests {
             auto_approve: false,
             observer: None,
             sensitive: crate::scope_enforcer::SensitivePolicy::default(),
+            claims: None,
+            background: Default::default(),
         };
         let out = GrepTool.run(json!({ "pattern": "zzz" }), &ctx).await;
         assert!(!out.is_error);

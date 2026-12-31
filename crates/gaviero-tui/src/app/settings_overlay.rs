@@ -186,6 +186,7 @@ pub(super) fn handle_settings_command(app: &mut App, line: &str) {
             ));
             return;
         }
+        super::turn_review::host_write_begins(app, &path);
         let created = path
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)

@@ -50,6 +50,8 @@ async fn main() -> anyhow::Result<()> {
         auto_approve: false,
         observer: None,
         sensitive: Default::default(),
+        claims: None,
+        background: Default::default(),
     };
 
     for call in calls {

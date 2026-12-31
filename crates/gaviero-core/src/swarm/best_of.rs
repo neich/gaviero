@@ -501,6 +501,7 @@ async fn pick(
         exposed_tools: ctx.exposed_tools.map(<[String]>::to_vec),
         write_gate: None,
         claims: None,
+        mcp: None,
     };
     let backend = (ctx.backend_for)(unit)?;
     let answer = tokio::time::timeout(

@@ -42,6 +42,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::shell_words::{self, Piece, Redirect, Scan, Segment, Word};
@@ -80,7 +81,8 @@ pub const DEFAULT_BASH_ALLOWLIST: &[&str] = &[
     "echo",
 ];
 
-/// Bash command gating policy.
+/// Bash command gating policy, and what the host resolved for the web tools of
+/// the in-process agent.
 #[derive(Clone, Debug)]
 pub struct ToolPolicy {
     /// Prefixes that may run without a permission prompt (when not denylisted).
@@ -92,6 +94,10 @@ pub struct ToolPolicy {
     pub approved_tools: Vec<String>,
     pub timeout: Duration,
     pub output_cap: usize,
+    /// `agent.toolAgent.searxngUrl` without a trailing `/`. `None`: no web
+    /// search. One pointer wide, because `AgentOptions` holds the policy and
+    /// is cloned for every turn.
+    pub searxng_url: Option<Arc<String>>,
 }
 
 impl Default for ToolPolicy {
@@ -102,6 +108,7 @@ impl Default for ToolPolicy {
             approved_tools: Vec::new(),
             timeout: Duration::from_secs(DEFAULT_BASH_TIMEOUT_SECS),
             output_cap: DEFAULT_BASH_OUTPUT_CAP,
+            searxng_url: None,
         }
     }
 }
@@ -138,6 +145,8 @@ impl ToolPolicy {
     /// - Legacy: `providers.deepseek.bash.*` (allowlist / timeout / output
     ///   cap), consulted only when the `agent.permissions.bash.*` key is
     ///   absent at every cascade level
+    /// - `agent.toolAgent.searxngUrl` — for `WebSearch`; read here because
+    ///   this value is what reaches chat and swarm alike
     pub fn from_workspace(workspace: &Workspace, root: Option<&Path>) -> Self {
         // New key at any level → legacy key at any level → built-in default.
         let resolve = |key: &str, legacy: &str| -> serde_json::Value {
@@ -171,6 +180,10 @@ impl ToolPolicy {
         .map(|cap| cap as usize)
         .unwrap_or(DEFAULT_BASH_OUTPUT_CAP);
         let (_, approved_tools) = workspace.resolve_agent_tools(root);
+        let searxng_url = workspace
+            .resolve_setting_opt(settings::AGENT_TOOL_AGENT_SEARXNG_URL, root)
+            .and_then(|value| parse_searxng_url(&value))
+            .map(Arc::new);
 
         Self {
             allowlist,
@@ -178,6 +191,7 @@ impl ToolPolicy {
             approved_tools,
             timeout,
             output_cap,
+            searxng_url,
         }
     }
 
@@ -267,6 +281,51 @@ impl ToolPolicy {
             _ => Err("permission denied".to_string()),
         }
     }
+
+    /// Whether the model may use `tool` on `subject` (a URL, a search):
+    /// approved for this turn or in `agent.approvedTools`, else the user is
+    /// asked. `observer` is `None` where nobody can answer.
+    pub async fn gate_tool(
+        &self,
+        tool: &str,
+        subject: &str,
+        input: &serde_json::Value,
+        auto_approve: bool,
+        observer: Option<&dyn AcpObserver>,
+    ) -> Result<(), String> {
+        if auto_approve || self.approved_tools.iter().any(|t| t == tool) {
+            return Ok(());
+        }
+        let Some(observer) = observer else {
+            return Err(format!(
+                "{tool} needs the user's permission and nobody can give it here. \
+                 The user can allow it with \"{tool}\" in agent.approvedTools."
+            ));
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        observer.on_permission_request(tool, subject, input, tx);
+        match rx.await {
+            Ok(decision) if decision.is_allow() => Ok(()),
+            _ => Err("permission denied".to_string()),
+        }
+    }
+}
+
+/// `agent.toolAgent.searxngUrl` as it is used: no spaces around it, no `/` at
+/// its end. `None` when it is empty or not a web address.
+fn parse_searxng_url(value: &serde_json::Value) -> Option<String> {
+    let url = value.as_str().unwrap_or_default().trim().trim_end_matches('/');
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return Some(url.to_string());
+    }
+    if !url.is_empty() || !(value.is_null() || value.is_string()) {
+        tracing::warn!(
+            "{} must be a web address such as http://127.0.0.1:8888, not {value}; \
+             there is no web search",
+            settings::AGENT_TOOL_AGENT_SEARXNG_URL
+        );
+    }
+    None
 }
 
 /// Pre-`agent.permissions.bash` keys, still honoured when the new key is
@@ -2021,6 +2080,69 @@ mod tests {
             ..ToolPolicy::default()
         };
         assert!(p.bash_tool_approved());
+    }
+
+    #[test]
+    fn the_search_address_comes_from_the_cascade_and_must_be_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("member");
+        for (root, url) in [(dir.path(), "http://outer:1/"), (&folder, "https://inner:2/x//")] {
+            std::fs::create_dir_all(root.join(".gaviero")).unwrap();
+            let settings = serde_json::json!({ "agent": { "toolAgent": { "searxngUrl": url } } });
+            std::fs::write(root.join(".gaviero/settings.json"), settings.to_string()).unwrap();
+        }
+        let address = |policy: ToolPolicy| policy.searxng_url.map(|url| url.to_string());
+        assert_eq!(address(ToolPolicy::resolve(&folder)).as_deref(), Some("https://inner:2/x"));
+        std::fs::remove_file(folder.join(".gaviero/settings.json")).unwrap();
+        let file = dir.path().join("w.gaviero-workspace");
+        std::fs::write(&file, r#"{ "folders": [{ "path": "member" }] }"#).unwrap();
+        let workspace = Workspace::load(&file).unwrap();
+        let policy = ToolPolicy::from_workspace(&workspace, Some(&folder));
+        assert_eq!(address(policy).as_deref(), Some("http://outer:1"));
+
+        for (value, want) in [
+            (serde_json::json!("  http://127.0.0.1:8888/ "), Some("http://127.0.0.1:8888")),
+            (serde_json::json!(""), None),
+            (serde_json::json!("127.0.0.1:8888"), None),
+            (serde_json::json!("file:///etc"), None),
+            (serde_json::json!(8888), None),
+            (serde_json::Value::Null, None),
+        ] {
+            assert_eq!(parse_searxng_url(&value).as_deref(), want, "{value}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_asks_unless_it_is_approved() {
+        let approved = ToolPolicy {
+            approved_tools: vec!["WebFetch".into()],
+            ..ToolPolicy::default()
+        };
+        let plain = ToolPolicy::default();
+        let input = serde_json::json!({ "url": "http://x" });
+        let asked = |allow| ScriptingObserver { allow, prompted: Default::default() };
+
+        // Approved for the turn, or by the settings: nobody is asked.
+        let obs = asked(false);
+        let ok = plain.gate_tool("WebFetch", "http://x", &input, true, Some(&obs)).await;
+        assert_eq!(ok, Ok(()));
+        let ok = approved.gate_tool("WebFetch", "http://x", &input, false, Some(&obs)).await;
+        assert_eq!(ok, Ok(()));
+        assert!(obs.prompted.lock().unwrap().is_empty());
+        // That name only.
+        let no = approved.gate_tool("WebSearch", "x", &input, false, Some(&obs)).await;
+        assert_eq!(no, Err("permission denied".to_string()));
+
+        for (allow, want) in [(true, Ok(())), (false, Err("permission denied".to_string()))] {
+            let obs = asked(allow);
+            let got = plain.gate_tool("WebFetch", "http://x", &input, false, Some(&obs)).await;
+            assert_eq!(got, want);
+            assert_eq!(*obs.prompted.lock().unwrap(), ["WebFetch:http://x"]);
+        }
+
+        let no = plain.gate_tool("WebFetch", "http://x", &input, false, None).await.unwrap_err();
+        assert!(no.contains("\"WebFetch\" in agent.approvedTools"), "{no}");
+        assert_eq!(approved.gate_tool("WebFetch", "http://x", &input, false, None).await, Ok(()));
     }
 
     #[tokio::test]

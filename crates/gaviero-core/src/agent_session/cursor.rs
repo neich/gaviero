@@ -98,6 +98,8 @@ pub struct CursorSession {
     exposed_tools: Option<Vec<String>>,
     /// `AgentOptions::host_capture` — see `ClaudeSession::host_capture`.
     host_capture: bool,
+    /// `AgentOptions::claims`: the turn's writer, which traces the process.
+    claims: Option<crate::write_claims::ClaimHandle>,
     /// One-shot Cursor reach warning (plan P0.4: warn-only, no argv switch).
     reach_warned: AtomicBool,
 }
@@ -143,6 +145,7 @@ impl CursorSession {
             bash_approved,
             exposed_tools: args.options.exposed_tools.clone(),
             host_capture: args.options.host_capture,
+            claims: args.options.claims,
             reach_warned: AtomicBool::new(false),
         }
     }
@@ -268,14 +271,21 @@ impl CursorSession {
         // user pre-approved the turn (`/autoapprove`); otherwise the
         // translated allowlist is the only shell Cursor will run.
         let force_shell = turn.auto_approve || self.bash_approved;
-        // Read policy: Cursor honours hooks, not `cli.json` Read denies. The
-        // TUI writes the file at startup (a host write, before any turn), so
-        // this call is normally a no-op and never shows up in TURN REVIEW.
-        if let Err(e) = crate::agent_guard::cursor::ensure_cursor_hooks(
+        // Read policy: Cursor honours hooks, not `cli.json` Read denies. With
+        // host capture the TUI has written the file before the turn (a host
+        // write), so this call is normally a no-op and never shows up in TURN
+        // REVIEW.
+        match crate::agent_guard::cursor::ensure_cursor_hooks(
             &self.workspace_root,
             &crate::mcp::resolver::resolve_cli_binary(),
         ) {
-            tracing::warn!(error = %e, "cursor: could not write .cursor/hooks.json");
+            Ok(changed) => {
+                let claims = self.claims.as_ref().filter(|_| !self.host_capture);
+                if let (Some(path), Some(c)) = (changed, claims) {
+                    c.writer.record(&crate::write_claims::FileWrite::unknown(path));
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "cursor: could not write .cursor/hooks.json"),
         }
         let mut cmd = crate::util::spawn::agent_command("agent");
         for arg in cursor_argv(
@@ -294,6 +304,9 @@ impl CursorSession {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
+        if let Some(c) = &self.claims {
+            c.writer.trace_command(&mut cmd);
+        }
         let mut child = cmd.spawn().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 anyhow::anyhow!(

@@ -278,65 +278,9 @@ pub(super) fn handle_review_action(app: &mut App, action: &Action) -> bool {
 /// open buffer pointing at that file, and finalize the write gate. Used by
 /// the `f` key in review and by the quit-confirm "accept & quit" path.
 pub(super) fn finalize_current_review(app: &mut App) {
-    let review = match app.diff_review.take() {
-        Some(r) => r,
-        None => return,
-    };
-    let mut proposal = review.proposal;
-    for hunk in &mut proposal.structural_hunks {
-        if hunk.status == gaviero_core::types::HunkStatus::Pending {
-            hunk.status = gaviero_core::types::HunkStatus::Accepted;
-        }
+    if let Some(review) = app.diff_review.take() {
+        finalize_gate_proposal(app, review.proposal);
     }
-    let is_deletion = proposal.is_deletion;
-    let content = gaviero_core::write_gate::assemble_final_content(&proposal);
-    let path = proposal.file_path.clone();
-    let expected_old = if proposal.original_content.is_empty() && !path.exists() {
-        None
-    } else {
-        Some(proposal.original_content.as_str())
-    };
-
-    match apply_proposal_to_disk(&path, expected_old, &content, is_deletion) {
-        ApplyOutcome::Written => {
-            super::turn_review::note_host_write(app, &path);
-            for buf in &mut app.buffers {
-                if buf.path.as_deref() == Some(path.as_path()) {
-                    let _ = buf.reload();
-                }
-            }
-        }
-        ApplyOutcome::Stale { path } => {
-            tracing::warn!(
-                "Refusing to apply stale proposal for {} — disk changed since proposal was created",
-                path.display()
-            );
-            let msg = format!(
-                "⚠ Stale: {} changed on disk; review skipped",
-                path.display()
-            );
-            app.chat_state.add_system_message(&msg);
-            app.status_message = Some((msg, std::time::Instant::now()));
-        }
-        ApplyOutcome::Failed { path, error } => {
-            tracing::error!(
-                "Failed to write finalized file {}: {}",
-                path.display(),
-                error
-            );
-            let msg = format!("✖ Failed to apply {}: {}", path.display(), error);
-            app.chat_state.add_system_message(&msg);
-            app.status_message = Some((msg, std::time::Instant::now()));
-        }
-    }
-
-    push_finalized_frame(app, &proposal);
-    let wg = app.write_gate.clone();
-    let id = proposal.id;
-    tokio::spawn(async move {
-        let mut gate = wg.lock().await;
-        gate.finalize(id);
-    });
 }
 
 /// Remote projection (A4): `proposal_finalized` must be built from reducer
@@ -349,10 +293,10 @@ fn push_finalized_frame(app: &mut App, proposal: &WriteProposal) {
         .iter()
         .filter(|h| h.status == HunkStatus::Accepted)
         .count();
-    let outcome = if accepted == proposal.structural_hunks.len() {
-        gaviero_remote::dto::ProposalOutcome::Accepted
-    } else if accepted == 0 {
+    let outcome = if is_rejected(proposal) {
         gaviero_remote::dto::ProposalOutcome::Rejected
+    } else if accepted == proposal.structural_hunks.len() {
+        gaviero_remote::dto::ProposalOutcome::Accepted
     } else {
         gaviero_remote::dto::ProposalOutcome::PartiallyAccepted
     };
@@ -370,18 +314,42 @@ fn push_finalized_frame(app: &mut App, proposal: &WriteProposal) {
     app.remote.snapshot_dirty = true;
 }
 
-/// Finalize a gate-owned proposal (remote review on a proposal that is NOT
-/// open in any desktop overlay — Plan A §2.5 rule 3). Identical semantics
-/// to [`finalize_current_review`] — pending hunks accept, stale-disk
-/// refusal, deletion handling, buffer reload, then `gate.finalize` — but
-/// sourced from the gate's copy and never touching desktop focus or
-/// overlays.
+/// Finalize a proposal: pending hunks accept, stale-disk refusal, deletion
+/// handling, buffer reload, then `gate.finalize`. Also for one that is not
+/// open in any desktop overlay (remote review — Plan A §2.5 rule 3), so it
+/// never touches desktop focus or overlays. A wholly rejected proposal leaves
+/// the file alone.
 pub(crate) fn finalize_gate_proposal(app: &mut App, mut proposal: WriteProposal) {
+    use gaviero_core::types::HunkStatus;
     for hunk in &mut proposal.structural_hunks {
-        if hunk.status == gaviero_core::types::HunkStatus::Pending {
-            hunk.status = gaviero_core::types::HunkStatus::Accepted;
+        if hunk.status == HunkStatus::Pending {
+            hunk.status = HunkStatus::Accepted;
         }
     }
+    if !is_rejected(&proposal) {
+        apply_finalized(app, &proposal);
+    }
+    push_finalized_frame(app, &proposal);
+    let wg = app.write_gate.clone();
+    let id = proposal.id;
+    tokio::spawn(async move {
+        let mut gate = wg.lock().await;
+        gate.finalize(id);
+    });
+}
+
+/// Whether nothing of `proposal` was accepted. An empty file has no hunk that
+/// could say so.
+fn is_rejected(proposal: &WriteProposal) -> bool {
+    use gaviero_core::types::{HunkStatus, ProposalStatus};
+    match proposal.structural_hunks.as_slice() {
+        [] => proposal.status == ProposalStatus::Rejected,
+        hunks => hunks.iter().all(|h| h.status == HunkStatus::Rejected),
+    }
+}
+
+/// Write what was accepted of `proposal`.
+fn apply_finalized(app: &mut App, proposal: &WriteProposal) {
     let is_deletion = proposal.is_deletion;
     let content = gaviero_core::write_gate::assemble_final_content(&proposal);
     let path = proposal.file_path.clone();
@@ -391,6 +359,7 @@ pub(crate) fn finalize_gate_proposal(app: &mut App, mut proposal: WriteProposal)
         Some(proposal.original_content.as_str())
     };
 
+    super::turn_review::host_write_begins(app, &path);
     match apply_proposal_to_disk(&path, expected_old, &content, is_deletion) {
         ApplyOutcome::Written => {
             super::turn_review::note_host_write(app, &path);
@@ -423,14 +392,6 @@ pub(crate) fn finalize_gate_proposal(app: &mut App, mut proposal: WriteProposal)
             app.status_message = Some((msg, std::time::Instant::now()));
         }
     }
-
-    push_finalized_frame(app, &proposal);
-    let wg = app.write_gate.clone();
-    let id = proposal.id;
-    tokio::spawn(async move {
-        let mut gate = wg.lock().await;
-        gate.finalize(id);
-    });
 }
 
 pub(super) fn enter_review_mode(app: &mut App, proposal: WriteProposal) {
@@ -837,6 +798,7 @@ pub(super) fn handle_batch_review_action(app: &mut App, action: &Action) -> bool
                 app.status_message = Some((msg, std::time::Instant::now()));
                 return true;
             }
+            super::turn_review::host_write_begins(app, &path);
             let outcome =
                 apply_proposal_to_disk(&path, expected_old.as_deref(), &content, is_deletion);
             match outcome {
@@ -991,6 +953,7 @@ pub(super) fn finalize_batch_review(app: &mut App) {
             superseded_count += 1;
             continue;
         }
+        super::turn_review::host_write_begins(app, &proposal.path);
         match apply_proposal_to_disk(
             &proposal.path,
             proposal.old_content.as_deref(),
@@ -2401,6 +2364,66 @@ mod tests {
         let outcome = apply_proposal_to_disk(&path, None, "agent-new\n", false);
         assert!(matches!(outcome, ApplyOutcome::Stale { .. }));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "raced\n");
+    }
+
+    /// Edit, deletion or new file, an empty one as well, which has no hunk;
+    /// decided on the desktop (all hunks, one hunk) or on the phone.
+    #[tokio::test]
+    async fn a_rejected_proposal_leaves_the_file_alone() {
+        use gaviero_core::write_gate::WriteGatePipeline;
+        let dir = tempfile::tempdir().unwrap();
+        let ws = gaviero_core::workspace::Workspace::single_folder(dir.path().to_path_buf());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = crate::app::App::new(ws, tx);
+        // What the file holds before, and what the agent proposes.
+        let cases = [
+            (Some("1\n"), Some("2\n")),
+            (Some("1\n"), None),
+            (Some(""), None),
+            (None, Some("2\n")),
+            (None, Some("")),
+        ];
+        let path = dir.path().join("f");
+        let mut id = 0;
+        for how in ["all", "one", "phone"] {
+            for (before, new) in cases {
+                id += 1;
+                let _ = std::fs::remove_file(&path);
+                if let Some(text) = before {
+                    std::fs::write(&path, text).unwrap();
+                }
+                let old = before.unwrap_or_default();
+                let p = match new {
+                    Some(new) => WriteGatePipeline::build_proposal(id, "a", None, &path, old, new),
+                    None => WriteGatePipeline::build_delete_proposal(id, "a", None, &path, old),
+                };
+                app.remote.pending_frames.clear();
+                if how == "phone" {
+                    let mut gate = app.write_gate.lock().await;
+                    assert!(gate.insert_proposal(p).is_none());
+                    gate.reject_all(id);
+                    let p = gate.get_proposal(id).unwrap().clone();
+                    drop(gate);
+                    super::finalize_gate_proposal(&mut app, p);
+                } else {
+                    let mut review = crate::editor::diff_overlay::DiffReviewState::new(p);
+                    if how == "all" { review.reject_all() } else { review.reject_hunk(0) }
+                    app.diff_review = Some(review);
+                    super::finalize_current_review(&mut app);
+                    assert!(app.diff_review.is_none());
+                }
+                let told = format!("{before:?} to {new:?}, {how}");
+                assert_eq!(std::fs::read_to_string(&path).ok().as_deref(), before, "{told}");
+                let outcome = app.remote.pending_frames.iter().find_map(|frame| match frame {
+                    gaviero_remote::envelope::ServerFrame::ProposalFinalized(p) => Some(p.outcome),
+                    _ => None,
+                });
+                assert_eq!(outcome, Some(gaviero_remote::dto::ProposalOutcome::Rejected), "{told}");
+            }
+        }
+        if let Some(state_dir) = gaviero_core::session_state::state_dir_for(&app.workspace_key()) {
+            let _ = std::fs::remove_dir_all(state_dir);
+        }
     }
 
     #[test]

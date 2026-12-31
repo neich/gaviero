@@ -78,7 +78,7 @@ impl AgentBackend for ClaudeCodeBackend {
                 .extra
                 .iter()
                 .find(|(k, _)| k == "agents_json")
-                .map(|(_, v)| v.clone()),
+                .map(|(_, v)| v.as_str().into()),
             skip_native_instructions: crate::instructions::is_active(
                 &request.workspace_root,
                 &request.additional_roots,
@@ -827,6 +827,7 @@ mod tests {
             exposed_tools: None,
             write_gate: None,
             claims: None,
+            mcp: None,
         };
         let mut stream = ClaudeCodeBackend::new("haiku")
             .stream_completion(request)
