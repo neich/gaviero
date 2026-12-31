@@ -1380,8 +1380,9 @@ fn toml_string_array(items: &[String]) -> String {
     out
 }
 
-/// Write the appropriate config files into `worktree`. Returns the
-/// paths written. Creates parent directories as needed.
+/// Write the appropriate config files into `worktree`. Returns the paths
+/// written, and those of files that were removed because nothing is left to
+/// say in them. Creates parent directories as needed.
 ///
 /// With `enabled = false` only the permission policy is written (Codex
 /// execpolicy rules, Claude `.claude/settings.json` permissions, Cursor
@@ -1416,12 +1417,8 @@ pub fn synthesize_for_worktree(synth: &McpConfigSynth) -> Result<Vec<PathBuf>> {
             write_if_changed(&rules_path, &body)?;
             written.push(rules_path);
         }
-        None => {
-            if rules_path.is_file() {
-                std::fs::remove_file(&rules_path)
-                    .with_context(|| format!("removing {}", rules_path.display()))?;
-            }
-        }
+        None if rules_path.is_file() => remove_generated(rules_path, &mut written)?,
+        None => {}
     }
 
     if !synth.enabled {
@@ -1436,8 +1433,7 @@ pub fn synthesize_for_worktree(synth: &McpConfigSynth) -> Result<Vec<PathBuf>> {
         if std::fs::read_to_string(&codex_path)
             .is_ok_and(|body| body.starts_with(CODEX_CONFIG_HEADER))
         {
-            std::fs::remove_file(&codex_path)
-                .with_context(|| format!("removing {}", codex_path.display()))?;
+            remove_generated(codex_path, &mut written)?;
         }
         write_claude_permissions(synth, &mut written)?;
         let cursor_dir = synth.worktree.join(".cursor");
@@ -1493,8 +1489,7 @@ pub fn synthesize_for_worktree(synth: &McpConfigSynth) -> Result<Vec<PathBuf>> {
         .is_ok_and(|body| body.starts_with(CODEX_CONFIG_HEADER))
     {
         // Nothing left to declare: retract the file a previous synth wrote.
-        std::fs::remove_file(&codex_path)
-            .with_context(|| format!("removing {}", codex_path.display()))?;
+        remove_generated(codex_path, &mut written)?;
     }
 
     if synth.explicit_ref_required {
@@ -1827,6 +1822,13 @@ fn merge_claude_settings_permissions(path: &Path, perms: &serde_json::Value) -> 
     root.insert("permissions".to_string(), perms.clone());
     serde_json::to_string_pretty(&serde_json::Value::Object(root))
         .context("serialising .claude/settings.json")
+}
+
+/// Remove the file `path`, which an earlier synth wrote.
+fn remove_generated(path: PathBuf, written: &mut Vec<PathBuf>) -> Result<()> {
+    std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+    written.push(path);
+    Ok(())
 }
 
 /// Write `body` to `path` only when the contents differ — avoids
@@ -2674,11 +2676,25 @@ mod tests {
 
         // Clearing the denylist retracts the file.
         synth.bash.denylist.clear();
-        synthesize_for_worktree(&synth).unwrap();
+        let files = synthesize_for_worktree(&synth).unwrap();
         assert!(
             !rules_path.exists(),
             "stale execpolicy rules must be removed"
         );
+        assert!(files.contains(&rules_path), "the removal is told: {files:?}");
+    }
+
+    /// The caller notes these files as gaviero's own, a removal like a write.
+    #[test]
+    fn a_removed_codex_config_is_among_the_files() {
+        let dir = tempdir().unwrap();
+        let mut synth = fixture(dir.path().to_path_buf());
+        let config = dir.path().join(".codex/config.toml");
+        assert!(synthesize_for_worktree(&synth).unwrap().contains(&config));
+        synth.enabled = false;
+        assert!(synthesize_for_worktree(&synth).unwrap().contains(&config));
+        assert!(!config.exists());
+        assert!(!synthesize_for_worktree(&synth).unwrap().contains(&config));
     }
 
     #[test]

@@ -649,6 +649,7 @@ pub async fn execute(
     let iteration_config = {
         let mut c = plan.iteration_config.clone();
         c.claims = run_claims.clone();
+        c.mcp = config.mcp_config.clone().map(Arc::new);
         c
     };
 
@@ -2837,14 +2838,14 @@ pub async fn execute(
                 // of the run writer once it succeeds.
                 let merge_claims: Vec<crate::write_claims::FileWrite> = run_claims
                     .as_ref()
-                    .map(|_| {
+                    .map(|rc| {
                         crate::git::diff_names(&config.workspace_root, "HEAD", branch)
                             .unwrap_or_default()
                             .into_iter()
                             .map(|rel| {
-                                crate::write_claims::FileWrite::before_now(
-                                    config.workspace_root.join(rel),
-                                )
+                                let path = config.workspace_root.join(rel);
+                                rc.run_writer.record_before(&path);
+                                crate::write_claims::FileWrite::before_now(path)
                             })
                             .collect()
                     })
@@ -2957,7 +2958,12 @@ pub async fn execute(
         .await
         {
             Ok(crate::skills::emit::EmitOutcome::Disabled) => {}
-            Ok(out) => tracing::info!(?out, "skills.emit after consolidation"),
+            Ok(out) => {
+                tracing::info!(?out, "skills.emit after consolidation");
+                if let crate::skills::emit::EmitOutcome::Written { paths, .. } = out {
+                    claim_run_writes(run_claims.as_ref(), paths);
+                }
+            }
             Err(e) => tracing::warn!("skills.emit failed: {e}"),
         }
     }
@@ -5393,10 +5399,11 @@ pub async fn plan_coordinated(
 ///
 /// Deletes all agent branches that were part of `result`, then runs
 /// `git reset --hard <pre_swarm_sha>`. This is destructive but recoverable
-/// via `git reflog`.
+/// via `git reflog`. `about_to_change` gets every file the reset changes, first.
 pub fn revert_swarm(
     workspace_root: &std::path::Path,
     result: &super::models::SwarmResult,
+    about_to_change: &mut dyn FnMut(&std::path::Path),
 ) -> Result<()> {
     if result.pre_swarm_sha.is_empty() {
         anyhow::bail!("no pre-swarm SHA recorded — cannot revert (was this a non-worktree run?)");
@@ -5411,7 +5418,7 @@ pub fn revert_swarm(
         }
     }
 
-    crate::git::reset_hard(workspace_root, &result.pre_swarm_sha)?;
+    crate::git::reset_hard(workspace_root, &result.pre_swarm_sha, about_to_change)?;
     Ok(())
 }
 

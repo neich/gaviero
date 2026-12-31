@@ -64,6 +64,7 @@ impl ConsolidationLlm for BackendConsolidationLlm {
             exposed_tools: None,
             write_gate: None,
             claims: None,
+            mcp: None,
         };
         let outcome = executor::complete_to_text(self.backend.as_ref(), request, None).await?;
         Ok(outcome.text)
