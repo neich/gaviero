@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::attribution::{JournalSnapshot, WriterRecord};
 use super::liveness::pid_alive;
+use crate::turn_capture::ledger::path_key;
 use crate::turn_capture::now_ns;
 use crate::turn_capture::store::{atomic_write, hash_file};
 use crate::turn_capture::walk::CaptureScope;
@@ -123,7 +124,7 @@ impl FileWrite {
 }
 
 /// Comparison key of a path: lexically normalized, its parent resolved
-/// through symlinks when it exists, `/`-separated, case-folded on Windows.
+/// through symlinks as far as it exists, `/`-separated, case-folded on Windows.
 pub fn claim_key(path: &Path) -> String {
     ClaimKeyCache::default().key(path)
 }
@@ -132,27 +133,44 @@ pub fn claim_key(path: &Path) -> String {
 /// parent directory once.
 #[derive(Debug, Default)]
 pub struct ClaimKeyCache {
-    parents: HashMap<PathBuf, Option<PathBuf>>,
+    parents: HashMap<PathBuf, PathBuf>,
+}
+
+/// Where `path` really is: its parent resolved through symlinks, as far as it
+/// exists.
+pub(crate) fn real_path(path: &Path) -> PathBuf {
+    ClaimKeyCache::default().real_path(path)
 }
 
 impl ClaimKeyCache {
     pub fn key(&mut self, path: &Path) -> String {
-        let lexical = crate::agent_session::tool_agent::tools::normalize_lexically(path);
-        let resolved = match (lexical.parent(), lexical.file_name()) {
-            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
-                let canon = self
-                    .parents
-                    .entry(parent.to_path_buf())
-                    .or_insert_with(|| std::fs::canonicalize(parent).ok().map(|c| simplify_path(&c)));
-                match canon {
-                    Some(c) => c.join(name),
-                    None => lexical.clone(),
-                }
-            }
-            _ => lexical.clone(),
-        };
-        crate::turn_capture::ledger::path_key(&resolved)
+        path_key(&self.real_path(path))
     }
+
+    fn real_path(&mut self, path: &Path) -> PathBuf {
+        let lexical = crate::agent_session::tool_agent::tools::normalize_lexically(path);
+        match (lexical.parent(), lexical.file_name()) {
+            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => self
+                .parents
+                .entry(parent.to_path_buf())
+                .or_insert_with(|| resolve_folder(parent))
+                .join(name),
+            _ => lexical.clone(),
+        }
+    }
+}
+
+/// `folder` with its symlinks resolved. Of a folder that is gone, the part
+/// above it that is still there: a deleted file keeps its key.
+pub(crate) fn resolve_folder(folder: &Path) -> PathBuf {
+    folder
+        .ancestors()
+        .find_map(|there| {
+            let real = std::fs::canonicalize(there).ok()?;
+            let gone = folder.strip_prefix(there).ok()?;
+            Some(simplify_path(&real).join(gone))
+        })
+        .unwrap_or_else(|| folder.to_path_buf())
 }
 
 /// File-name-safe form of a writer id.
@@ -293,21 +311,39 @@ impl ClaimJournal {
     /// writes made at or after it. Unreadable files and half-written lines are
     /// skipped.
     pub fn snapshot(&self, since_ns: i64) -> JournalSnapshot {
+        let mut snap = self.writers(since_ns);
+        for w in &mut snap.writers {
+            let stem = stem(&w.info.id);
+            w.claims = read_claims(&self.claims_path(&stem), since_ns);
+            w.trace = read_trace(&self.trace_path(&stem), since_ns);
+        }
+        snap
+    }
+
+    /// [`Self::snapshot`] without claims and traced writes.
+    pub(super) fn writers(&self, since_ns: i64) -> JournalSnapshot {
         let mut writers = Vec::new();
+        let mut earlier = Vec::new();
         for (stem, info, writer_path) in self.writer_files() {
             let end = self.effective_end(&stem, &info, &writer_path);
             if end.is_some_and(|e| e < since_ns) {
+                earlier.push(info);
                 continue;
             }
             writers.push(WriterRecord {
                 info,
                 effective_end_ns: end,
-                claims: read_claims(&self.claims_path(&stem), since_ns),
-                trace: read_trace(&self.trace_path(&stem), since_ns),
+                claims: Vec::new(),
+                trace: Vec::new(),
                 objects_dir: self.objects_dir(&stem),
             });
         }
-        JournalSnapshot { writers }
+        JournalSnapshot { writers, earlier }
+    }
+
+    /// The trace of the writer `id`.
+    pub(super) fn trace_of(&self, id: &str) -> PathBuf {
+        self.trace_path(&stem(id))
     }
 
     /// Remove everything of a writer whose effective end is older than
@@ -443,6 +479,8 @@ struct Trace {
     tracer: Mutex<Option<Arc<WriteTracer>>>,
     /// Agent processes started so far.
     launches: AtomicU32,
+    /// The helper was given one of them.
+    attached: AtomicBool,
     /// The agent runs inside gaviero ([`ClaimWriter::trace_in_process`]).
     in_process: AtomicBool,
     /// Bytes of old contents kept by [`ClaimWriter::record_before`].
@@ -516,17 +554,23 @@ impl ClaimWriter {
             Before::Unknown => self.baseline_before(&write.path, &key),
             b => b.clone(),
         };
-        let claim = Claim {
-            key,
-            before,
-            after,
-            at_ns: now_ns(),
-        };
+        self.append_claim(Claim { key, before, after, at_ns: now_ns() });
+    }
+
+    /// [`Self::record`] for a name in which no link is followed: `after` is
+    /// what the walk finds under it.
+    pub(crate) fn record_name(&self, name: &Path, after: Option<String>) {
+        let key = path_key(name);
+        let before = self.baseline_before(name, &key);
+        self.append_claim(Claim { key, before, after, at_ns: now_ns() });
+    }
+
+    fn append_claim(&self, claim: Claim) {
         if let Err(e) = self.append(&claim) {
             tracing::warn!(
                 target: "write_claims",
                 "recording a write claim for {} failed: {e:#}",
-                write.path.display()
+                claim.key
             );
         }
     }
@@ -625,6 +669,7 @@ impl ClaimWriter {
         self.trace.launches.fetch_add(1, Ordering::SeqCst);
         if let Some(tracer) = self.tracer().filter(|t| t.alive()) {
             tracer.attach(cmd);
+            self.trace.attached.store(true, Ordering::SeqCst);
         }
     }
 
@@ -639,21 +684,68 @@ impl ClaimWriter {
     /// after the write.
     pub fn record_before(&self, path: &Path) {
         let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let stem = stem(&self.info.id);
-        let (before, stored, dir) = write_trace::save_before(
-            &self.journal.objects_dir(&stem),
-            &path,
-            &self.trace.kept,
-        );
-        let line = TraceLine::Touch {
-            key: claim_key(&path),
-            before,
-            dir,
-            stored,
-            at_ns: now_ns(),
+        self.append_trace(&path, &[self.look_at(&path)]);
+    }
+
+    /// [`Self::record_before`] for a name in which no link is followed. One
+    /// that leads through a link names no file for the walk.
+    pub(crate) fn record_name_before(&self, name: &Path) {
+        let line = match real_path(name) == name {
+            true => self.look_at(name),
+            false => TraceLine::Touch {
+                key: path_key(name),
+                before: Before::Absent,
+                dir: false,
+                stored: false,
+                from: None,
+                made_ns: None,
+                at_ns: now_ns(),
+            },
         };
-        let result = write_trace::open_trace(&self.journal.trace_path(&stem))
-            .and_then(|mut file| write_trace::append_line(&mut file, &line));
+        self.append_trace(name, &[line]);
+    }
+
+    /// gaviero gives the workspace file or folder `from` the name `to`, with
+    /// `rename`, which must fail when the name is not free. The same two lines
+    /// as when a traced process does it, with the time before the rename: who
+    /// touches the file under its new name comes later. When it fails there is
+    /// nothing to note.
+    pub fn record_move(
+        &self,
+        from: &Path,
+        to: &Path,
+        rename: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let (left, new_key) = (self.look_at(from), claim_key(to));
+        let (made_ns, at_ns) = (write_trace::made_ns(from), now_ns());
+        rename()?;
+        if let TraceLine::Touch { key, dir, .. } = &left {
+            let taken = TraceLine::Touch {
+                key: new_key,
+                before: Before::Absent,
+                dir: *dir,
+                stored: false,
+                from: Some(key.clone()),
+                made_ns,
+                at_ns,
+            };
+            self.append_trace(from, &[left, taken]);
+        }
+        Ok(())
+    }
+
+    /// What has the name `path` now, with its content kept.
+    fn look_at(&self, path: &Path) -> TraceLine {
+        let objects = self.journal.objects_dir(&stem(&self.info.id));
+        let (before, stored, dir) = write_trace::save_before(&objects, path, &self.trace.kept);
+        let (key, at_ns) = (claim_key(path), now_ns());
+        TraceLine::Touch { key, before, dir, stored, from: None, made_ns: None, at_ns }
+    }
+
+    /// `path` is for the log.
+    fn append_trace(&self, path: &Path, lines: &[TraceLine]) {
+        let result = write_trace::open_trace(&self.journal.trace_path(&stem(&self.info.id)))
+            .and_then(|mut file| write_trace::append_lines(&mut file, lines));
         if let Err(e) = result {
             tracing::warn!(
                 target: "write_claims",
@@ -692,10 +784,14 @@ impl ClaimWriter {
         TraceState::Complete
     }
 
-    /// The helper is gone while the agent runs: from now on every write of the
-    /// agent fails ([`crate::write_trace`]).
+    /// The helper is gone while the agent's process runs: from now on every
+    /// write of it fails ([`crate::write_trace`]). An agent inside gaviero can
+    /// go on, and the commands it starts from now on are not traced.
     pub fn tracer_died(&self) -> bool {
-        !self.finished.load(Ordering::SeqCst) && self.tracer().is_some_and(|t| !t.alive())
+        self.trace.attached.load(Ordering::SeqCst)
+            && !self.trace.in_process.load(Ordering::SeqCst)
+            && !self.finished.load(Ordering::SeqCst)
+            && self.tracer().is_some_and(|t| !t.alive())
     }
 
     /// Mark the writer ended. Only the first call writes.

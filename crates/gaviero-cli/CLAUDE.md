@@ -31,6 +31,7 @@ Mode families (flags on `Cli`):
 | History | `--history` (+ `--history-last`, `--history-conv`, `--history-turn`, `--history-json`, `--history-stats`, `--history-path`) — reads the TUI's per-turn log via `gaviero_core::history::reader` |
 | Eval | `--eval-fixture` alone: chat-path eval on temp stores (`memory::eval_harness`, no workspace); `+ --eval-budget-sweep` / `--eval-anchor-ab`, `--eval-bootstrap-from-manifests`: workspace admin |
 | Agent hooks (internal) | `--hook <claude:post-tool-use \| cursor:before-read-file \| cursor:before-shell-execution \| agy:pre-tool-use>` — stdin JSON → decision JSON on stdout, dispatched before tracing/workspace setup ([`agent_guard::hook`](../gaviero-core/src/agent_guard/hook.rs)) |
+| Write tracer (internal) | `--write-tracer` (hidden, Linux x86_64) — the helper that notes the file writes of one agent's processes; gaviero starts it, with its configuration on stdin, and it stays until the last of them is gone ([`write_trace`](../gaviero-core/src/write_trace/mod.rs)). Dispatched right after `--hook`: no logging, no workspace setup |
 
 Full user-facing flag tables: [README.md](README.md). Do not duplicate every field here.
 
@@ -44,7 +45,7 @@ Full user-facing flag tables: [README.md](README.md). Do not duplicate every fie
 - **State follows the TUI.** [`state::discover`](src/state.rs) walks the run root and its parents for `.gaviero/settings.json` or `.gaviero/memory.db` (never `$HOME`) and honours a `*.gaviero-workspace` listing that folder. Runs share that workspace's memory (`MemoryStores::open` at its state root, configured embedder, repo scope = the member folder containing the run root). `--isolated`, or no workspace found, means throwaway memory/graph/telemetry in a temp dir; settings are still read, skills are off, and synthesized agent configs are restored at exit. Admin commands require a discovered workspace; `--history` / `--mcp-stats` fall back to the run root.
 - **Never build a code graph for one root into another root's DB.** A build deletes every file it did not scan. A run from a workspace folder uses the graph the TUI keeps for that folder; subfolder runs use `<state_root>/.gaviero/graphs/<hash>/` (`RunState::graph_db`).
 - **Memory ops open the same `MemoryServices`** as the TUI; never bypass the writer task.
-- **Exit codes:** `0` success; non-zero on compile/validation/runtime error, and on a run whose `SwarmResult::incomplete` is not empty (a loop that ended without passing, a spent budget); structured failures print `MietteReport` to stderr.
+- **Exit codes:** `0` success; non-zero on compile/validation/runtime error, and on a run whose `SwarmResult::incomplete` is not empty (a loop that ended without passing, a spent budget); structured failures print `MietteReport` to stderr. On Unix a Ctrl+C (`130`), `SIGTERM` (`143`) and a closed terminal (`129`; ignored under `nohup`) end the run and the commands of in-process agents: core `util::spawn::install_cli_interrupt_handler`.
 
 ## Rules
 

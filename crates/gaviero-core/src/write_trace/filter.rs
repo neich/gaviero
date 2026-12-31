@@ -2,6 +2,7 @@
 
 use std::io;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+use std::time::Instant;
 
 // Kernel constants that libc 0.2.183 does not have (checked with a C program).
 const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
@@ -25,7 +26,8 @@ pub(super) const READY: &[u8] = b"R";
 /// Larger than any message.
 pub(super) const MESSAGE_MAX: usize = 256 * 1024;
 
-/// Report every call that writes, renames or removes a file; allow the rest.
+/// Report every call that writes, renames or removes a file, refuse
+/// `io_uring`, and allow the rest.
 pub(super) fn filter() -> Vec<libc::sock_filter> {
     use libc::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_JSET, BPF_K, BPF_LD, BPF_RET, BPF_W};
     let op = |code: u32, k: u32, jt: u8, jf: u8| libc::sock_filter {
@@ -67,10 +69,15 @@ pub(super) fn filter() -> Vec<libc::sock_filter> {
         libc::SYS_linkat,
         libc::SYS_symlink,
         libc::SYS_symlinkat,
-        libc::SYS_io_uring_setup,
+        libc::SYS_mknod,
+        libc::SYS_mknodat,
     ] {
         prog.extend([equal(call as u32, 0, 1), ret(report)]);
     }
+    // Files opened through a ring are not reported. Without rings programs
+    // use the ordinary calls: every Node program asks for one when it starts.
+    let refuse = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
+    prog.extend([equal(libc::SYS_io_uring_setup as u32, 0, 1), ret(refuse)]);
     prog.push(ret(allow));
     prog
 }
@@ -200,16 +207,25 @@ pub(super) fn readable(sock: &OwnedFd, timeout_ms: i32) -> bool {
     poll_one(sock, libc::POLLIN, timeout_ms) & libc::POLLIN != 0
 }
 
-/// The events of one descriptor; 0 when there are none.
+/// The events of one descriptor; 0 when there are none within `timeout_ms`.
+/// A signal, such as the one for a child that ended, does not end the wait.
 pub(super) fn poll_one(fd: &OwnedFd, events: libc::c_short, timeout_ms: i32) -> libc::c_short {
+    let began = Instant::now();
     let mut poll = libc::pollfd {
         fd: fd.as_raw_fd(),
         events,
         revents: 0,
     };
-    // SAFETY: one valid `pollfd`, and a count of one.
-    match unsafe { libc::poll(&mut poll, 1, timeout_ms) } {
-        n if n > 0 => poll.revents,
-        _ => 0,
+    loop {
+        let waited = i32::try_from(began.elapsed().as_millis()).unwrap_or(i32::MAX);
+        let left = timeout_ms.saturating_sub(waited).max(0);
+        // SAFETY: one valid `pollfd`, and a count of one.
+        let n = unsafe { libc::poll(&mut poll, 1, left) };
+        if n > 0 {
+            return poll.revents;
+        }
+        if n == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return 0;
+        }
     }
 }

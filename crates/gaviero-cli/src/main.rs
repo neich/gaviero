@@ -1427,8 +1427,10 @@ fn prepare_mcp_for_swarm(
         }
     }
 
-    let paths = synthesize_for_worktree(&synth)
+    let mut paths = synthesize_for_worktree(&synth)
         .context("synthesizing MCP provider config under execution root")?;
+    // Some of them can have been removed.
+    paths.retain(|path| path.exists());
     gaviero_core::mcp::validate_synthesized_cursor_remote_mcp(&synth)
         .context("validating Cursor MCP config for remote URL server(s)")?;
     if !paths.is_empty() {
@@ -3592,19 +3594,10 @@ async fn main() -> Result<()> {
     // ctrl_c handler here — it is LIFO and would swallow the event before
     // our handler runs, leaving teardown to an async task that may not be
     // scheduled promptly (and `process::exit` skips kill_on_drop).
-    // Unix: tokio swallows SIGINT for this process; children in the
-    // foreground group already received SIGINT from the terminal.
+    // Unix: Ctrl+C, SIGTERM and a closed terminal leave through `exit`, which
+    // ends the commands of in-process agents; children in the foreground
+    // group got the terminal's signal themselves.
     gaviero_core::util::spawn::install_cli_interrupt_handler();
-    #[cfg(unix)]
-    tokio::spawn(async {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            eprintln!("Interrupted — terminating agent process tree.");
-            let _ = std::io::Write::flush(&mut std::io::stderr());
-            gaviero_core::util::spawn::terminate_agent_tree();
-            // 130 = 128 + SIGINT
-            std::process::exit(130);
-        }
-    });
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let script_execution_mode = cli
@@ -4212,6 +4205,7 @@ async fn main() -> Result<()> {
                     )
                     .as_bool()
                     .unwrap_or(true),
+                trace: workspace.trace_writes(Some(&repo)),
             }
         }),
     };

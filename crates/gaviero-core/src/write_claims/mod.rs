@@ -18,6 +18,10 @@
 //! writers past [`CLAIM_TTL_NS`] are collected on the next registration, and
 //! the traces of ended writers as soon as no running turn can need them.
 //!
+//! **Who decides.** The traces of all writers, when the turn's own trace is
+//! complete ([`ClaimWriter::trace_state`]; the rules are in
+//! `turn_capture/chain.rs`). Otherwise the claims alone, as follows.
+//!
 //! **Decision rule** ([`JournalSnapshot::classify`]). A turn's change is left
 //! out of its review only when another writer `W` claimed the path within
 //! the turn's window, `W`'s latest claim's after-hash equals the file's
@@ -28,18 +32,20 @@
 //! claimed → kept, overlap-marked. Unclaimed while other agent writers ran
 //! over the path → kept, tagged with their labels.
 //!
-//! **Known gaps** (the files stay in reviews, tagged where possible): Bash,
-//! formatter and other shell-command writes; swarm `codex exec` direct
-//! writes in MCP-bypass mode; swarm tool-agent claims that arrive only at the
-//! end of the agent's turn (`PathsModified`); swarm `agy:`/`dsh:` native
-//! edits, which have no before-hash; `revert_swarm`'s `git reset --hard`;
-//! verification and loop-gate shell commands.
+//! **Known gaps** of the claims, without a trace (the files stay in reviews,
+//! tagged where possible): Bash, formatter and other shell-command writes;
+//! swarm `codex exec` direct writes in MCP-bypass mode; swarm tool-agent
+//! claims that arrive only at the end of the agent's turn (`PathsModified`);
+//! swarm `agy:`/`dsh:` native edits, which have no before-hash; verification
+//! and loop-gate shell commands.
 
 mod attribution;
 mod journal;
 mod liveness;
 mod run;
+mod watch;
 
+pub(crate) use journal::{real_path, resolve_folder};
 pub(crate) use liveness::pid_alive;
 
 pub use attribution::{JournalSnapshot, Verdict, WriterRecord, proves_change};
@@ -48,6 +54,7 @@ pub use journal::{
     ClaimWriter, FileWrite, TraceState, WRITER_ID_ENV, WriterInfo, WriterKind, claim_key,
 };
 pub use run::{RunClaims, SwarmClaimConfig};
+pub use watch::{SharedWrite, SharedWriteWatch};
 
 #[cfg(test)]
 mod tests;

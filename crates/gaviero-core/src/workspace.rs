@@ -38,6 +38,11 @@ pub mod settings {
     /// ([`crate::write_claims`]). Default `true`; `false` = every change in
     /// every review, as before. Writers publish claims either way.
     pub const TURN_REVIEW_ATTRIBUTION: &str = "turnReview.attribution";
+    /// Trace which files an agent's processes write ([`crate::write_trace`]),
+    /// so that shell commands count as that agent's writes, too. Default
+    /// `true`. Needs [`TURN_REVIEW_ATTRIBUTION`]; read it with
+    /// [`Workspace::trace_writes`](super::Workspace::trace_writes).
+    pub const TURN_REVIEW_TRACE_WRITES: &str = "turnReview.traceWrites";
     /// A shell command to run after a chat turn that changed files, in the
     /// first workspace folder; its result shows in the TURN REVIEW
     /// ([`crate::turn_check`]). Default `""`: nothing is run.
@@ -70,6 +75,12 @@ pub mod settings {
     /// for a hand-off, exactly like the round cap. Unset (the default), zero,
     /// or a non-positive value means no dollar ceiling.
     pub const AGENT_TOOL_AGENT_COST_CEILING_USD: &str = "agent.toolAgent.costCeilingUsd";
+    /// Address of the SearXNG server that the in-process tool agent
+    /// (`deepseek:`, `llamacpp:`) searches the web with, for example
+    /// `http://127.0.0.1:8888`. Unset (the default): the agent has no
+    /// `WebSearch`. The server must allow the format `json`
+    /// (`search.formats` in its `settings.yml`).
+    pub const AGENT_TOOL_AGENT_SEARXNG_URL: &str = "agent.toolAgent.searxngUrl";
     pub const AGENT_OLLAMA_BASE_URL: &str = "agent.ollamaBaseUrl";
     /// Token budget for graph-based source-code context injection in simple chat. 0 disables.
     pub const AGENT_GRAPH_BUDGET_TOKENS: &str = "agent.graphBudgetTokens";
@@ -902,8 +913,17 @@ impl Workspace {
         Ok(())
     }
 
-    /// Persist a dotted-key setting into the workspace root's settings in
-    /// workspace mode, or `<root>/.gaviero/settings.json` in folder mode.
+    /// Where [`Self::save_folder_setting`] writes: the workspace root's settings
+    /// in workspace mode, `<root>/.gaviero/settings.json` in folder mode.
+    pub fn folder_setting_path(&self, root: &Path) -> PathBuf {
+        if self.workspace_path.is_some() {
+            self.settings_path()
+        } else {
+            root.join(".gaviero").join("settings.json")
+        }
+    }
+
+    /// Persist a dotted-key setting into [`Self::folder_setting_path`].
     /// Creates the file (and parent dir) if missing. Refreshes the
     /// cached folder settings so subsequent `resolve_setting` calls see
     /// the new value without a reload.
@@ -913,11 +933,7 @@ impl Workspace {
         key: &str,
         value: serde_json::Value,
     ) -> Result<()> {
-        let path = if self.workspace_path.is_some() {
-            self.settings_path()
-        } else {
-            root.join(".gaviero").join("settings.json")
-        };
+        let path = self.folder_setting_path(root);
         let gaviero_dir = path.parent().unwrap();
         std::fs::create_dir_all(gaviero_dir)
             .with_context(|| format!("creating {}", gaviero_dir.display()))?;
@@ -1076,6 +1092,17 @@ impl Workspace {
             self.repo_layer(root),
         ];
         layered_value(layers.into_iter().flatten(), key).map(Cow::into_owned)
+    }
+
+    /// Whether the writes of agents are traced (`turnReview.traceWrites`).
+    /// Without `turnReview.attribution` nobody would read the traces.
+    pub fn trace_writes(&self, root: Option<&Path>) -> bool {
+        [
+            settings::TURN_REVIEW_TRACE_WRITES,
+            settings::TURN_REVIEW_ATTRIBUTION,
+        ]
+        .into_iter()
+        .all(|key| self.resolve_setting(key, root).as_bool().unwrap_or(true))
     }
 
     /// Resolve a language-specific setting.
@@ -1634,6 +1661,7 @@ fn hardcoded_default(key: &str) -> serde_json::Value {
         settings::FILES_EXCLUDE => serde_json::json!({}),
         settings::TURN_REVIEW_INCLUDE_IGNORED => serde_json::json!([]),
         settings::TURN_REVIEW_ATTRIBUTION => serde_json::json!(true),
+        settings::TURN_REVIEW_TRACE_WRITES => serde_json::json!(true),
         settings::TURN_REVIEW_CHECK_COMMAND => serde_json::json!(""),
         settings::TURN_REVIEW_CHECK_TIMEOUT_SECS => {
             serde_json::json!(crate::turn_check::DEFAULT_TIMEOUT_SECS)
@@ -2260,6 +2288,23 @@ mod tests {
         let ws = Workspace::single_folder(PathBuf::from("/tmp/test-project"));
         assert_eq!(ws.roots().len(), 1);
         assert_eq!(ws.roots()[0], Path::new("/tmp/test-project"));
+    }
+
+    #[test]
+    fn trace_writes_needs_attribution() {
+        let traced = |settings: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir_all(dir.path().join(".gaviero")).unwrap();
+            fs::write(dir.path().join(".gaviero/settings.json"), settings).unwrap();
+            let ws = Workspace::single_folder(dir.path().to_path_buf()).without_user_settings();
+            ws.trace_writes(Some(dir.path()))
+        };
+        assert!(traced("{}"));
+        assert!(!traced(r#"{ "turnReview": { "traceWrites": false } }"#));
+        assert!(!traced(r#"{ "turnReview": { "attribution": false } }"#));
+        assert!(!traced(
+            r#"{ "turnReview": { "attribution": false, "traceWrites": true } }"#
+        ));
     }
 
     #[test]
