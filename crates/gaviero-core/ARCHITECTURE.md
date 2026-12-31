@@ -9,7 +9,7 @@ Conventions and rules: [CLAUDE.md](CLAUDE.md). Workspace topology: [../../ARCHIT
 ## Topology
 
 ```
-gaviero-core (lib, 28 pub mods)
+gaviero-core (lib, 43 pub mods)
  ├── swarm/ + agent_session/     orchestration + provider transport
  ├── memory/ + mcp/              scoped store + read-only MCP server
  ├── write_gate/ + scope_*       single write path for all agents
@@ -31,11 +31,11 @@ Depends on: tokio, tree-sitter 0.25 (+ grammars), git2, rusqlite + sqlite-vec, o
 
 ## Modules
 
-**28 pub mods** from [`src/lib.rs`](src/lib.rs):
+**43 pub mods** from [`src/lib.rs`](src/lib.rs):
 
 ```
 gaviero-core/src/
-├─ lib.rs                 Re-exports tree-sitter types + 28 pub mods
+├─ lib.rs                 Re-exports tree-sitter types + 43 pub mods (main ones below)
 ├─ types.rs               FileScope, WriteProposal, ModelTier, PrivacyLevel, …
 ├─ workspace.rs           Workspace::single_folder / load, settings cascade
 ├─ session_state.rs       SessionState, TabState, StoredConversation, index
@@ -46,9 +46,13 @@ gaviero-core/src/
 │  ├─ mod.rs              TurnCapture begin/end/resolve/gc, pending persistence
 │  ├─ walk.rs / manifest.rs / store.rs   stat walk, baseline, SHA-256 blobs
 │  ├─ changeset.rs / ledger.rs / revert.rs  change set, host writes, file/hunk revert
+│  ├─ chain.rs / authors.rs      whose each change is (from the write traces), who wrote each line
 ├─ write_claims/          Machine-local write-claim journal (who wrote what, across processes)
 │  ├─ journal.rs / liveness.rs   writer.json + claims.ndjson per writer, pid liveness, TTL gc
 │  ├─ attribution.rs / run.rs    classify (Own | Shared | Foreign | Unclaimed), swarm run/agent writers
+│  ├─ watch.rs            files two agents change at the same time, while a turn runs
+├─ write_trace/           Linux x86_64: the kernel reports every file an agent's processes write
+│  ├─ filter.rs / helper.rs / host.rs   seccomp filter, `gaviero-cli --write-tracer`, its start
 ├─ observer.rs            WriteGateObserver, AcpObserver (+ on_tool_call_completed, on_files_written), SwarmObserver
 ├─ history/               Per-turn NDJSON log: record / writer (HistoryRecorder) / reader / tokens
 ├─ scope_enforcer.rs      FileScope checks → path_pattern
@@ -80,10 +84,15 @@ gaviero-core/src/
 │  ├─ mod.rs              Turn, TransportContext, build_turn, LegacyAgentSession
 │  ├─ claude.rs / codex_exec.rs / codex_app_server.rs / cursor.rs / ollama.rs
 │  ├─ registry.rs         SessionConstruction by ProviderProfile
-│  ├─ tool_agent/         In-process API harness (deepseek: today)
+│  ├─ tool_agent/         In-process API harness (`deepseek:`, `llamacpp:`)
 │  │  ├─ mod.rs / client.rs / config.rs / agent_loop.rs / policy.rs
+│  │  ├─ conversation.rs  One turn's messages, kept inside the context window
+│  │  ├─ transcript.rs    A chat's saved tool calls, for its next turn
+│  │  ├─ loading.rs       Wait for a llama-server that loads its model
+│  │  ├─ mcp_servers.rs   gaviero, context7 and extra MCP servers for swarm agents
 │  │  ├─ replay.rs / snapshot.rs / swarm.rs
-│  │  └─ tools/           read / write / bash / glob / grep
+│  │  └─ tools/           read / write / bash / background / glob / grep /
+│  │                      web_fetch / web_search / agent / ask / MCP adapters
 │  └─ agent_client_protocol/  Pattern D — ACP client (`dsh:`, `agy:`)
 ├─ context_planner/       Bootstrap / delta / replay → PlannerSelections
 ├─ mcp/                   In-process MCP server
@@ -203,11 +212,12 @@ TurnCapture::begin   stat walk (.gitignore + files.exclude + include_ignored fol
   session runs       providers write freely (host_capture); host writes → HostWriteLedger
   session closed     (also on cancel: the select drops the session first)
 TurnCapture::end     stat walk → hash suspects → TurnChangeSet {added|modified|deleted, before/after blobs}
-                     − ledger-attributed host writes
-                     − changes another writer provably made (write_claims) → left_out; unclaimed while others run → maybe_from
+                     − ledger-attributed host writes (with a complete write trace only where the turn's agent did not touch the file; without one a renamed file only while it holds what it did before)
+                     whose each change is, with a complete write trace (chain): others' files → left_out; a file others changed too → shared_with + steps
+                     without one (write_claims): changes another writer provably made → left_out; unclaimed while others run → maybe_from
                      overlap marks vs concurrent turns (kept files only)
   auto_revert_sensitive → save_pending → history files_changed → TURN REVIEW (conversation blocked)
-TurnCapture::resolve keep | revert_file | revert_hunks (byte-exact, drift-guarded) → archive → gc (last 5)
+TurnCapture::resolve keep | revert_file (a shared file loses only the turn's own lines, or it is refused) | revert_hunks → archive → gc (last 5)
 ```
 
 No `Mutex` is held across the walk, hashing, or any file write.
@@ -360,7 +370,7 @@ First turn: `<repo_topology>` ([`topology::build_folder_topology`](src/repo_map/
 ## API
 
 ```rust
-// crates/gaviero-core/src/lib.rs — 28 pub mods
+// crates/gaviero-core/src/lib.rs — 43 pub mods, the main ones:
 pub mod acp;
 pub mod agent_session;   // + tool_agent (deepseek:) + agent_client_protocol (dsh:, agy:)
 pub mod context_planner;
@@ -387,7 +397,9 @@ pub mod types;
 pub mod util;
 pub mod validation_gate;
 pub mod workspace;
+pub mod write_claims;    // machine-local journal: who wrote what, across processes
 pub mod write_gate;
+pub mod write_trace;     // Linux x86_64: which files an agent's processes write
 
 pub use ::tree_sitter::{Language, Parser, Tree, Node, Query, QueryCursor, Point, InputEdit};
 ```

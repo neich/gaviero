@@ -6,6 +6,8 @@
 //! ask a question or draw over the TUI, and everything it started is killed
 //! when it takes too long or nobody waits for it any more.
 
+#[cfg(unix)]
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -102,7 +104,7 @@ pub async fn run_check(spec: &CheckSpec, cancel: &CancellationToken) -> Option<C
     };
     // Declared after `child`, so on every early way out it goes first, while
     // the shell's id still names the group.
-    let mut group = Group(child.id());
+    let group = Group::of(&child);
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
@@ -129,8 +131,7 @@ pub async fn run_check(spec: &CheckSpec, cancel: &CancellationToken) -> Option<C
     };
     Some(match ended {
         Some(status) => {
-            // The shell is gone and its id may be used again.
-            group.0 = None;
+            group.ended();
             match status {
                 Ok(status) => result(status.success(), status.to_string()),
                 Err(e) => result(false, format!("could not wait for it: {e}")),
@@ -147,7 +148,7 @@ pub async fn run_check(spec: &CheckSpec, cancel: &CancellationToken) -> Option<C
 /// Give the command a session of its own: no terminal to prompt on or write
 /// to, and a process group that can be killed as a whole.
 #[cfg(unix)]
-fn own_session(cmd: &mut tokio::process::Command) {
+pub(crate) fn own_session(cmd: &mut tokio::process::Command) {
     // SAFETY: `setsid` is async-signal-safe and touches no memory.
     unsafe {
         cmd.pre_exec(|| {
@@ -160,23 +161,84 @@ fn own_session(cmd: &mut tokio::process::Command) {
 }
 
 #[cfg(not(unix))]
-fn own_session(_cmd: &mut tokio::process::Command) {}
+pub(crate) fn own_session(_cmd: &mut tokio::process::Command) {}
 
-/// The command's process group, killed when dropped unless emptied first.
-struct Group(Option<u32>);
+/// The process group of a command started with [`own_session`], killed when
+/// dropped, and when this process exits: a Ctrl+C in the terminal does not
+/// reach a session of its own, and `exit` drops nothing. Only a signal that
+/// ends this process at once leaves the group behind.
+pub(crate) struct Group(Option<u32>);
+
+impl Group {
+    /// The group that `shell` leads.
+    pub(crate) fn of(shell: &tokio::process::Child) -> Self {
+        let id = shell.id();
+        #[cfg(unix)]
+        if let Some(id) = id {
+            static AT_EXIT: std::sync::Once = std::sync::Once::new();
+            // SAFETY: the handler takes a lock and makes system calls.
+            AT_EXIT.call_once(|| unsafe {
+                libc::atexit(end_groups);
+            });
+            match groups().as_mut() {
+                Some(groups) => {
+                    groups.insert(id);
+                }
+                None => kill_group(id),
+            }
+        }
+        Self(id)
+    }
+
+    /// Leave the group alone: its shell has been waited for, so the id may be
+    /// used again.
+    pub(crate) fn ended(mut self) {
+        self.forget();
+    }
+
+    fn forget(&mut self) -> Option<u32> {
+        let id = self.0.take()?;
+        #[cfg(unix)]
+        if let Some(groups) = groups().as_mut() {
+            groups.remove(&id);
+        }
+        Some(id)
+    }
+}
 
 impl Drop for Group {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(id) = self.0.take() {
-            // SAFETY: a plain system call; the group exists as long as its
-            // leader has not been waited for, which `run_check` guarantees.
-            unsafe {
-                libc::killpg(id as libc::pid_t, libc::SIGKILL);
-            }
+        if let Some(id) = self.forget() {
+            kill_group(id);
         }
     }
 }
+
+/// The groups that still run, `None` once this process exits.
+#[cfg(unix)]
+fn groups() -> std::sync::MutexGuard<'static, Option<BTreeSet<u32>>> {
+    static GROUPS: Mutex<Option<BTreeSet<u32>>> = Mutex::new(Some(BTreeSet::new()));
+    GROUPS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(unix)]
+extern "C" fn end_groups() {
+    for id in groups().take().into_iter().flatten() {
+        kill_group(id);
+    }
+}
+
+#[cfg(unix)]
+fn kill_group(id: u32) {
+    // SAFETY: a plain system call; the group exists as long as its leader has
+    // not been waited for, which the owner of the `Group` guarantees.
+    unsafe {
+        libc::killpg(id as libc::pid_t, libc::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_group(_id: u32) {}
 
 async fn read_into(stream: Option<impl AsyncRead + Unpin>, output: &Mutex<OutputEnd>) {
     let Some(mut stream) = stream else {

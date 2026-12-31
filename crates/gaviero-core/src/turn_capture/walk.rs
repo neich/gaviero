@@ -52,6 +52,104 @@ pub struct Observed {
     pub mtime_ns: i64,
     /// Unix permission bits; `None` elsewhere.
     pub mode: Option<u32>,
+    /// See [`changed_ns`].
+    pub changed_ns: Option<i64>,
+    pub id: Option<FileId>,
+}
+
+/// When the file or its metadata last changed. On Unix this is the ctime,
+/// which, unlike the mtime, no program can set back, and which a new name
+/// changes too.
+pub(super) fn changed_ns(meta: &std::fs::Metadata) -> Option<i64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.ctime().checked_mul(1_000_000_000)?.checked_add(meta.ctime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        let latest = meta.modified().ok()?.max(meta.created().ok()?);
+        i64::try_from(latest.duration_since(UNIX_EPOCH).ok()?.as_nanos()).ok()
+    }
+}
+
+/// Which file it is, under whatever name. The number of a file that is gone
+/// can be used again, for one that is born later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileId {
+    device: u64,
+    number: u64,
+    pub born_ns: i64,
+}
+
+impl FileId {
+    /// `None` where the system does not say. Windows can give a new file the
+    /// time of an earlier one with its name, so it does not count.
+    pub fn of(meta: &std::fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let born = meta.created().ok()?.duration_since(UNIX_EPOCH).ok()?;
+            let born_ns = i64::try_from(born.as_nanos()).ok()?;
+            Some(Self { device: meta.dev(), number: meta.ino(), born_ns })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            None
+        }
+    }
+
+    /// [`Self::of`] a file that has no other name.
+    pub fn of_only_name(meta: &std::fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        if std::os::unix::fs::MetadataExt::nlink(meta) != 1 {
+            return None;
+        }
+        Self::of(meta)
+    }
+}
+
+/// Where the walk enters a folder, and where that folder really is: it can be
+/// a link, the only ones that the walk follows. A review names a file by the
+/// first, the traces, claims and [`super::HostWriteLedger`] by the second.
+pub(super) struct Places {
+    /// `(entered, real)`, the innermost first.
+    folders: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Places {
+    pub fn new(scope: &CaptureScope) -> Self {
+        let mut entered = Vec::new();
+        for root in &scope.roots {
+            let state = root.join(".gaviero");
+            let included = scope.include_ignored.iter();
+            entered.extend(included.filter_map(|folder| included_path(root, folder)));
+            entered.extend(GAVIERO_CONTENT_DIRS.iter().map(|sub| state.join(sub)));
+            entered.extend([state, root.clone()]);
+        }
+        entered.sort_by_key(|folder| std::cmp::Reverse(folder.components().count()));
+        let real = |folder: PathBuf| {
+            let real = crate::write_claims::resolve_folder(&folder);
+            (folder, real)
+        };
+        Self { folders: entered.into_iter().map(real).collect() }
+    }
+
+    /// Where the file `path` of a review really is, or was.
+    pub fn real(&self, path: &Path) -> PathBuf {
+        let mut below = self.folders.iter().filter_map(|(entered, real)| {
+            Some(real.join(path.strip_prefix(entered).ok()?))
+        });
+        below.next().unwrap_or_else(|| path.to_path_buf())
+    }
+
+    /// The names a review can have for the file that is really at `path`.
+    pub fn listed(&self, path: &Path) -> impl Iterator<Item = PathBuf> {
+        self.folders.iter().filter_map(move |(entered, real)| {
+            Some(entered.join(path.strip_prefix(real).ok()?))
+        })
+    }
 }
 
 /// Directory names never descended into.
@@ -179,6 +277,45 @@ fn walk_root(root: &Path, scope: &CaptureScope, seen: &mut Seen) {
 /// `.gaviero/` subfolders that hold user content steering agents (workflow
 /// scripts, skills), walked whole. The rest of `.gaviero/` is runtime state.
 const GAVIERO_CONTENT_DIRS: &[&str] = &[crate::scripts::SCRIPTS_SUBDIR, "skills"];
+
+/// `path` is in the part of a `.gaviero/` folder that gaviero itself writes
+/// all the time: databases, history, records of turns and runs.
+pub(crate) fn is_runtime_state(path: &Path) -> bool {
+    let mut names = path.components().map(|c| c.as_os_str().to_str().unwrap_or_default());
+    names.any(|name| name == ".gaviero")
+        && names.next().is_some_and(|name| {
+            name != "settings.json" && !GAVIERO_CONTENT_DIRS.contains(&name)
+        })
+}
+
+/// At most `limit` files in `folder`, without `.git/` and the runtime state of
+/// `.gaviero/`: first those that no ignore rule names, then the others. A
+/// review can list any of these ([`CaptureScope::include_ignored`], sensitive
+/// names), and which ones is not known here.
+pub(super) fn files_in(folder: &Path, limit: usize) -> Vec<PathBuf> {
+    let files = |ignore_rules: bool| {
+        let top = folder.to_path_buf();
+        WalkBuilder::new(folder)
+            .standard_filters(false)
+            .parents(ignore_rules)
+            .ignore(ignore_rules)
+            .git_ignore(ignore_rules)
+            .require_git(false)
+            .filter_entry(move |entry| {
+                let below = entry.path().strip_prefix(&top).unwrap_or(entry.path());
+                entry.file_name() != ".git" && !is_runtime_state(below)
+            })
+            .build()
+            .flatten()
+            .filter(|entry| entry.file_type().is_some_and(|t| t.is_file()))
+            .map(|entry| entry.into_path())
+    };
+    let mut found: Vec<PathBuf> = files(true).take(limit).collect();
+    let listed: HashSet<PathBuf> = found.iter().cloned().collect();
+    let left = limit - found.len();
+    found.extend(files(false).filter(|file| !listed.contains(file)).take(left));
+    found
+}
 
 /// `folder` resolved under `root`, if it is a root-relative path to an
 /// existing directory.
@@ -334,6 +471,8 @@ pub(crate) fn observe(root: &Path, path: &Path) -> Option<Observed> {
         size: meta.len(),
         mtime_ns: mtime_ns(&meta),
         mode: crate::util::fs::file_mode(&meta),
+        changed_ns: changed_ns(&meta),
+        id: FileId::of(&meta),
     })
 }
 
@@ -343,6 +482,14 @@ pub(crate) fn mtime_ns(meta: &std::fs::Metadata) -> i64 {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
         .unwrap_or(0)
+}
+
+/// When the file was made, as far as it says that itself: when it was born, or
+/// when it was written last if that is earlier. A copy made by `mv` or `cp -p`
+/// is born when it is made, but keeps the other time. `None` where the system
+/// does not say.
+pub(crate) fn made_ns(meta: &std::fs::Metadata) -> Option<i64> {
+    Some(FileId::of(meta)?.born_ns.min(mtime_ns(meta)))
 }
 
 /// Where one path stands in the capture ([`PathFilter::place_as`]).

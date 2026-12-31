@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::walk::FileId;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub root: PathBuf,
@@ -23,6 +25,12 @@ pub struct Entry {
     /// file restores them (`None` off Unix and in baselines older than this).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<u32>,
+    /// When the file last changed ([`super::walk::changed_ns`]) and which one it
+    /// is, both from the last scan of this process.
+    #[serde(skip)]
+    pub changed_ns: Option<i64>,
+    #[serde(skip)]
+    pub id: Option<FileId>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
