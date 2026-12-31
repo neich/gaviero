@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 use crate::acp::client::{propose_delete, propose_write};
 use crate::acp::protocol::{is_subagent_tool_name, subagent_description};
 use crate::context_planner::{ContinuityHandle, ContinuityMode, ProviderProfile};
-use crate::observer::AcpObserver;
+use crate::observer::{AcpObserver, ReasoningPart};
 use crate::swarm::backend::cursor::{
     CursorEvent, cursor_argv, is_auth_error, parse_cursor_event, prepare_cursor_prompt,
     set_cursor_process, tool_display_name, write_tool_args,
@@ -444,7 +444,7 @@ impl CursorSession {
         }
 
         if in_thinking {
-            self.observer.on_stream_chunk("\n</think>\n");
+            self.observer.on_reasoning(ReasoningPart::End);
         }
 
         // ── Cleanup / cancel handling ──────────────────────────────────
@@ -697,7 +697,7 @@ impl CursorSession {
             CursorEvent::UserEcho => false,
             CursorEvent::AssistantDelta(text) => {
                 if *in_thinking {
-                    self.observer.on_stream_chunk("\n</think>\n");
+                    self.observer.on_reasoning(ReasoningPart::End);
                     *in_thinking = false;
                 }
                 self.observer.on_stream_chunk(&text);
@@ -713,15 +713,15 @@ impl CursorSession {
             }
             CursorEvent::ThinkingDelta(text) => {
                 if !*in_thinking {
-                    self.observer.on_stream_chunk("<think>\n");
+                    self.observer.on_reasoning(ReasoningPart::Start);
                     *in_thinking = true;
                 }
-                self.observer.on_stream_chunk(&text);
+                self.observer.on_reasoning(ReasoningPart::Text(&text));
                 false
             }
             CursorEvent::ThinkingCompleted => {
                 if *in_thinking {
-                    self.observer.on_stream_chunk("\n</think>\n");
+                    self.observer.on_reasoning(ReasoningPart::End);
                     *in_thinking = false;
                 }
                 false
@@ -731,6 +731,10 @@ impl CursorSession {
                 name,
                 args_json,
             } => {
+                if *in_thinking {
+                    self.observer.on_reasoning(ReasoningPart::End);
+                    *in_thinking = false;
+                }
                 let tool_label = tool_display_name(&name);
                 self.observer.on_tool_call_started(&tool_label);
                 self.observer
@@ -1003,6 +1007,51 @@ mod tests {
             recorder.writes(),
             vec![FileWrite::unknown(dir.path().join("w.txt"))]
         );
+    }
+
+    /// Reasoning goes to `on_reasoning` and not into the text, and a tool call
+    /// ends it.
+    #[tokio::test]
+    async fn reasoning_is_reported_apart_from_the_text() {
+        #[derive(Clone, Default)]
+        struct Seen(Arc<std::sync::Mutex<Vec<String>>>);
+        impl Seen {
+            fn note(&self, what: String) {
+                self.0.lock().unwrap().push(what);
+            }
+        }
+        impl AcpObserver for Seen {
+            fn on_stream_chunk(&self, text: &str) {
+                self.note(format!("text {text}"));
+            }
+            fn on_reasoning(&self, part: ReasoningPart<'_>) {
+                self.note(format!("{part:?}"));
+            }
+            fn on_tool_call_started(&self, _: &str) {
+                self.note("tool".into());
+            }
+            fn on_streaming_status(&self, _: &str) {}
+            fn on_message_complete(&self, _: &str, _: &str) {}
+            fn on_proposal_deferred(&self, _: &Path, _: Option<&str>, _: &str) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let seen = Seen::default();
+        let thinking = r#"{"type":"thinking","subtype":"delta","text":"hm","session_id":"s-1","timestamp_ms":1}"#;
+        dispatch_lines(
+            Box::new(seen.clone()),
+            dir.path(),
+            &[
+                thinking,
+                r#"{"type":"tool_call","subtype":"started","call_id":"c1","tool_call":{"readToolCall":{"args":{"path":"r.txt"}}}}"#,
+                thinking,
+                r#"{"type":"thinking","subtype":"completed","session_id":"s-1","timestamp_ms":1}"#,
+            ],
+        )
+        .await;
+        let block = ["Start", "Text(\"hm\")", "End"];
+        let expected: Vec<&str> = block.into_iter().chain(["tool"]).chain(block).collect();
+        assert_eq!(*seen.0.lock().unwrap(), expected);
     }
 
     #[tokio::test]

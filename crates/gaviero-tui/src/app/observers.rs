@@ -5,7 +5,9 @@ use tokio::sync::mpsc;
 use crate::event::Event;
 
 use gaviero_core::history::HistoryRecorder;
-use gaviero_core::observer::{AcpObserver, ToolCallOutcome, ToolOutputOutcome, WriteGateObserver};
+use gaviero_core::observer::{
+    AcpObserver, ReasoningPart, ToolCallOutcome, ToolOutputOutcome, WriteGateObserver,
+};
 use gaviero_core::types::WriteProposal;
 
 pub(super) struct TuiWriteGateObserver {
@@ -58,6 +60,14 @@ impl AcpObserver for TuiAcpObserver {
             conv_id: self.conv_id.clone(),
             text: text.to_string(),
         });
+    }
+
+    /// The chat says that the model is thinking, never what: the text would
+    /// bury the reply. The phone gets the same status.
+    fn on_reasoning(&self, part: ReasoningPart<'_>) {
+        if part == ReasoningPart::Start {
+            self.on_streaming_status("Thinking...");
+        }
     }
 
     fn on_tool_call_started(&self, tool_name: &str) {

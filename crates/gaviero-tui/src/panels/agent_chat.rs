@@ -16,6 +16,7 @@ use unicode_width::UnicodeWidthChar;
 use unicode_width::UnicodeWidthStr;
 
 use gaviero_core::agent_guard::write_rail::OUTSIDE_WRITE_TOOL_NAME;
+use gaviero_core::swarm::backend::shared::LLAMACPP_ANY_MODEL;
 
 use crate::app::collapse_file_blocks;
 use crate::pictures::Pictures;
@@ -1474,9 +1475,8 @@ impl AgentChatState {
                 options.push(ollama_example);
             }
             // Until the server has said what it offers
-            // ([`Self::set_llamacpp_models`]): a single-model llama-server
-            // ignores the id, so this one reaches whatever it serves.
-            let llamacpp_example = "llamacpp:default".to_string();
+            // ([`Self::set_llamacpp_models`]).
+            let llamacpp_example = LLAMACPP_ANY_MODEL.to_string();
             if !options.iter().any(|opt| opt == &llamacpp_example) {
                 options.push(llamacpp_example);
             }
@@ -1487,10 +1487,10 @@ impl AgentChatState {
 
     /// Put `specs`, the models of the user's llama.cpp server, in the place of
     /// the `llamacpp:` entries known so far, also in a `/model` list that is
-    /// open. An empty list changes nothing.
-    pub(crate) fn set_llamacpp_models(&mut self, specs: Vec<String>) {
+    /// open. Empty: they are not known (any more).
+    pub(crate) fn set_llamacpp_models(&mut self, mut specs: Vec<String>) {
         if specs.is_empty() {
-            return;
+            specs.push(LLAMACPP_ANY_MODEL.to_string());
         }
         let mut options = self.model_options().to_vec();
         options.retain(|spec| !spec.starts_with("llamacpp:"));
@@ -4702,6 +4702,14 @@ impl AgentChatState {
         let clean = crate::widgets::render_utils::strip_ansi(text);
         let conv = &mut self.conversations[idx];
         if let Some(reply) = conv.open_reply() {
+            // Text right after a tool call goes below its marker, not onto it.
+            let after_marker = reply
+                .tool_calls
+                .last()
+                .is_some_and(|name| reply.content.ends_with(&format!("\n[{name}]")));
+            if after_marker && !clean.is_empty() && !clean.starts_with('\n') {
+                reply.content.push_str("\n\n");
+            }
             reply.content.push_str(&clean);
             if idx == self.active_conv {
                 self.auto_scroll_during_stream();
@@ -7943,6 +7951,24 @@ mod tests {
                 .filter(|m| m.role == ChatRole::Assistant)
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn text_after_a_tool_call_starts_below_its_marker() {
+        let mut state = AgentChatState::new();
+        let conv_id = state.active_conversation_id().to_string();
+        state.append_stream_chunk_to(&conv_id, "I look.");
+        state.add_tool_call_to(&conv_id, "Read: a.rs");
+        state.add_tool_call_to(&conv_id, "Read: b.rs");
+        state.append_stream_chunk_to(&conv_id, "Both ");
+        state.append_stream_chunk_to(&conv_id, "are fine.");
+        state.add_tool_call_to(&conv_id, "Bash: ls");
+        state.append_stream_chunk_to(&conv_id, "\nDone.");
+        let reply = state.conversations[state.active_conv].messages.last().unwrap();
+        assert_eq!(
+            reply.content,
+            "I look.\n[Read: a.rs]\n[Read: b.rs]\n\nBoth are fine.\n[Bash: ls]\nDone."
         );
     }
 
