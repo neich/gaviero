@@ -280,6 +280,10 @@ pub struct StoredMessage {
     /// The user marked this message's exchange to carry over on `/handoff`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kept: bool,
+    /// The turn a user message started. It ties the message to its tool calls
+    /// in the transcript ([`transcript_path`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
 }
 
 /// A full conversation stored on disk.
@@ -471,7 +475,26 @@ pub fn delete_conversation(workspace_key: &Path, conv_id: &str) -> Result<()> {
     if path.exists() {
         std::fs::remove_file(&path)?;
     }
-    Ok(())
+    delete_transcript(workspace_key, conv_id)
+}
+
+/// Where a chat's tool calls and results are kept for its next turn, beside
+/// the saved conversation. Written by gaviero's own loop only
+/// ([`crate::acp::session::TranscriptOptions`]).
+pub fn transcript_path(workspace_key: &Path, conv_id: &str) -> Option<PathBuf> {
+    Some(conversations_dir(workspace_key)?.join(format!("{conv_id}.transcript.jsonl")))
+}
+
+/// Remove a chat's transcript. That there is none is fine.
+pub fn delete_transcript(workspace_key: &Path, conv_id: &str) -> Result<()> {
+    let path = transcript_path(workspace_key, conv_id)
+        .context("could not determine conversations directory")?;
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("removing {}", path.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -690,6 +713,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 timestamp: 0,
                 kept: false,
+                turn_id: None,
             }],
             created: 1,
             updated: 2,
@@ -711,6 +735,28 @@ mod tests {
         let back = load_conversation(key, "c1").expect("conversation still parses");
         assert_eq!(back.title, "Second");
         assert!(back.messages.is_empty());
+
+        let _ = std::fs::remove_dir_all(state_dir_for(key).unwrap());
+    }
+
+    /// The transcript lies beside the conversation, in the data folder, and
+    /// goes with it.
+    #[test]
+    fn deleting_a_conversation_takes_its_transcript_along() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path();
+        let path = transcript_path(key, "c1").unwrap();
+        assert!(path.starts_with(state_dir_for(key).unwrap()));
+        assert!(!path.starts_with(key), "never in the workspace");
+        delete_transcript(key, "c1").expect("there is none, and that is fine");
+
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{}\n").unwrap();
+        let other = transcript_path(key, "c2").unwrap();
+        std::fs::write(&other, "{}\n").unwrap();
+        delete_conversation(key, "c1").unwrap();
+        assert!(!path.exists());
+        assert!(other.exists());
 
         let _ = std::fs::remove_dir_all(state_dir_for(key).unwrap());
     }
@@ -778,6 +824,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 timestamp: 1_757_000_042,
                 kept: false,
+                turn_id: None,
             }],
             created: 1000,
             updated: 2000,

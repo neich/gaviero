@@ -922,9 +922,9 @@ pub fn apply_remote_prompt(
 
 // ── Turn review (1.2) ───────────────────────────────────────────────
 
-/// Phone decision on a pending turn review. Whole-file and turn-level only;
-/// a revert of a file changed after the turn is refused (the drift
-/// confirmation is desktop-only).
+/// Phone decision on a pending turn review. Whole-file and turn-level only.
+/// A revert that would overwrite changes made after the turn is refused (the
+/// confirmation for that is desktop-only).
 pub fn apply_turn_review_action(
     app: &mut App,
     action: &gaviero_remote::envelope::TurnReviewAction,

@@ -2245,7 +2245,7 @@
           },
           {
             "const": "revert",
-            "description": "Rejected: back to the pre-prompt version (already applied on disk).",
+            "description": "Rejected: back to the pre-prompt version (already applied on disk).\nWhat others changed in the file stays when the desktop knows which\nlines are theirs.",
             "type": "string"
           },
           {

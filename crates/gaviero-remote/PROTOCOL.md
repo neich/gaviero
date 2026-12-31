@@ -48,12 +48,13 @@ finalized, from either side.
 | server frame `turn_review_updated` | `{ review: TurnReview }` — decisions or overlap marks changed (upsert) |
 | server frame `turn_review_resolved` | `{ turn_id, conv_id?, kept, reverted, failed? }` — finalized; drop it, the conversation is unblocked |
 | `snapshot.open_turn_reviews` | optional `[TurnReview]`, omitted when empty; a snapshot replaces the client's set |
-| client frame `turn_review_action` | `{ turn_id, action, path? }` — the four decisions, each applied immediately: `keep_file` (accept) / `revert_file` (reject: back to the pre-prompt version) for one file, `keep_all` / `revert_all` for every file still `pending`. The review ends (`turn_review_resolved`) once no file is `pending`. `finalize` is accepted as `keep_all`. `path` (a `TurnReviewFile.path`) required for the per-file actions. |
+| client frame `turn_review_action` | `{ turn_id, action, path? }` — the four decisions, each applied immediately: `keep_file` (accept) / `revert_file` (reject: back to the pre-prompt version, but for what others changed, see below) for one file, `keep_all` / `revert_all` for every file still `pending`. The review ends (`turn_review_resolved`) once no file is `pending`. `finalize` is accepted as `keep_all`. `path` (a `TurnReviewFile.path`) required for the per-file actions. |
 | `command_error.code` | `turn_review_pending`, `unknown_turn_review` (already finalized — usually by the desktop; refresh, do not retry) |
 
-Rejecting a file that changed *after* the turn needs a confirmation that is desktop-only: from the
-phone, `revert_file` / `revert_all` on such a file fails with `invalid_payload` and leaves it
-`pending`.
+A reject keeps what was changed in the file *after* the turn and, when the desktop traced the writes,
+what others changed in it *during* the turn. When that is not possible, `revert_file` / `revert_all`
+fails for that file with `invalid_payload` and leaves it `pending`. Overwriting changes made after the
+turn needs a confirmation that is desktop-only.
 
 Compatibility: a 1.1 client ignores the new frames and the snapshot field; its `send_prompt` on a
 blocked conversation fails with a code it maps to `unrecognized`.
@@ -299,10 +300,11 @@ TurnReview           { turn_id, conv_id?, outcome, files: [TurnReviewFile], warn
 TurnReviewFile       { path, folder?, change, decision, revertible, binary, overlap_with? }  (1.2; folder 1.5)
   change ∈ added | modified | deleted
   decision ∈ pending | keep | revert | revert_hunks — pending = not decided yet; keep =
-  accepted; revert = rejected (already back to the pre-prompt version on disk);
+  accepted; revert = rejected (the turn's changes are already undone on disk);
   revert_hunks is not produced by current desktops.
   path is workspace-folder-relative; folder (1.5) labels that workspace folder. revertible: false ⇒ keep is the only option.
-  overlap_with lists turn ids whose window overlapped and changed the same path.
+  overlap_with lists turn ids whose window overlapped and changed the same path, and the
+  names of other agents that changed it (`chat 'x'`, `editor`, …).
 
 RemoteSettings       { default_model?, default_effort? }
   Explicit allow-list; never raw workspace settings. Additions are minor bumps.
