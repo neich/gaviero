@@ -1123,6 +1123,7 @@ fn swarm_config(
                     .resolve_setting(S::TURN_REVIEW_ATTRIBUTION, Some(&root))
                     .as_bool()
                     .unwrap_or(true),
+                trace: workspace.trace_writes(Some(&root)),
             }
         }),
         workspace_root: root,
@@ -1779,8 +1780,12 @@ fn undo_pressed(app: &mut App) {
     };
     let run = dash.run_id;
     let tx = app.event_tx.clone();
+    let turns = app.turn_capture.clone();
+    let revert = move || {
+        turns.host_change(|about_to_change| pipeline::revert_swarm(&root, &result, about_to_change))
+    };
     tokio::task::spawn(async move {
-        let outcome = tokio::task::spawn_blocking(move || pipeline::revert_swarm(&root, &result))
+        let outcome = tokio::task::spawn_blocking(revert)
             .await
             .map_err(|e| e.to_string())
             .and_then(|r| r.map_err(|e| format!("{e:#}")));

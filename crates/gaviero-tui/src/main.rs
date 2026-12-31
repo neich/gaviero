@@ -477,13 +477,15 @@ async fn run(cli: Cli) -> Result<bool> {
     // Cursor has no flag to switch its instruction files off; its only bypass
     // is `.cursorignore`. Sync it before the first agent can spawn, whichever
     // setup path this launch took.
+    let mut cursorignore_changed = Vec::new();
     if !editor_only {
         let roots: Vec<std::path::PathBuf> = workspace
             .roots()
             .iter()
             .map(|r| r.to_path_buf())
             .collect();
-        for changed in gaviero_core::instructions::sync_cursorignore_roots(&roots) {
+        cursorignore_changed = gaviero_core::instructions::sync_cursorignore_roots(&roots);
+        for changed in &cursorignore_changed {
             tracing::info!(".cursorignore synced for {}", changed.display());
         }
     }
@@ -645,7 +647,14 @@ async fn run(cli: Cli) -> Result<bool> {
     app.show_settings_errors();
 
     if !editor_only {
-        start_agent_services(&mut app, &event_loop, workspace_for_memory, memory_root, embedder_name);
+        start_agent_services(
+            &mut app,
+            &event_loop,
+            workspace_for_memory,
+            memory_root,
+            embedder_name,
+            cursorignore_changed,
+        );
     }
     // Every TUI, editor-only and outside a session host included, publishes
     // its status for the session host's Overview tab.
@@ -874,6 +883,7 @@ fn start_agent_services(
     workspace_for_memory: gaviero_core::workspace::Workspace,
     memory_root: Option<PathBuf>,
     embedder_name: String,
+    cursorignore_changed: Vec<PathBuf>,
 ) {
     // The `editor` write-claim writer: host writes (saves, review reverts,
     // config synthesis) are published so other processes' turn reviews leave
@@ -894,22 +904,19 @@ fn start_agent_services(
         }
     }
 
+    // Written before there was a writer to record it with.
+    for path in cursorignore_changed {
+        app.turn_capture.record_host_state(&path);
+    }
+
     // Cursor's read policy lives in `.cursor/hooks.json`, agy's in
     // `.agents/hooks.json` (plus the `.gaviero/skills` entry in
-    // `.agents/skills.json`). Written here, before any turn starts, so they are
-    // host writes and never land in TURN REVIEW; the per-spawn calls in the
-    // Cursor and agy sessions are then no-ops.
+    // `.agents/skills.json`). Written here and again before each turn that
+    // needs them, always as host writes that never land in TURN REVIEW; the
+    // per-spawn calls in the Cursor and agy sessions are then no-ops.
     {
-        let cli = gaviero_core::mcp::resolver::resolve_cli_binary();
-        for folder in app.workspace.folders() {
-            if let Err(e) = gaviero_core::agent_guard::cursor::ensure_cursor_hooks(&folder.path, &cli)
-            {
-                tracing::warn!(error = %e, "could not write .cursor/hooks.json");
-            }
-            if let Err(e) = gaviero_core::agent_guard::agy::ensure_agy_files(&folder.path, &cli) {
-                tracing::warn!(error = %e, "could not write .agents/hooks.json");
-            }
-        }
+        let folders: Vec<PathBuf> = app.workspace.folders().iter().map(|f| f.path.clone()).collect();
+        crate::app::write_hook_files(&app.turn_capture, &folders, (true, true));
     }
 
     // Egress proxy (`agent.network.mode`, default `log`): every agent spawn

@@ -28,14 +28,19 @@ pub(super) fn handle_codex_trust_key(app: &mut App, key: &crossterm::event::KeyE
         return;
     };
 
-    if let Some(root) = app.workspace.roots().first().map(|p| p.to_path_buf())
-        && let Err(e) = app.workspace.save_folder_setting(
-            &root,
-            S::MCP_GAVIERO_CODEX_TRUST,
-            serde_json::json!(decision),
-        )
-    {
-        tracing::warn!("persisting codexTrust failed: {e}");
+    if let Some(root) = app.workspace.roots().first().map(|p| p.to_path_buf()) {
+        // The agent of another conversation can be at work.
+        let saved = app.turn_capture.host_change(|about_to_change| {
+            about_to_change(&app.workspace.folder_setting_path(&root));
+            app.workspace.save_folder_setting(
+                &root,
+                S::MCP_GAVIERO_CODEX_TRUST,
+                serde_json::json!(decision),
+            )
+        });
+        if let Err(e) = saved {
+            tracing::warn!("persisting codexTrust failed: {e}");
+        }
     }
 
     match dialog.pending {

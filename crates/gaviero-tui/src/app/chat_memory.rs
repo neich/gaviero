@@ -88,6 +88,7 @@ pub(crate) fn consolidate_conversation(
         &app.workspace,
         Some(&workspace_root),
     );
+    let turns = app.turn_capture.clone();
 
     tokio::spawn(async move {
         // The ack (`Queued`) arrives after the session consolidator's prep
@@ -108,14 +109,16 @@ pub(crate) fn consolidate_conversation(
                     report.promoted,
                     report.pruned
                 );
-                if let Err(error) = gaviero_core::skills::emit::emit_after_consolidation(
-                    &workspace_root,
-                    mem.as_ref(),
-                    &skills_emit,
-                )
-                .await
-                {
-                    tracing::warn!("skills.emit after conversation consolidation failed: {error}");
+                use gaviero_core::skills::emit::{EmitOutcome, emit_after_consolidation};
+                match emit_after_consolidation(&workspace_root, mem.as_ref(), &skills_emit).await {
+                    // gaviero's own files: no turn that runs has made them.
+                    Ok(EmitOutcome::Written { paths, .. }) => {
+                        paths.iter().for_each(|path| turns.record_host_state(path));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!("skills.emit after conversation consolidation failed: {error}");
+                    }
                 }
             }
             Err(e) => {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::editor::buffer::{DiffMark, DiffView};
 
 pub(super) fn render(app: &mut App, frame: &mut Frame) {
     let size = frame.area();
@@ -1451,13 +1452,13 @@ pub(super) fn render_markdown_preview(app: &mut App, frame: &mut Frame, area: Re
     }
     // A diff tab's preview renders the spliced old + new text: tint and mark
     // the rows its changed lines became, as the source pane does.
-    let row_kinds = app
+    let row_marks = app
         .buffers
         .get(app.active_buffer)
         .and_then(|buf| buf.diff_view.as_ref())
-        .map(|dv| preview_diff_kinds(&dv.kinds, &source_map, lines.len()))
+        .map(|dv| preview_diff_marks(dv, &source_map, lines.len()))
         .unwrap_or_default();
-    let diff_rows: Vec<usize> = row_kinds
+    let diff_rows: Vec<usize> = row_marks
         .iter()
         .enumerate()
         .filter(|(_, k)| k.is_some())
@@ -1506,7 +1507,7 @@ pub(super) fn render_markdown_preview(app: &mut App, frame: &mut Frame, area: Re
         hover.as_deref(),
     );
     paint_preview_diff(
-        &row_kinds,
+        &row_marks,
         text_area,
         frame.buffer_mut(),
         scroll,
@@ -1889,25 +1890,21 @@ fn sync_preview_to_editor(app: &mut App, editor_top: Option<usize>, source_map: 
     app.set_preview_scroll(preview_row_of_source_line(source_map, top));
 }
 
-/// Diff kind of every preview row of a diff tab (`None` = unchanged), one
-/// entry per row of `total_rows`.
+/// What every preview row of a diff tab is (`None` = unchanged), one entry per
+/// row of `total_rows`.
 ///
 /// A changed line owns the rows from its own map entry up to the next distinct
 /// one, so a wrapped line covers every row it takes. Rows several source lines
 /// share — a dropped fence and the line after it, a collapsed section's
-/// heading and the lines hidden under it — take the last changed line's kind.
-pub(super) fn preview_diff_kinds(
-    kinds: &[crate::editor::diff::DiffKind],
+/// heading and the lines hidden under it — take the last changed line's.
+pub(super) fn preview_diff_marks(
+    diff: &DiffView,
     source_map: &[usize],
     total_rows: usize,
-) -> Vec<Option<crate::editor::diff::DiffKind>> {
-    use crate::editor::diff::DiffKind;
+) -> Vec<Option<DiffMark>> {
     let mut rows = vec![None; total_rows];
-    for (line, &kind) in kinds.iter().enumerate() {
-        if kind == DiffKind::Context {
-            continue;
-        }
-        let Some(&start) = source_map.get(line) else {
+    for (line, &start) in source_map.iter().enumerate() {
+        let Some(mark) = diff.mark(line) else {
             continue;
         };
         // The map never decreases, so the next block starts at the first
@@ -1920,7 +1917,7 @@ pub(super) fn preview_diff_kinds(
             .max(start + 1)
             .min(total_rows);
         for row in rows.iter_mut().take(end).skip(start) {
-            *row = Some(kind);
+            *row = Some(mark);
         }
     }
     rows
@@ -1936,30 +1933,27 @@ pub(super) fn preview_diff_kinds(
 ///
 /// [`chat_markdown::render_lines_to_buffer`]: crate::panels::chat_markdown::render_lines_to_buffer
 fn paint_preview_diff(
-    row_kinds: &[Option<crate::editor::diff::DiffKind>],
+    row_marks: &[Option<DiffMark>],
     area: Rect,
     buf: &mut ratatui::buffer::Buffer,
     scroll: usize,
     clear_bg: Color,
 ) {
-    use crate::editor::diff::DiffKind;
-    use crate::editor::view::{DIFF_ADD_BG, DIFF_ADD_GUTTER_FG, DIFF_REM_BG, DIFF_REM_GUTTER_FG};
     let area = area.intersection(buf.area);
     for y in area.y..area.bottom() {
         let row = scroll + (y - area.y) as usize;
-        let (bg, sign, sign_fg) = match row_kinds.get(row).copied().flatten() {
-            Some(DiffKind::Added) => (DIFF_ADD_BG, '+', DIFF_ADD_GUTTER_FG),
-            Some(DiffKind::Removed) => (DIFF_REM_BG, '-', DIFF_REM_GUTTER_FG),
-            _ => continue,
+        let mark = row_marks.get(row).copied().flatten();
+        let Some(tint) = mark.and_then(crate::editor::view::diff_tint) else {
+            continue;
         };
         for x in area.x..area.right() {
             let cell = &mut buf[(x, y)];
             if cell.bg == clear_bg {
-                cell.set_bg(bg);
+                cell.set_bg(tint.bg);
             }
         }
         if !area.is_empty() {
-            buf[(area.x, y)].set_char(sign).set_fg(sign_fg);
+            buf[(area.x, y)].set_char(tint.sign).set_fg(tint.gutter_fg);
         }
     }
 }
@@ -3056,7 +3050,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_diff_kinds_follow_the_rendered_layout() {
+    fn preview_diff_marks_follow_the_rendered_layout() {
         use crate::editor::diff::DiffKind::{self, Added, Context, Removed};
         // Same shape as above: lines 0–1 share row 0, line 2 wraps over rows
         // 1–2, lines 3–5 share one block on rows 3–6, line 6 is row 7.
@@ -3066,11 +3060,20 @@ mod tests {
             kinds[line] = kind;
             kinds
         };
+        let marks = |kinds: &[DiffKind], total| {
+            let diff = DiffView {
+                kinds: kinds.to_vec(),
+                authors: Vec::new(),
+                labelled: None,
+                original_text: String::new(),
+            };
+            preview_diff_marks(&diff, &map, total)
+        };
         let rows = |kinds: &[DiffKind], total| -> Vec<(usize, DiffKind)> {
-            preview_diff_kinds(kinds, &map, total)
+            marks(kinds, total)
                 .into_iter()
                 .enumerate()
-                .filter_map(|(row, k)| k.map(|k| (row, k)))
+                .filter_map(|(row, m)| m.map(|m| (row, m.kind)))
                 .collect()
         };
         assert_eq!(rows(&changed(2, Added), 8), [(1, Added), (2, Added)], "every wrapped row");
@@ -3083,7 +3086,7 @@ mod tests {
         assert_eq!(rows(&changed(6, Removed), 8), [(7, Removed)], "the last block");
         assert_eq!(rows(&changed(4, Added), 5), [(3, Added), (4, Added)], "clipped");
         assert!(rows(&[Context; 7], 8).is_empty());
-        assert_eq!(preview_diff_kinds(&[Context; 7], &map, 8).len(), 8, "one entry per row");
+        assert_eq!(marks(&[Context; 7], 8).len(), 8, "one entry per row");
         // A kind past the map (the rope's empty last line) marks nothing.
         let mut kinds = vec![Context; 9];
         kinds[8] = Added;
@@ -3099,11 +3102,12 @@ mod tests {
     fn preview_diff_tints_free_cells_and_signs_the_padding_column() {
         use crate::editor::diff::DiffKind::{Added, Removed};
         use crate::editor::view::{DIFF_ADD_BG, DIFF_REM_BG};
+        let mark = |kind| Some(DiffMark { kind, by_other: false });
         let area = Rect::new(0, 0, 6, 3);
         let mut buf = ratatui::buffer::Buffer::empty(area);
         buf[(2, 0)].set_bg(Color::Blue); // e.g. a hovered link
         // Scrolled by one: screen rows show preview rows 1..4.
-        paint_preview_diff(&[None, Some(Removed), None, Some(Added)], area, &mut buf, 1, Color::Reset);
+        paint_preview_diff(&[None, mark(Removed), None, mark(Added)], area, &mut buf, 1, Color::Reset);
         assert_eq!(buf[(0, 0)].symbol(), "-");
         assert_eq!(buf[(1, 0)].bg, DIFF_REM_BG);
         assert_eq!(buf[(2, 0)].bg, Color::Blue, "a cell with its own background keeps it");

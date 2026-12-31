@@ -4,10 +4,11 @@
 //! The agent's edits are already on disk when this opens. There are four
 //! decisions, each applied immediately: accept (`a`) or reject (`r`) the
 //! selected file, accept (`A`) or reject (`R`) everything not decided yet.
-//! Reject means going back to the pre-prompt version. The review ends when
-//! every file has a decision. A conversation with a pending review cannot
-//! send its next prompt; other conversations are unaffected, so the panel is
-//! a left-panel mode rather than a modal lock.
+//! Reject means going back to the pre-prompt version; in a file that another
+//! agent or the user changed too, it takes back this agent's lines and leaves
+//! theirs. The review ends when every file has a decision. A conversation with
+//! a pending review cannot send its next prompt; other conversations are
+//! unaffected, so the panel is a left-panel mode rather than a modal lock.
 //!
 //! Every core call (drift checks, reverts) runs from a handler, never from the
 //! render path: render reads the panel's list state only.
@@ -30,7 +31,7 @@ use ratatui::widgets::{Block, Borders, Widget};
 use gaviero_core::history::ChangedFile;
 use gaviero_core::turn_capture::{
     BlobRef, ChangeKind, FileChange, FileDecision, PendingReview, ResolvedDecision, RevertOutcome,
-    ReviewedTurn, TurnOutcome, revert_file,
+    ReviewedTurn, TurnOutcome, revert_file, undo_own_lines,
 };
 
 use super::*;
@@ -197,6 +198,42 @@ pub(super) fn restore_on_startup(app: &mut App) {
 pub(super) fn note_host_write(app: &App, path: &std::path::Path) {
     let bytes = std::fs::read(path).ok();
     app.turn_capture.record_host_write(path, bytes.as_deref());
+}
+
+/// The user is about to write `path` through the editor: keep what is in it
+/// now, so that a review of a turn that changed the same file can tell the two
+/// apart. [`note_host_write`] follows.
+pub(super) fn host_write_begins(app: &App, path: &std::path::Path) {
+    app.turn_capture.host_write_begins(path);
+}
+
+/// Write the files in `folders` in which Cursor and agy read gaviero's rules
+/// (`.cursor/hooks.json`, `.agents/*.json`), where they are not up to date, and
+/// record what changed as gaviero's own. Returns the changed files.
+pub(crate) fn write_hook_files(
+    turns: &gaviero_core::turn_capture::TurnCapture,
+    folders: &[std::path::PathBuf],
+    (cursor, agy): (bool, bool),
+) -> Vec<std::path::PathBuf> {
+    use gaviero_core::agent_guard::{agy::ensure_agy_files, cursor::ensure_cursor_hooks};
+    let cli = gaviero_core::mcp::resolver::resolve_cli_binary();
+    let mut changed = Vec::new();
+    for folder in folders {
+        if cursor {
+            match ensure_cursor_hooks(folder, &cli) {
+                Ok(path) => changed.extend(path),
+                Err(e) => tracing::warn!(error = %e, "could not write .cursor/hooks.json"),
+            }
+        }
+        if agy {
+            match ensure_agy_files(folder, &cli) {
+                Ok(paths) => changed.extend(paths),
+                Err(e) => tracing::warn!(error = %e, "could not write .agents/hooks.json"),
+            }
+        }
+    }
+    changed.iter().for_each(|path| turns.record_host_state(path));
+    changed
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────
@@ -442,7 +479,7 @@ enum RejectError {
 ///   changed the same file and has not decided it, that one goes first:
 ///   rejecting it there restores this turn's version, after which this
 ///   reject restores the file exactly. (If the later review kept it, this
-///   reject meets the usual "changed after the turn" confirmation.)
+///   reject leaves the later turn's lines, or asks before it overwrites them.)
 fn reject_blocked(app: &App, change: &FileChange) -> Option<String> {
     let review = active_review(app)?;
     if super::queue_run::is_queue_turn(app, &review.set.turn_id)
@@ -481,16 +518,29 @@ fn status(app: &mut App, msg: impl Into<String>) {
     app.status_message = Some((msg.into(), std::time::Instant::now()));
 }
 
-/// Go back to the pre-prompt version of file `idx` of the active review, now.
-fn reject_file(app: &mut App, idx: usize, force: bool) -> Result<(), RejectError> {
-    let path = revert_one(app, idx, force)?;
-    sync_editor(app, std::iter::once(path.as_path()));
-    Ok(())
+/// A reject that was done.
+struct Rejected {
+    path: std::path::PathBuf,
+    /// Set when the file still has changes that were not this turn's.
+    kept_others: bool,
 }
 
-/// Revert file `idx` and record the decision. Returns the reverted path; the
-/// caller syncs the editor (once, for a bulk reject).
-fn revert_one(app: &mut App, idx: usize, force: bool) -> Result<std::path::PathBuf, RejectError> {
+/// What the status line says of rejects that left changes by others in `files`.
+fn kept_others_note(files: &str) -> String {
+    format!("{files}: this agent's changes undone, the other changes kept")
+}
+
+/// Go back to the pre-prompt version of file `idx` of the active review, now.
+fn reject_file(app: &mut App, idx: usize, force: bool) -> Result<Rejected, RejectError> {
+    let rejected = revert_one(app, idx, force)?;
+    sync_editor(app, std::iter::once(rejected.path.as_path()));
+    Ok(rejected)
+}
+
+/// Revert file `idx` and record the decision; the caller syncs the editor
+/// (once, for a bulk reject). Changes that others made to the file stay. Only
+/// `force` gives up the ones made after the turn.
+fn revert_one(app: &mut App, idx: usize, force: bool) -> Result<Rejected, RejectError> {
     let Some(change) = active_review(app)
         .and_then(|r| r.set.files.get(idx))
         .cloned()
@@ -500,13 +550,25 @@ fn revert_one(app: &mut App, idx: usize, force: bool) -> Result<std::path::PathB
     if let Some(why) = reject_blocked(app, &change) {
         return Err(RejectError::Blocked(why));
     }
-    match revert_file(&app.turn_capture, &change, force) {
+    let mut kept_others = !change.shared_with.is_empty();
+    let mut outcome = revert_file(&app.turn_capture, &change, force);
+    if matches!(outcome, Ok(RevertOutcome::Drifted)) {
+        kept_others = true;
+        outcome = match undo_own_lines(&app.turn_capture, &change) {
+            Ok(RevertOutcome::Entangled(_)) => Ok(RevertOutcome::Drifted),
+            outcome => outcome,
+        };
+    }
+    match outcome {
         Ok(RevertOutcome::Reverted | RevertOutcome::AlreadyAtBefore) => {
             record_decision(app, change.key(), FileDecision::Revert);
-            Ok(change.path)
+            Ok(Rejected { path: change.path, kept_others })
         }
         Ok(RevertOutcome::Drifted) => Err(RejectError::Drifted),
         Ok(RevertOutcome::NotRevertible(why)) => Err(RejectError::Refused(why)),
+        Ok(RevertOutcome::Entangled(e)) => Err(RejectError::Refused(format!(
+            "{e}. Accept it, or change the file by hand and then accept it"
+        ))),
         Err(e) => Err(RejectError::Refused(format!("{e:#}"))),
     }
 }
@@ -571,8 +633,8 @@ fn accept_selected(app: &mut App) {
     advance_or_finish(app);
 }
 
-/// `r`: go back to the selected file's pre-prompt version. A file changed
-/// after the turn needs a second `r` (it overwrites those changes).
+/// `r`: go back to the selected file's pre-prompt version. When it changed
+/// after the turn and those changes cannot stay, a second `r` overwrites them.
 fn reject_selected(app: &mut App) {
     let idx = app.turn_review_view.selected;
     if let Some(label) = already_decided(app, idx) {
@@ -586,7 +648,12 @@ fn reject_selected(app: &mut App) {
     let force = app.turn_review_view.confirm_force.as_deref() == Some(token.as_str());
     app.turn_review_view.confirm_force = None;
     match reject_file(app, idx, force) {
-        Ok(()) => advance_or_finish(app),
+        Ok(rejected) => {
+            advance_or_finish(app);
+            if rejected.kept_others {
+                status(app, kept_others_note(&rel));
+            }
+        }
         Err(RejectError::Drifted) => {
             app.turn_review_view.confirm_force = Some(token);
             status(
@@ -631,6 +698,7 @@ fn decide_rest(app: &mut App, reject: bool, interactive: bool) -> Result<(), Str
     let force = interactive && app.turn_review_view.confirm_force.as_deref() == Some("R");
     app.turn_review_view.confirm_force = None;
     let mut reverted = Vec::new();
+    let mut kept_others = Vec::new();
     let mut drifted = Vec::new();
     let mut refused = Vec::new();
     let mut blocked: Vec<(String, String)> = Vec::new();
@@ -639,7 +707,12 @@ fn decide_rest(app: &mut App, reject: bool, interactive: bool) -> Result<(), Str
             .map(|r| r.set.files[idx].rel.clone())
             .unwrap_or_default();
         match revert_one(app, idx, force) {
-            Ok(path) => reverted.push(path),
+            Ok(rejected) => {
+                reverted.push(rejected.path);
+                if rejected.kept_others {
+                    kept_others.push(rel);
+                }
+            }
             Err(RejectError::Drifted) => drifted.push(rel),
             Err(RejectError::Refused(why)) => refused.push(format!("{rel} ({why})")),
             Err(RejectError::Blocked(why)) => blocked.push((rel, why)),
@@ -688,9 +761,13 @@ fn decide_rest(app: &mut App, reject: bool, interactive: bool) -> Result<(), Str
     }
     advance_or_finish(app);
     match refused_msg {
-        Some(msg) if !interactive => Err(msg),
-        _ => Ok(()),
+        Some(msg) if !interactive => return Err(msg),
+        None if !kept_others.is_empty() => {
+            status(app, kept_others_note(&kept_others.join(", ")));
+        }
+        _ => {}
     }
+    Ok(())
 }
 
 /// Move the selection to the next undecided file (saving the decisions so
@@ -930,6 +1007,7 @@ pub(super) fn undo_reviewed_turn(app: &mut App, turn_id: &str) -> String {
             Ok(RevertOutcome::AlreadyAtBefore) => {}
             Ok(RevertOutcome::Drifted) => skipped.push(format!("{} (changed since)", c.rel)),
             Ok(RevertOutcome::NotRevertible(why)) => skipped.push(format!("{} ({why})", c.rel)),
+            Ok(RevertOutcome::Entangled(e)) => skipped.push(format!("{} ({e})", c.rel)),
             Err(e) => skipped.push(format!("{} ({e:#})", c.rel)),
         }
     }
@@ -1020,6 +1098,10 @@ fn recorded_change(app: &App, file: &ChangedFile) -> FileChange {
         binary: false,
         overlap_with: file.overlap_with.clone(),
         maybe_from: file.maybe_from.clone(),
+        shared_with: Vec::new(),
+        steps: Vec::new(),
+        place: None,
+        only_copy_of: None,
     }
 }
 
@@ -1030,6 +1112,14 @@ pub(super) fn open_selected_change(app: &mut App) {
         return;
     };
     match super::editing::open_change_diff(app, &change) {
+        Ok(()) if super::editing::active_labelled_diff(app) => status(
+            app,
+            format!(
+                "{} — also changed by {} · m: only this agent's changes",
+                change.rel,
+                change.shared_with.join(", ")
+            ),
+        ),
         Ok(()) => status(app, format!("{} — diff of the turn's version", change.rel)),
         Err(why) => status(app, why),
     }
@@ -1203,7 +1293,7 @@ pub(crate) fn apply_remote_action(
             let idx = file_idx(app, path.ok_or("path required")?)?;
             app.turn_review_view.selected = idx;
             match reject_file(app, idx, false) {
-                Ok(()) => advance_or_finish(app),
+                Ok(_) => advance_or_finish(app),
                 Err(RejectError::Drifted) => {
                     return Err(
                         "the file changed after the turn ended; reject it on the desktop".into(),
@@ -1386,11 +1476,16 @@ pub(super) fn render_turn_review_list(app: &mut App, frame: &mut Frame, area: Re
             ChangeKind::Deleted => ('D', theme::ERROR),
         };
         let mut flags = String::new();
-        if !c.overlap_with.is_empty() {
-            flags.push_str(" ⚠overlap");
-        }
-        if !c.maybe_from.is_empty() {
-            flags.push_str(" ⚠shared");
+        if !c.shared_with.is_empty() {
+            flags.push_str(" with ");
+            flags.push_str(&c.shared_with.join(", "));
+        } else {
+            if !c.overlap_with.is_empty() {
+                flags.push_str(" ⚠overlap");
+            }
+            if !c.maybe_from.is_empty() {
+                flags.push_str(" ⚠shared");
+            }
         }
         if !c.revertible {
             flags.push_str(" ⊘no-revert");
@@ -1491,6 +1586,38 @@ mod tests {
         resolved.insert("c".to_string(), ResolvedDecision::RevertedHunks(2));
         resolved.insert("d".to_string(), ResolvedDecision::Failed("x".into()));
         assert_eq!(review_counts(&resolved), (1, 3));
+    }
+
+    /// So no review takes them for an agent's or an outside program's.
+    #[test]
+    fn hook_files_are_recorded_when_they_change() {
+        use gaviero_core::write_claims::{ClaimJournal, WriterKind};
+
+        let (dir, claims) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join(".gaviero/skills")).unwrap();
+        let turns = gaviero_core::turn_capture::TurnCapture::for_workspace(&root);
+        let journal = ClaimJournal::at(claims.path().join("claims"));
+        let editor = journal.register("editor", WriterKind::Host, "editor", vec![root.clone()]);
+        turns.set_host_writer(editor.unwrap());
+        let recorded = || -> Vec<String> {
+            let claims = &journal.snapshot(0).writers[0].claims;
+            claims.iter().map(|c| c.key.rsplit_once("/.").unwrap().1.to_string()).collect()
+        };
+
+        let folders = [root.clone()];
+        assert!(write_hook_files(&turns, &folders, (false, false)).is_empty());
+        let changed = write_hook_files(&turns, &folders, (true, false));
+        assert_eq!(changed, [root.join(".cursor/hooks.json")]);
+        write_hook_files(&turns, &folders, (true, true));
+        let all = ["cursor/hooks.json", "agents/hooks.json", "agents/skills.json"];
+        assert_eq!(recorded(), all);
+        let now = std::fs::read(root.join(".agents/hooks.json")).unwrap();
+        let hash = gaviero_core::turn_capture::store::hash_bytes(&now);
+        assert!(turns.ledger().attributes(&root.join(".agents/hooks.json"), Some(&hash), 0));
+
+        assert!(write_hook_files(&turns, &folders, (true, true)).is_empty());
+        assert_eq!(recorded(), all);
     }
 
     struct Fixture {
@@ -2087,6 +2214,31 @@ mod tests {
         assert!(!text.contains("b.txt"), "{text}");
     }
 
+    /// The user answers the question about Codex in one conversation while the
+    /// agent of another one is at work.
+    #[test]
+    fn the_answer_on_codex_trust_is_not_the_agents() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut f = Fixture::new();
+        // A review that waits keeps the pending prompt from being sent.
+        f.write("a.txt", "before\n");
+        f.turn("t0", |f| f.write("a.txt", "after\n"));
+        let scope = CaptureScope { roots: vec![f.root().to_path_buf()], ..CaptureScope::default() };
+        let handle = f.app.turn_capture.begin("t1", Some("another"), scope).unwrap();
+        f.write("b.txt", "of the agent\n");
+        f.app.codex_trust_dialog = Some(crate::app::state::CodexTrustDialog {
+            pending: crate::app::state::PendingAfterTrust::ChatSend,
+        });
+        let no = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE);
+        crate::app::session::handle_codex_trust_key(&mut f.app, &no);
+        assert!(f.read(".gaviero/settings.json").unwrap().contains("denied"));
+
+        let end = f.app.turn_capture.end(handle, TurnOutcome::Completed).unwrap();
+        let rels: Vec<&str> = end.set.files.iter().map(|c| c.rel.as_str()).collect();
+        assert_eq!(rels, ["b.txt"]);
+    }
+
     /// A turn over two workspace folders, `app` and `lib` (named "library"),
     /// that changes `main.rs` in both. Returns the two roots.
     fn two_folder_turn(f: &mut Fixture) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -2211,6 +2363,139 @@ mod tests {
         f.key('r');
         assert_eq!(f.read("a.txt").as_deref(), Some("v1\n"));
         assert!(!conv_has_pending_review(&f.app, &f.conv()));
+    }
+
+    /// A turn that changed `rel` together with others: `steps` are its
+    /// versions, each with who made it (`None` = this agent).
+    fn shared_turn(f: &mut Fixture, id: &str, rel: &str, steps: &[(Option<&str>, &str)]) {
+        use gaviero_core::turn_capture::AuthorStep;
+        use gaviero_core::turn_capture::authors::Author;
+
+        let path = f.root().join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        f.write(rel, "1\n2\n3\n4\n5\n");
+        let scope = CaptureScope {
+            roots: vec![f.root().to_path_buf()],
+            ..CaptureScope::default()
+        };
+        let conv = f.conv();
+        let handle = f.app.turn_capture.begin(id, Some(&conv), scope).unwrap();
+        f.write(rel, steps.last().unwrap().1);
+        let end = f.app.turn_capture.end(handle, TurnOutcome::Completed).unwrap();
+        let mut review = PendingReview::new(end.set);
+        let change = &mut review.set.files[0];
+        for (who, text) in steps {
+            let author = match who {
+                None => Author::Own,
+                Some(who) => {
+                    change.shared_with.push(who.to_string());
+                    Author::Other(who.to_string())
+                }
+            };
+            let hash = f.app.turn_capture.store().put(text.as_bytes()).unwrap();
+            let after = Some(recorded_blob(&hash));
+            change.steps.push(AuthorStep { author, after, moved_here: false });
+        }
+        change.steps.last_mut().unwrap().after = change.after.clone();
+        change.overlap_with = change.shared_with.clone();
+        f.app.turn_capture.save_pending(&review).unwrap();
+        on_turn_review_pending(&mut f.app, review, end.overlapped_reviews);
+    }
+
+    const BOTH: [(Option<&str>, &str); 2] = [
+        (None, "1 mine\n2\n3\n4\n5\n"),
+        (Some("chat 'opus-2'"), "1 mine\n2\n3\n4\n5 theirs\n"),
+    ];
+
+    fn status_text(f: &Fixture) -> &str {
+        f.app.status_message.as_ref().map_or("", |(msg, _)| msg)
+    }
+
+    #[test]
+    fn a_shared_file_names_the_other_agent() {
+        let mut f = Fixture::new();
+        let mut steps = BOTH.to_vec();
+        steps.push((Some("editor"), "1 mine\n2\n3 me\n4\n5 theirs\n"));
+        shared_turn(&mut f, "t1", "a.txt", &steps);
+        f.app.file_tree_width = 60;
+        let text = render_to_text(&mut f.app);
+        assert!(text.contains("M a.txt with chat 'opus-2', editor"), "{text}");
+        assert!(!text.contains("⚠overlap") && !text.contains("⚠shared"), "{text}");
+    }
+
+    #[test]
+    fn enter_on_a_shared_file_opens_a_labelled_diff() {
+        let mut f = Fixture::new();
+        shared_turn(&mut f, "t1", "a.txt", &BOTH);
+        assert!(handle_turn_review_action(&mut f.app, &Action::Enter));
+        assert_eq!(
+            status_text(&f),
+            "a.txt — also changed by chat 'opus-2' · m: only this agent's changes"
+        );
+        let text = render_to_text(&mut f.app);
+        assert!(text.contains("1 mine  ← this agent"), "{text}");
+        assert!(text.contains("5 theirs  ← chat 'opus-2'"), "{text}");
+    }
+
+    #[test]
+    fn r_on_a_shared_file_keeps_the_other_agents_lines() {
+        for key in ['r', 'R'] {
+            let mut f = Fixture::new();
+            shared_turn(&mut f, "t1", "src/a.rs", &BOTH);
+            f.key(key);
+            assert_eq!(f.read("src/a.rs").as_deref(), Some("1\n2\n3\n4\n5 theirs\n"));
+            assert_eq!(
+                status_text(&f),
+                "src/a.rs: this agent's changes undone, the other changes kept"
+            );
+            assert!(!conv_has_pending_review(&f.app, &f.conv()));
+        }
+    }
+
+    #[test]
+    fn r_is_refused_when_both_changed_the_same_line() {
+        let mut f = Fixture::new();
+        let mine = "1\n2\n3 mine\n4\n5\n";
+        let theirs = "1\n2\n3 theirs\n4\n5\n";
+        shared_turn(&mut f, "t1", "a.txt", &[(None, mine), (Some("chat 'opus-2'"), theirs)]);
+        for _ in 0..2 {
+            f.key('r');
+            assert_eq!(
+                status_text(&f),
+                "a.txt: cannot reject — chat 'opus-2' changed the same lines: \"3 mine\". \
+                 Accept it, or change the file by hand and then accept it"
+            );
+            assert_eq!(f.read("a.txt").as_deref(), Some(theirs));
+            assert!(conv_has_pending_review(&f.app, &f.conv()));
+        }
+        f.key('a');
+        assert!(!conv_has_pending_review(&f.app, &f.conv()));
+    }
+
+    #[test]
+    fn r_keeps_what_was_written_after_the_turn() {
+        let mut f = Fixture::new();
+        f.write("a.txt", "1\n2\n3\n4\n5\n");
+        f.turn("t1", |f| f.write("a.txt", "1 mine\n2\n3\n4\n5\n"));
+        f.write("a.txt", "1 mine\n2\n3\n4\n5 user\n");
+        f.key('r');
+        assert_eq!(f.read("a.txt").as_deref(), Some("1\n2\n3\n4\n5 user\n"));
+        assert_eq!(status_text(&f), "a.txt: this agent's changes undone, the other changes kept");
+        assert!(!conv_has_pending_review(&f.app, &f.conv()));
+    }
+
+    #[test]
+    fn the_phone_reject_keeps_the_other_agents_lines() {
+        let mut f = Fixture::new();
+        shared_turn(&mut f, "t1", "a.txt", &BOTH);
+        apply_remote_action(&mut f.app, "t1", "revert_file", Some("a.txt"), None).unwrap();
+        assert_eq!(f.read("a.txt").as_deref(), Some("1\n2\n3\n4\n5 theirs\n"));
+
+        let entangled = [(None, "1 mine\n"), (Some("chat 'opus-2'"), "1 theirs\n")];
+        shared_turn(&mut f, "t2", "b.txt", &entangled);
+        let why = apply_remote_action(&mut f.app, "t2", "revert_all", None, None).unwrap_err();
+        assert!(why.contains("b.txt (chat 'opus-2' changed the same lines"), "{why}");
+        assert_eq!(f.read("b.txt").as_deref(), Some("1 theirs\n"));
     }
 
     /// Mark turn `turn_id` as the block of a finished queue item.

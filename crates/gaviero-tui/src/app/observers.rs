@@ -47,6 +47,12 @@ impl AcpObserver for TuiAcpObserver {
         }
     }
 
+    fn on_file_write_begins(&self, path: &std::path::Path) {
+        if let Some(c) = &self.claims {
+            c.record_before(path);
+        }
+    }
+
     fn on_stream_chunk(&self, text: &str) {
         let _ = self.tx.send(Event::StreamChunk {
             conv_id: self.conv_id.clone(),

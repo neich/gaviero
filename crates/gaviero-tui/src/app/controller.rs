@@ -49,6 +49,19 @@ fn reranker_fallback_notice(model: &str, error: Option<&str>) -> Option<String> 
     }
 }
 
+/// Send the messages of a conversation whose `seq` is `wanted` to the phone.
+fn mirror_messages(app: &mut App, conv_idx: usize, wanted: impl Fn(u64) -> bool) {
+    use gaviero_remote::envelope::{MessageComplete, ServerFrame};
+    let conv = &app.chat_state.conversations[conv_idx];
+    for message in conv.messages.iter().filter(|m| wanted(m.seq)) {
+        app.remote.push_frame(ServerFrame::MessageComplete(MessageComplete {
+            conv_id: conv.id.clone(),
+            message: crate::app::projection::message_dto(message),
+        }));
+    }
+    app.remote.bump_global();
+}
+
 pub(super) fn handle_event(app: &mut App, event: Event) {
     match event {
         // The one key decision is `key_route::route_key`; this only carries
@@ -328,7 +341,12 @@ pub(super) fn handle_event(app: &mut App, event: Event) {
                         (content.clone(), None)
                     };
 
-                app.chat_state
+                let next_seq = app
+                    .chat_state
+                    .find_conv_idx(&conv_id)
+                    .map(|idx| app.chat_state.conversations[idx].next_message_seq);
+                let done = app
+                    .chat_state
                     .finalize_message_to(&conv_id, &role, &visible_content);
                 if role == "assistant" {
                     app.chat_state.collapse_file_blocks_in(&conv_id);
@@ -340,18 +358,11 @@ pub(super) fn handle_event(app: &mut App, event: Event) {
                 if let Some(ridx) = app.chat_state.find_conv_idx(&conv_id) {
                     app.chat_state.restore_transcript_inline_at(ridx);
                     app.chat_state.conversations[ridx].bump_revision();
-                    if let Some(last) = app.chat_state.conversations[ridx].messages.last() {
-                        let message = crate::app::projection::message_dto(last);
-                        app.remote.push_frame(
-                            gaviero_remote::envelope::ServerFrame::MessageComplete(
-                                gaviero_remote::envelope::MessageComplete {
-                                    conv_id: conv_id.clone(),
-                                    message,
-                                },
-                            ),
-                        );
-                        app.remote.bump_global();
-                    }
+                    // The message, which may stand above notes that came
+                    // during the reply, and what finishing it has added.
+                    mirror_messages(app, ridx, |seq| {
+                        Some(seq) == done || next_seq.is_some_and(|next| seq >= next)
+                    });
                 }
                 if role == "assistant" {
                     // S3 + A1: hand the turn transcript and (if parsed)
@@ -1748,11 +1759,21 @@ pub(super) fn handle_event(app: &mut App, event: Event) {
                 None => app.chat_state.add_system_message(&message),
             }
         }
+        Event::ConversationNote { conv_id, message } => {
+            if let Some(idx) = app.chat_state.find_conv_idx(&conv_id) {
+                let line = crate::widgets::render_utils::strip_ansi(&message);
+                let next_seq = app.chat_state.conversations[idx].next_message_seq;
+                app.chat_state.add_note_at(idx, &line);
+                app.chat_state.conversations[idx].bump_revision();
+                mirror_messages(app, idx, |seq| seq >= next_seq);
+            }
+        }
         Event::EgressAsk {
             provider,
             host,
             respond,
         } => super::egress::on_ask(app, provider, host, respond),
+        Event::LlamacppModels(answer) => super::llamacpp_models::on_answer(app, answer),
         Event::RemoteStarted(started) => {
             app.remote.handle = Some(started.handle.clone());
             app.remote.max_prompt_bytes = started.max_prompt_bytes;
