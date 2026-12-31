@@ -12,12 +12,12 @@ use anyhow::Result;
 use futures::Stream;
 use serde_json::Value;
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent_session::tool_agent::config::ApiDialect;
 use crate::agent_session::tool_agent::swarm::{SwarmTurnRequest, run_turn};
-use crate::observer::AcpObserver;
+use crate::observer::{AcpObserver, ReasoningPart};
 
 use super::{
     AgentBackend, Capabilities, CompletionRequest, RetrievalToolset, StopReason, TokenUsage,
@@ -120,39 +120,39 @@ impl DeepseekBackend {
             max_context_tokens: dialect.context_window(),
             supports_system_prompt: true,
             supports_file_blocks: false,
-            // DeepSeek's in-process tool agent exposes Read/Grep/Glob/Bash/Write,
-            // not the gaviero MCP retrieval tools → no pull stanza.
+            // Which of gaviero's MCP tools the agent gets depends on the run's
+            // MCP settings, not on the backend: `runner::gaviero_tool_names`
+            // fills this in. A one-shot call has none.
             retrieval: RetrievalToolset::default(),
         }
     }
 }
 
 /// Bridges harness observer callbacks into [`UnifiedStreamEvent`]s on a channel.
+///
+/// The callbacks are synchronous, so the channel is unbounded: an event sent
+/// from a task of its own could be overtaken by a later one, `Done` included.
 struct StreamBridge {
-    tx: mpsc::Sender<Result<UnifiedStreamEvent>>,
+    tx: mpsc::UnboundedSender<Result<UnifiedStreamEvent>>,
 }
 
 impl StreamBridge {
-    /// Observer callbacks run on the tokio runtime thread inside `run_turn`;
-    /// `blocking_send` would panic there, so schedule an async send instead.
-    fn emit(&self, event: Result<UnifiedStreamEvent>) {
-        let tx = self.tx.clone();
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => {
-                handle.spawn(async move {
-                    let _ = tx.send(event).await;
-                });
-            }
-            Err(_) => {
-                let _ = tx.try_send(event);
-            }
-        }
+    /// Fails only when the stream was dropped; the turn is cancelled then.
+    fn emit(&self, event: UnifiedStreamEvent) {
+        let _ = self.tx.send(Ok(event));
     }
 }
 
 impl AcpObserver for StreamBridge {
     fn on_stream_chunk(&self, text: &str) {
-        self.emit(Ok(UnifiedStreamEvent::TextDelta(text.to_string())));
+        self.emit(UnifiedStreamEvent::TextDelta(text.to_string()));
+    }
+
+    fn on_reasoning(&self, part: ReasoningPart<'_>) {
+        // Whoever reads the stream frames it.
+        if let ReasoningPart::Text(text) = part {
+            self.emit(UnifiedStreamEvent::ThinkingDelta(text.to_string()));
+        }
     }
 
     fn on_tool_call_started(&self, summary: &str) {
@@ -161,11 +161,11 @@ impl AcpObserver for StreamBridge {
             .next()
             .unwrap_or("tool")
             .to_string();
-        self.emit(Ok(UnifiedStreamEvent::ToolCallStart {
+        self.emit(UnifiedStreamEvent::ToolCallStart {
             id: String::new(),
             name,
             args: Value::Null,
-        }));
+        });
     }
 
     fn on_streaming_status(&self, _status: &str) {}
@@ -175,12 +175,12 @@ impl AcpObserver for StreamBridge {
     fn on_proposal_deferred(&self, _path: &Path, _old_content: Option<&str>, _new_content: &str) {}
 
     fn on_turn_token_usage(&self, usage: &crate::acp::protocol::TokenUsage) {
-        self.emit(Ok(UnifiedStreamEvent::Usage(TokenUsage {
+        self.emit(UnifiedStreamEvent::Usage(TokenUsage {
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
             cost_usd: None,
             duration_ms: None,
-        })));
+        }));
     }
 }
 
@@ -192,15 +192,15 @@ impl AgentBackend for DeepseekBackend {
     ) -> Result<Pin<Box<dyn Stream<Item = Result<UnifiedStreamEvent>> + Send>>> {
         let exposed = request.exposed_tools.clone();
         let system = request.system_prompt.unwrap_or_else(|| {
+            let mut capabilities = Self::capabilities_for_swarm(&self.model, self.dialect);
+            capabilities.tool_use = !request.allowed_tools.is_empty();
             super::shared::default_editor_system_prompt(
-                &Self::capabilities_for_swarm(&self.model, self.dialect)
-                    .with_exposed_tools(exposed.as_deref()),
+                &capabilities.with_exposed_tools(exposed.as_deref()),
             )
         });
-        let (tx, rx) = mpsc::channel::<Result<UnifiedStreamEvent>>(256);
-        let bridge = Arc::new(StreamBridge { tx: tx.clone() });
+        let (tx, rx) = mpsc::unbounded_channel::<Result<UnifiedStreamEvent>>();
+        let bridge = Arc::new(StreamBridge { tx });
         let model = self.model.clone();
-        let cancel = CancellationToken::new();
 
         let swarm_req = SwarmTurnRequest {
             model,
@@ -214,43 +214,50 @@ impl AgentBackend for DeepseekBackend {
             tool_policy: request.tool_policy,
             effort: request.effort,
             dialect: self.dialect,
+            claims: request.claims.map(|c| c.writer),
+            mcp: request.mcp,
         };
 
         tokio::spawn(async move {
-            let outcome = run_turn(swarm_req, bridge.as_ref(), &cancel).await;
+            let cancel = CancellationToken::new();
+            // The stream ends when the last pointer to the bridge is gone, so
+            // nothing may keep one beyond the turn.
+            let turn = run_turn(swarm_req, bridge.clone(), &cancel);
+            tokio::pin!(turn);
+            let outcome = tokio::select! {
+                outcome = &mut turn => outcome,
+                // The stream was dropped: a timeout or a cancelled run. The
+                // turn stops and takes back what it wrote.
+                () = bridge.tx.closed() => {
+                    cancel.cancel();
+                    turn.await
+                }
+            };
 
             if !outcome.modified_paths.is_empty() {
-                let _ = tx
-                    .send(Ok(UnifiedStreamEvent::PathsModified(
-                        outcome.modified_paths.clone(),
-                    )))
-                    .await;
+                bridge.emit(UnifiedStreamEvent::PathsModified(outcome.modified_paths));
             }
 
             if outcome.total_cost_usd > 0.0 {
-                let _ = tx
-                    .send(Ok(UnifiedStreamEvent::Usage(TokenUsage {
-                        input_tokens: 0,
-                        output_tokens: 0,
-                        cost_usd: Some(outcome.total_cost_usd),
-                        duration_ms: None,
-                    })))
-                    .await;
+                bridge.emit(UnifiedStreamEvent::Usage(TokenUsage {
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cost_usd: Some(outcome.total_cost_usd),
+                    duration_ms: None,
+                }));
             }
 
-            if let Some(err) = outcome.error {
-                let _ = tx.send(Ok(UnifiedStreamEvent::Error(err))).await;
-                let _ = tx
-                    .send(Ok(UnifiedStreamEvent::Done(StopReason::Error)))
-                    .await;
-            } else {
-                let _ = tx
-                    .send(Ok(UnifiedStreamEvent::Done(StopReason::EndTurn)))
-                    .await;
-            }
+            let stop = match outcome.error {
+                Some(err) => {
+                    bridge.emit(UnifiedStreamEvent::Error(err));
+                    StopReason::Error
+                }
+                None => StopReason::EndTurn,
+            };
+            bridge.emit(UnifiedStreamEvent::Done(stop));
         });
 
-        Ok(Box::pin(ReceiverStream::new(rx)))
+        Ok(Box::pin(UnboundedReceiverStream::new(rx)))
     }
 
     fn capabilities(&self) -> Capabilities {

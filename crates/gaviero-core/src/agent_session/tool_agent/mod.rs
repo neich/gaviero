@@ -18,6 +18,9 @@ mod agent_loop;
 mod attachments;
 pub mod client;
 pub mod config;
+mod conversation;
+mod loading;
+pub(crate) mod mcp_servers;
 pub mod policy;
 mod replay;
 mod shell_words;
@@ -25,6 +28,7 @@ pub(crate) mod shell_writes;
 mod snapshot;
 pub mod swarm;
 pub mod tools;
+mod transcript;
 
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -37,11 +41,11 @@ use futures::Stream;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::context_planner::compaction::CompactionPolicy;
 use crate::context_planner::{ContinuityHandle, ContinuityMode, ProviderProfile};
 use crate::observer::AcpObserver;
 use crate::swarm::backend::shared::{
-    default_editor_system_prompt, render_graph_block, render_memory_block, render_skill_block,
+    build_enriched_prompt, default_editor_system_prompt, render_graph_block, render_memory_block,
+    render_skill_block,
 };
 use crate::swarm::backend::{
     Capabilities, RetrievalToolset, StopReason, TokenUsage, UnifiedStreamEvent,
@@ -55,9 +59,12 @@ use super::{AgentSession, Turn};
 use self::client::DeepseekClient;
 use self::config::{ApiClientConfig, ApiDialect};
 use self::policy::ToolPolicy;
-use self::replay::{apply_replay_compaction, build_messages};
+use self::conversation::Conversation;
+use self::replay::build_messages;
 use self::snapshot::TurnSnapshot;
+use self::tools::agent::AgentTool;
 use self::tools::{ToolCtx, ToolRegistry};
+use self::transcript::Transcript;
 
 /// Provider-agnostic request to an [`ApiClient`].
 ///
@@ -88,6 +95,15 @@ pub enum ApiEvent {
     /// A fully-assembled tool call — its `function.arguments` were reassembled
     /// across SSE fragments and parsed into [`ToolCall::args`].
     ToolCall(ToolCall),
+    /// A tool call whose arguments are not valid JSON. The loop does not run
+    /// it: it answers the call with `error` and what was sent, so the model
+    /// can send it again.
+    BadToolCall {
+        id: String,
+        name: String,
+        raw_args: String,
+        error: String,
+    },
     Usage(TokenUsage),
     /// The server stopped generating at a token limit (`finish_reason:
     /// "length"`), not because the model finished. Sent before `Done`.
@@ -121,6 +137,11 @@ pub trait ApiClient: Send + Sync {
     async fn probe_server(&self) -> Option<crate::swarm::backend::llamacpp::ServerFacts> {
         None
     }
+
+    /// Whether the server is up but still loading its model.
+    async fn is_loading(&self) -> bool {
+        false
+    }
 }
 
 /// In-process tool-agent session: the multi-round loop in [`agent_loop`] over
@@ -132,20 +153,21 @@ pub trait ApiClient: Send + Sync {
 /// and outside it the per-turn snapshot reverts a failed turn. `write_gate` is
 /// held only because every session is constructed with one.
 pub struct ToolAgentSession {
-    client: Box<dyn ApiClient>,
+    client: Arc<dyn ApiClient>,
     observer: Arc<dyn AcpObserver>,
     model: String,
     workspace_root: PathBuf,
     additional_roots: Vec<PathBuf>,
     scope: FileScope,
     tools: ToolRegistry,
+    /// `agent.availableTools` names `Agent`: every turn gets one of its own.
+    sub_agents: bool,
     /// Names of the gaviero MCP retrieval tools this session holds, in `tools`
     /// order. Empty when no server was threaded in or the allow-list omitted
     /// them; drives [`RetrievalToolset`] so the pull stanza matches reality.
     retrieval_tools: Vec<String>,
     limits: agent_loop::LoopLimits,
     profile: ProviderProfile,
-    compaction: CompactionPolicy,
     policy: ToolPolicy,
     /// `AgentOptions::effort`, the host-resolved default for this session.
     /// `Turn::effort` overrides it per turn; thinking mode is never disabled.
@@ -162,6 +184,10 @@ pub struct ToolAgentSession {
     /// `AgentOptions::session_read_folders`: the conversation's `/add-dir`
     /// grants, readable through [`ToolCtx::confine_read`] (never writable).
     session_read_folders: Vec<PathBuf>,
+    /// `AgentOptions::claims`: the turn's writer ([`ToolCtx::claims`]).
+    claims: Option<Arc<crate::write_claims::ClaimWriter>>,
+    /// `AgentOptions::transcript`: where this chat's tool calls are kept.
+    transcript: Option<Box<crate::acp::session::TranscriptOptions>>,
     /// Whether [`Self::connect_extra_servers`] has run. Connections live in
     /// the registry's `RemoteMcpTool`s and close when the session drops.
     extra_servers_connected: bool,
@@ -203,6 +229,7 @@ impl ToolAgentSession {
         let surface =
             super::tool_surface::AgentToolSurface::from_agent_options(&options, &workspace_root);
         let mut tools = ToolRegistry::from_names(surface.available());
+        tools.extend_web_search(surface.available(), surface.policy());
         // Gaviero's MCP retrieval tools, adapted to the in-process loop. Appended
         // after the fs/exec tools so those keep a stable position in the `tools`
         // array (prompt-cache friendliness). `extend_mcp` returns exactly the
@@ -279,8 +306,9 @@ impl ToolAgentSession {
         let host_capture = options.host_capture;
         let effort = options.effort.clone();
         let session_read_folders = options.session_read_folders.clone();
+        let claims = options.claims.as_ref().map(|c| c.writer.clone());
         Self {
-            client: Box::new(DeepseekClient::new(config)),
+            client: Arc::new(DeepseekClient::new(config)),
             observer: Arc::from(observer),
             // API model id is unprefixed (`deepseek-v4-pro`); `args.model` is
             // the user-facing `deepseek:…` spec.
@@ -291,9 +319,9 @@ impl ToolAgentSession {
             // owned_paths in Phase 6.
             scope: FileScope::default(),
             tools,
+            sub_agents: surface.available().iter().any(|name| name == "Agent"),
             retrieval_tools,
             limits: resolve_loop_limits(&workspace_root),
-            compaction: CompactionPolicy::for_context_window(profile.max_context_tokens),
             profile,
             policy,
             effort,
@@ -302,6 +330,8 @@ impl ToolAgentSession {
             cancel_token,
             host_capture,
             session_read_folders,
+            claims,
+            transcript: options.transcript,
             extra_servers_connected: false,
             server_probed: false,
         }
@@ -310,8 +340,8 @@ impl ToolAgentSession {
     /// Ask a llama-server, once per session, which effort levels its template
     /// accepts and how large its context is. The levels are recorded for
     /// [`crate::swarm::backend::effort::effort_support`] under this session's
-    /// model id; the context size replaces the 64K default that replay
-    /// compaction is sized against. DeepSeek publishes neither here.
+    /// model id; the context size replaces the 64K default that the
+    /// conversation is fitted into. DeepSeek publishes neither here.
     async fn probe_server(&mut self) {
         if self.server_probed || self.dialect != ApiDialect::LlamaCpp {
             return;
@@ -322,7 +352,7 @@ impl ToolAgentSession {
         self.server_probed = true;
         if let Some(window) = facts.context_window {
             self.profile.max_context_tokens = Some(window);
-            self.compaction = CompactionPolicy::for_context_window(Some(window));
+            self.observer.on_context_window(window as u64);
         }
         tracing::debug!(
             model = %self.model,
@@ -354,43 +384,16 @@ impl ToolAgentSession {
         let ws = crate::workspace::Workspace::single_folder(self.workspace_root.clone());
         let root = Some(self.workspace_root.as_path());
         let permissions = crate::mcp::resolve_mcp_permissions(&ws, root);
-        let servers: Vec<crate::mcp::ExtraMcpServer> =
-            crate::mcp::extra_servers_from_workspace(&ws, root)
-                .into_iter()
-                .filter(|s| permissions.server_allowed(&s.name))
-                .collect();
-        if servers.is_empty() {
-            return;
-        }
-
-        let cwd = self.workspace_root.clone();
-        let results = futures::future::join_all(
-            servers
-                .iter()
-                .map(|s| crate::mcp::client::RemoteMcpServer::connect(s, &cwd)),
+        let failed = mcp_servers::connect_extra_servers(
+            &crate::mcp::extra_servers_from_workspace(&ws, root),
+            &permissions,
+            &self.workspace_root,
+            self.claims.as_deref(),
+            &mut self.tools,
         )
         .await;
-        let mut taken: std::collections::HashSet<String> =
-            self.tools.names().into_iter().map(str::to_string).collect();
-        for (server, result) in servers.iter().zip(results) {
-            match result {
-                Ok(remote) => {
-                    let tools = tools::remote_mcp::tools_for(
-                        Arc::new(remote),
-                        |tool| permissions.tool_allowed(&server.name, tool),
-                        &mut taken,
-                    );
-                    let added = self.tools.extend_remote(tools);
-                    tracing::info!(server = %server.name, tools = ?added, "mcp.extraServers entry connected");
-                }
-                Err(e) => {
-                    tracing::warn!(server = %server.name, "mcp.extraServers entry unavailable: {e:#}");
-                    self.observer.on_stream_chunk(&format!(
-                        "[mcp: extra server '{}' unavailable: {e:#}]\n\n",
-                        server.name
-                    ));
-                }
-            }
+        for text in failed {
+            self.observer.on_stream_chunk(&format!("[mcp: {text}]\n\n"));
         }
     }
 
@@ -435,18 +438,47 @@ impl ToolAgentSession {
         }
         parts.join("\n\n")
     }
+
+    /// The part of the prompt the next turns get to see: what the user wrote,
+    /// with the skills and files that belong to it. The graph and memory
+    /// blocks are chosen anew for every turn.
+    fn saved_prompt(turn: &Turn) -> String {
+        let mut text = turn.user_message.clone();
+        if let Some(skills) = render_skill_block(&turn.skill_selections) {
+            text.push_str(&format!("\n\n{skills}"));
+        }
+        let files: Vec<(String, String)> = turn
+            .file_refs
+            .iter()
+            .filter_map(|f| Some((f.path.to_string_lossy().into_owned(), f.content.clone()?)))
+            .collect();
+        build_enriched_prompt(&text, &[], &files)
+    }
 }
 
 #[async_trait::async_trait]
 impl AgentSession for ToolAgentSession {
     async fn send_turn(
         &mut self,
-        mut turn: Turn,
+        turn: Turn,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<UnifiedStreamEvent>> + Send>>> {
-        // Before compaction (sized by the server's window) and before the
-        // effort is mapped (onto the server's levels).
+        // A server started on demand answers nothing until its model is
+        // loaded, `/props` included.
+        if self.dialect == ApiDialect::LlamaCpp
+            && let Err(msg) = loading::wait_until_loaded(
+                self.client.as_ref(),
+                self.observer.as_ref(),
+                &self.cancel_token,
+                &self.limits.load_wait,
+            )
+            .await
+        {
+            self.observer.on_message_complete("assistant", "");
+            anyhow::bail!(msg);
+        }
+        // Before the conversation is built (fitted into the server's window)
+        // and before the effort is mapped (onto the server's levels).
         self.probe_server().await;
-        apply_replay_compaction(&mut turn, &self.compaction, self.profile.max_context_tokens);
         self.connect_extra_servers().await;
 
         let system = crate::instructions::append_to_system_prompt_with_grants(
@@ -457,8 +489,17 @@ impl AgentSession for ToolAgentSession {
         );
         let prompt = Self::build_prompt(&turn);
         let user_content =
-            attachments::user_content(prompt, &turn.file_refs, self.vision()).await;
-        let messages = build_messages(&system, turn.replay_history.as_ref(), user_content);
+            attachments::user_content(prompt, &turn.file_refs, self.vision(), self.dialect).await;
+        let mut messages = build_messages(&system, turn.replay_history.as_ref(), user_content);
+        // With saved tool calls the earlier turns are more than their text.
+        let transcript = self.transcript.as_deref().map(|options| {
+            let mut transcript = Transcript::open(options);
+            let earlier = transcript.history(turn.replay_history.as_ref());
+            let request = messages.len() - 1;
+            messages.splice(1..request, earlier);
+            transcript.begin(&Self::saved_prompt(&turn));
+            transcript
+        });
         // Per-turn effort, resolved the same way the ACP path resolves it:
         // the turn's value wins over the session default. DeepSeek's thinking
         // mode is always on, so an unset/`off`/`auto` effort becomes its
@@ -478,20 +519,49 @@ impl AgentSession for ToolAgentSession {
             observer: Some(self.observer.clone()),
             sensitive: crate::scope_enforcer::SensitivePolicy::resolve(&self.workspace_root)
                 .with_session_read_folders(&self.session_read_folders),
+            claims: self.claims.clone(),
+            background: Default::default(),
         };
+        let mut tools = self.tools.clone();
+        if self.sub_agents {
+            tools.push(AgentTool {
+                client: self.client.clone(),
+                observer: self.observer.clone(),
+                model: self.model.clone(),
+                effort: reasoning_effort.map(str::to_string),
+                window: self.profile.max_context_tokens,
+                limits: self.limits.clone(),
+                cancel: self.cancel_token.clone(),
+                tools: self.tools.clone(),
+                instructions: tools::agent::instructions(
+                    &self.workspace_root,
+                    &self.additional_roots,
+                    &self.session_read_folders,
+                ),
+            });
+        }
 
-        let outcome = agent_loop::run_agent_loop(
+        let mut outcome = agent_loop::run_agent_loop(
             self.client.as_ref(),
-            &self.tools,
+            &tools,
             &ctx,
             self.observer.as_ref(),
             &self.model,
             reasoning_effort,
-            messages,
+            Conversation::new(messages, self.profile.max_context_tokens).saved_to(transcript),
             &self.limits,
             &self.cancel_token,
         )
         .await;
+
+        // Before the files are taken back or reported, and before the host
+        // looks at what the turn changed.
+        for command in ctx.background.stop_all().await {
+            let command = crate::acp::client::summary_line(&command);
+            let line = format!("\n\n[stopped when the turn ended: `{command}`]");
+            self.observer.on_stream_chunk(&line);
+            outcome.visible.push_str(&line);
+        }
 
         if outcome.total_cost_usd > 0.0 {
             self.observer
@@ -546,15 +616,17 @@ impl AgentSession for ToolAgentSession {
 ///
 /// `agent.availableTools` is the single source of truth for every provider,
 /// and Claude/Cursor honour names the in-process loop has no implementation
-/// for (`WebSearch`, `WebFetch`, `Agent`, `Task`, `TodoWrite`, …). Skipping
-/// them silently is how a settings divergence goes unnoticed, so they are
-/// *declared* — the same posture [`crate::context_planner::ToolEnforcement::ui_disclosure`]
-/// takes for unenforced providers. Names the loop does serve through another
-/// channel are not reported: the registry tools, `AskUserQuestion` on a
-/// multi-choice prompt channel, `mcp__gaviero*`, `mcp__context7*` when context7
-/// is enabled and permitted, and `mcp__<server>*` for a permitted
-/// `mcp.extraServers` entry once the provider row allows extra servers. While
-/// the row does not, configured extra servers are reported as unreachable.
+/// for (`NotebookEdit`, `TodoWrite`, `Task`, …). Skipping them silently is how
+/// a settings divergence goes unnoticed, so they are *declared* — the same
+/// posture [`crate::context_planner::ToolEnforcement::ui_disclosure`] takes for
+/// unenforced providers. Not reported is what the loop does serve: the
+/// registry tools, `Agent`, `BashOutput` and `KillShell` (they come with
+/// `Bash`), `AskUserQuestion` on a multi-choice prompt channel,
+/// `mcp__gaviero*`, `mcp__context7*` when context7 is enabled and permitted,
+/// and `mcp__<server>*` for a permitted `mcp.extraServers` entry once the
+/// provider row allows extra servers. While the row does not, configured extra
+/// servers are reported as unreachable. `WebSearch` has a sentence of its own
+/// while `agent.toolAgent.searxngUrl` is not set.
 ///
 /// Deterministic for a given configuration, because the TUI announces it
 /// once per conversation by content.
@@ -578,7 +650,9 @@ pub fn tool_agent_disclosure(
 
     let mut unsupported: Vec<&str> = Vec::new();
     for name in available_tools {
-        let served = if tools::REGISTRY_TOOLS.contains(&name.as_str()) {
+        let served = if tools::REGISTRY_TOOLS.contains(&name.as_str())
+            || matches!(name.as_str(), "Agent" | "BashOutput" | "KillShell" | "WebSearch")
+        {
             true
         } else if name == crate::acp::session::ASK_USER_QUESTION_TOOL {
             profile.prompt_kind.has_multi_choice()
@@ -604,6 +678,15 @@ pub fn tool_agent_disclosure(
              (named in `agent.availableTools`); this agent cannot use them.",
             unsupported.join(", ")
         ));
+    }
+    if available_tools.iter().any(|name| name == "WebSearch")
+        && ToolPolicy::from_workspace(workspace, root).searxng_url.is_none()
+    {
+        lines.push(
+            "WebSearch needs the address of a SearXNG server in \"agent.toolAgent.searxngUrl\"; \
+             this agent has no web search until it is set."
+                .to_string(),
+        );
     }
     if !profile.extra_servers_allowed && !extras.is_empty() {
         lines.push(format!(
@@ -669,9 +752,29 @@ pub(crate) fn resolve_api_config(
     ApiClientConfig::resolve_deepseek(workspace_root, base_url, pricing)
 }
 
+/// The models that the llama.cpp server of `workspace_root` offers, as
+/// `llamacpp:<id>` specs in the server's order, for the `/model` list.
+///
+/// Asking starts a server that is started on demand, and waits up to 5
+/// minutes while it loads its model: ask only when the user picks a
+/// `llamacpp:` model. `on_loading` is called once when there is such a wait.
+pub async fn discover_llamacpp_models(
+    workspace_root: &Path,
+    on_loading: impl FnOnce() + Send,
+) -> Result<Vec<String>> {
+    let client = DeepseekClient::new(resolve_api_config(workspace_root, ApiDialect::LlamaCpp));
+    let ids =
+        loading::models_when_loaded(&client, &loading::LoadWait::default(), on_loading).await?;
+    let specs = ids.into_iter().map(|id| format!("llamacpp:{id}"));
+    Ok(specs
+        .filter(|spec| crate::swarm::backend::shared::validate_model_spec(spec).is_ok())
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
 
     fn workspace_with(settings: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -722,30 +825,69 @@ mod tests {
         )
     }
 
-    /// The operator's real `agent.availableTools`: four names are served
-    /// outside the registry and must not be reported; four have no in-process
-    /// equivalent and must be.
+    /// An operator's `agent.availableTools`: what the loop serves in some way
+    /// is not reported, the two names it has nothing for are, and `WebSearch`
+    /// is as long as it has no address.
     #[test]
     fn disclosure_reports_only_unserved_tool_names() {
-        let dir = workspace_with(r#"{ "mcp": { "context7": { "enabled": true } } }"#);
-        let ws = crate::workspace::Workspace::single_folder(dir.path().to_path_buf());
         let available = names(&[
-            "Read", "Glob", "Grep", "Write", "Edit", "MultiEdit", "Bash", "AskUserQuestion",
-            "WebSearch", "WebFetch", "Agent", "mcp__gaviero", "mcp__context7", "mcp__arxiv",
+            "Read", "Glob", "Grep", "Write", "Edit", "MultiEdit", "Bash", "BashOutput",
+            "KillShell", "AskUserQuestion", "WebSearch", "WebFetch", "Agent", "NotebookEdit",
+            "mcp__gaviero", "mcp__context7", "mcp__arxiv",
         ]);
-        let notice = tool_agent_disclosure(
-            &available,
-            &profile("deepseek:deepseek-flash"),
-            &ws,
-            Some(dir.path()),
-        )
-        .expect("unserved names must be disclosed");
-        assert!(
-            notice.contains("WebSearch, WebFetch, Agent, mcp__arxiv"),
-            "{notice}"
+        let notice = |settings: &str, available: &[String]| {
+            let dir = workspace_with(settings);
+            let ws = crate::workspace::Workspace::single_folder(dir.path().to_path_buf());
+            let profile = profile("deepseek:deepseek-flash");
+            tool_agent_disclosure(available, &profile, &ws, Some(dir.path()))
+        };
+        let without = notice(r#"{ "mcp": { "context7": { "enabled": true } } }"#, &available)
+            .expect("unserved names must be disclosed");
+        assert_eq!(
+            without,
+            "deepseek runs gaviero's in-process tool loop, which has no equivalent for \
+             NotebookEdit, mcp__arxiv (named in `agent.availableTools`); this agent cannot use \
+             them. WebSearch needs the address of a SearXNG server in \
+             \"agent.toolAgent.searxngUrl\"; this agent has no web search until it is set."
         );
-        for served in ["Bash", "AskUserQuestion", "mcp__gaviero", "mcp__context7"] {
-            assert!(!notice.contains(served), "{served} is served: {notice}");
+
+        let with_address = r#"{ "agent": { "toolAgent": { "searxngUrl": "http://search:8888" } },
+            "mcp": { "context7": { "enabled": true } } }"#;
+        let with = notice(with_address, &available).unwrap();
+        assert!(with.contains("NotebookEdit, mcp__arxiv") && !with.contains("Web"), "{with}");
+        assert_eq!(notice(with_address, &names(&["Read", "WebSearch", "Agent"])), None);
+    }
+
+    /// The same condition decides what the notice says and what the model is
+    /// offered.
+    #[tokio::test]
+    async fn a_chat_is_offered_web_search_only_with_an_address() {
+        for address in [None, Some("http://127.0.0.1:9")] {
+            let (server, dir) = chat_server(&[json!({ "content": "ok" })]).await;
+            let options = crate::acp::session::AgentOptions {
+                available_tools: Some(names(&["Read", "WebSearch", "WebFetch", "Agent"])),
+                tool_policy: Some(ToolPolicy {
+                    searxng_url: address.map(|url| Arc::new(url.to_string())),
+                    ..ToolPolicy::default()
+                }),
+                ..Default::default()
+            };
+            chat_turn_with(dir.path(), options, Box::new(Quiet), |_| {}).await;
+            let requests = server.received_requests().await.unwrap();
+            let request = requests.iter().find(|r| r.url.path().ends_with("completions")).unwrap();
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let offered: Vec<&str> = body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["function"]["name"].as_str().unwrap())
+                .filter(|name| *name != "AskUserQuestion")
+                .collect();
+            let want: &[&str] = match address {
+                None => &["Read", "WebFetch", "Agent"],
+                Some(_) => &["Read", "WebFetch", "WebSearch", "Agent"],
+            };
+            assert_eq!(offered, want);
         }
     }
 
@@ -820,6 +962,356 @@ mod tests {
         }
     }
 
+    struct Quiet;
+    impl AcpObserver for Quiet {
+        fn on_stream_chunk(&self, _t: &str) {}
+        fn on_tool_call_started(&self, _t: &str) {}
+        fn on_streaming_status(&self, _t: &str) {}
+        fn on_message_complete(&self, _r: &str, _c: &str) {}
+        fn on_proposal_deferred(&self, _p: &Path, _o: Option<&str>, _n: &str) {}
+    }
+
+    struct NoGate;
+    impl crate::observer::WriteGateObserver for NoGate {
+        fn on_proposal_created(&self, _p: &crate::types::WriteProposal) {}
+        fn on_proposal_updated(&self, _id: u64) {}
+        fn on_proposal_finalized(&self, _path: &str) {}
+    }
+
+    /// A `llamacpp:` server that answers its requests with `replies`, one
+    /// after another, and a workspace that points at it.
+    async fn chat_server(replies: &[Value]) -> (wiremock::MockServer, tempfile::TempDir) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        for delta in replies {
+            let chunk = json!({ "choices": [{ "index": 0, "delta": delta, "finish_reason": "stop" }] });
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_string(format!("data: {chunk}\n\ndata: [DONE]\n\n")),
+                )
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+        }
+        let url = format!("{}/v1", server.uri());
+        let dir = workspace_with(
+            &json!({ "providers": { "llamacpp": { "baseUrl": url } } }).to_string(),
+        );
+        (server, dir)
+    }
+
+    fn calls(name: &str, args: Value) -> Value {
+        json!({ "tool_calls": [{
+            "index": 0, "id": "call", "type": "function",
+            "function": { "name": name, "arguments": args.to_string() }
+        }] })
+    }
+
+    fn reads(file: &str) -> Value {
+        calls("Read", json!({ "file_path": file }))
+    }
+
+    /// Run one chat turn in a session of its own, as the TUI does.
+    async fn chat_turn(
+        root: &Path,
+        transcript: Option<crate::acp::session::TranscriptOptions>,
+        change: impl FnOnce(&mut Turn),
+    ) {
+        let options = crate::acp::session::AgentOptions {
+            transcript: transcript.map(Box::new),
+            ..Default::default()
+        };
+        chat_turn_with(root, options, Box::new(Quiet), change).await;
+    }
+
+    async fn chat_turn_with(
+        root: &Path,
+        options: crate::acp::session::AgentOptions,
+        observer: Box<dyn AcpObserver>,
+        change: impl FnOnce(&mut Turn),
+    ) {
+        let mut session = chat_session(root, options, observer, CancellationToken::new());
+        let mut turn = look();
+        change(&mut turn);
+        let _done = session.send_turn(turn).await.expect("the turn succeeds");
+    }
+
+    fn chat_session(
+        root: &Path,
+        options: crate::acp::session::AgentOptions,
+        observer: Box<dyn AcpObserver>,
+        cancel_token: CancellationToken,
+    ) -> ToolAgentSession {
+        let spec = "llamacpp:transcript-test";
+        ToolAgentSession::new(SessionConstruction {
+            write_gate: Arc::new(Mutex::new(WriteGatePipeline::new(
+                crate::write_gate::WriteMode::AutoAccept,
+                Box::new(NoGate),
+            ))),
+            observer,
+            model: spec.to_string(),
+            ollama_base_url: None,
+            workspace_root: root.to_path_buf(),
+            additional_roots: vec![],
+            agent_id: "transcript-test".to_string(),
+            conv_id: None,
+            options,
+            profile: profile(spec),
+            cancel_token,
+            mcp_server: None,
+        })
+    }
+
+    fn look() -> Turn {
+        Turn {
+            user_message: "look".into(),
+            memory_selections: vec![],
+            graph_selections: vec![],
+            file_refs: vec![],
+            skill_selections: vec![],
+            replay_history: None,
+            effort: None,
+            auto_approve: true,
+            metadata: Default::default(),
+        }
+    }
+
+    async fn sent(server: &wiremock::MockServer) -> Vec<Vec<Value>> {
+        let requests = server.received_requests().await.unwrap();
+        requests
+            .iter()
+            .filter(|r| r.url.path() == "/v1/chat/completions")
+            .map(|r| {
+                let body: Value = serde_json::from_slice(&r.body).unwrap();
+                body["messages"].as_array().unwrap().clone()
+            })
+            .collect()
+    }
+
+    /// The second turn, in a session of its own, sends the first turn's call,
+    /// its result and the answer. What the user wrote comes back with its
+    /// skills and files, without the graph and memory blocks of that turn.
+    #[tokio::test]
+    async fn the_next_turn_sends_the_tool_calls_of_the_last_one() {
+        use crate::context_planner::ledger::Role;
+        let (server, dir) = chat_server(&[
+            reads("a.txt"),
+            json!({ "content": "I read it" }),
+            json!({ "content": "as I said" }),
+        ])
+        .await;
+        std::fs::write(dir.path().join("a.txt"), "the word is quince\n").unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let file = data.path().join("conversations/c1.transcript.jsonl");
+        let options = |turn: &str, replayed: Vec<(usize, String)>| {
+            Some(crate::acp::session::TranscriptOptions {
+                path: file.clone(),
+                turn_id: turn.into(),
+                replayed,
+            })
+        };
+
+        chat_turn(dir.path(), options("t1", vec![]), |turn| {
+            turn.memory_selections.push(crate::context_planner::MemorySelection {
+                id: None,
+                namespace: None,
+                scope_label: None,
+                score: None,
+                trust: None,
+                content: "remembered-thing".into(),
+                source_hash: None,
+                updated_at: None,
+            });
+            turn.graph_selections.push(crate::context_planner::GraphSelection {
+                path: None,
+                kind: crate::context_planner::GraphSelectionKind::OutlineOnly,
+                token_estimate: 1,
+                content: "graph-thing".into(),
+                rank_score: None,
+                confidence: None,
+                symbols: vec![],
+                content_digest: None,
+            });
+            turn.skill_selections.push(crate::context_planner::SkillSelection {
+                name: "s".into(),
+                scope_level: 0,
+                rendered_body: "skill-thing".into(),
+                folder: None,
+            });
+            turn.file_refs.push(crate::context_planner::FileAttachment {
+                path: "b.txt".into(),
+                content: Some("file-thing".into()),
+            });
+        })
+        .await;
+        let first = sent(&server).await;
+        let first_request = first[0].last().unwrap()["content"].as_str().unwrap().to_string();
+        assert!(first_request.contains("remembered-thing") && first_request.contains("graph-thing"));
+
+        std::fs::remove_file(dir.path().join("a.txt")).unwrap();
+        chat_turn(dir.path(), options("t2", vec![(0, "t1".into())]), |turn| {
+            turn.user_message = "what was the word?".into();
+            turn.replay_history = Some(crate::context_planner::ReplayPayload {
+                entries: vec![(Role::User, "look".into()), (Role::Assistant, "I read it".into())],
+            });
+        })
+        .await;
+
+        let all = sent(&server).await;
+        let messages = &all[2];
+        let roles: Vec<&str> = messages.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "tool", "assistant", "user"]);
+        let earlier = messages[1]["content"].as_str().unwrap();
+        assert!(earlier.starts_with("look"), "{earlier}");
+        for (thing, there) in [
+            ("skill-thing", true),
+            ("file-thing", true),
+            ("remembered-thing", false),
+            ("graph-thing", false),
+        ] {
+            assert_eq!(earlier.contains(thing), there, "{thing}: {earlier}");
+        }
+        assert!(messages[3]["content"].as_str().unwrap().contains("the word is quince"));
+        assert_eq!(messages[4]["content"], "I read it");
+        assert_eq!(messages[5]["content"], "what was the word?");
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(!saved.contains("remembered-thing") && !saved.contains("graph-thing"));
+    }
+
+    /// Keeps the files the turn reports and its text.
+    #[derive(Clone, Default)]
+    struct Edits(Arc<std::sync::Mutex<(Vec<PathBuf>, String)>>);
+    impl AcpObserver for Edits {
+        fn on_stream_chunk(&self, text: &str) {
+            self.0.lock().unwrap().1.push_str(text);
+        }
+        fn on_tool_agent_edits(&self, paths: &[PathBuf]) {
+            self.0.lock().unwrap().0.extend_from_slice(paths);
+        }
+        fn on_tool_call_started(&self, _t: &str) {}
+        fn on_streaming_status(&self, _t: &str) {}
+        fn on_message_complete(&self, _r: &str, _c: &str) {}
+        fn on_proposal_deferred(&self, _p: &Path, _o: Option<&str>, _n: &str) {}
+    }
+
+    /// What a sub-agent writes in a chat belongs to the turn, and its text is
+    /// for the agent that called it.
+    #[tokio::test]
+    async fn a_chat_turn_reports_what_its_sub_agent_wrote() {
+        let (server, dir) = chat_server(&[
+            calls("Agent", json!({ "description": "write", "prompt": "THE TASK" })),
+            calls("Write", json!({ "file_path": "new.txt", "contents": "x" })),
+            json!({ "content": "sub-agent text" }),
+            json!({ "content": "done" }),
+        ])
+        .await;
+        let options = crate::acp::session::AgentOptions {
+            available_tools: Some(names(&["Read", "Write", "Agent"])),
+            ..Default::default()
+        };
+        let edits = Edits::default();
+        chat_turn_with(dir.path(), options, Box::new(edits.clone()), |_| {}).await;
+        let (paths, text) = edits.0.lock().unwrap().clone();
+        assert_eq!(paths, [dir.path().join("new.txt")]);
+        assert_eq!(text, "done");
+        let sent = sent(&server).await;
+        assert_eq!(sent[1][1]["content"], "THE TASK");
+        assert_eq!(sent[3].last().unwrap()["content"], "sub-agent text");
+    }
+
+    /// However a turn ends, what it started in the background ends with it:
+    /// the host looks at the files next.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_background_command_ends_with_the_chat_turn() {
+        const TICKS: &str = "while :; do echo x >> ticks; sleep 0.05; done";
+        const ANSWER: &str =
+            "done\n\n<turn_annotations>\n{\"v\": 1, \"flags\": []}\n</turn_annotations>";
+        let start = calls("Bash", json!({ "command": TICKS, "run_in_background": true }));
+        let wait =
+            |secs: u64| calls("BashOutput", json!({ "bash_id": "bash_1", "wait_secs": secs }));
+        let options = || crate::acp::session::AgentOptions {
+            available_tools: Some(names(&["Bash"])),
+            ..Default::default()
+        };
+        let ticks = |root: &Path| std::fs::metadata(root.join("ticks")).map_or(0, |m| m.len());
+        let assert_it_is_quiet = async |root: &Path| {
+            let now = ticks(root);
+            assert!(now > 0);
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(ticks(root), now);
+        };
+
+        let (server, dir) =
+            chat_server(&[start.clone(), wait(1), json!({ "content": ANSWER })]).await;
+        let seen = Edits::default();
+        chat_turn_with(dir.path(), options(), Box::new(seen.clone()), |_| {}).await;
+        assert_it_is_quiet(dir.path()).await;
+        let text = seen.0.lock().unwrap().1.clone();
+        assert_eq!(text, format!("{ANSWER}\n\n[stopped when the turn ended: `{TICKS}`]"));
+        // The line does not hide the block from what reads it.
+        let parsed = crate::memory::parse_and_strip(&text);
+        assert!(parsed.annotations.is_some() && parsed.stripped.contains("[stopped when"));
+        let offered = server.received_requests().await.unwrap();
+        let body = String::from_utf8_lossy(&offered.last().unwrap().body).into_owned();
+        assert!(body.contains("\"BashOutput\"") && body.contains("\"KillShell\""), "{body}");
+
+        for dropped in [false, true] {
+            let (_server, dir) = chat_server(&[start.clone(), wait(600)]).await;
+            let cancel = CancellationToken::new();
+            let mut session = chat_session(dir.path(), options(), Box::new(Quiet), cancel.clone());
+            let mut turn = session.send_turn(look());
+            let two_ticks = async {
+                while ticks(dir.path()) < 4 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            };
+            tokio::select! {
+                _ = &mut turn => panic!("the turn ended by itself"),
+                () = two_ticks => {}
+            }
+            if dropped {
+                drop(turn);
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            } else {
+                cancel.cancel();
+                assert!(turn.await.is_err());
+            }
+            assert_it_is_quiet(dir.path()).await;
+        }
+    }
+
+    /// Without the option (swarm, one-shot calls, an unknown data folder)
+    /// nothing is saved, and the replay is the text, as before.
+    #[tokio::test]
+    async fn without_the_option_nothing_is_saved() {
+        use crate::context_planner::ledger::Role;
+        let (server, dir) = chat_server(&[json!({ "content": "ok" })]).await;
+        let files = || {
+            let mut all: Vec<_> = walkdir::WalkDir::new(dir.path())
+                .into_iter()
+                .map(|e| e.unwrap().into_path())
+                .collect();
+            all.sort();
+            all
+        };
+        let before = files();
+        chat_turn(dir.path(), None, |turn| {
+            turn.replay_history = Some(crate::context_planner::ReplayPayload {
+                entries: vec![(Role::User, "u1".into()), (Role::Assistant, "a1".into())],
+            });
+        })
+        .await;
+        assert_eq!(files(), before);
+        let messages = &sent(&server).await[0];
+        let texts: Vec<&str> =
+            messages[1..].iter().map(|m| m["content"].as_str().unwrap()).collect();
+        assert_eq!(texts, ["u1", "a1", "look"]);
+    }
+
     #[test]
     fn llamacpp_gets_the_tool_surface_disclosure() {
         let dir = workspace_with("{}");
@@ -829,8 +1321,8 @@ mod tests {
             &crate::context_planner::RuntimeConfig::default(),
         );
         let notice =
-            tool_agent_disclosure(&["WebFetch".to_string()], &profile, &ws, Some(dir.path()))
-                .expect("WebFetch has no in-process equivalent");
+            tool_agent_disclosure(&["NotebookEdit".to_string()], &profile, &ws, Some(dir.path()))
+                .expect("NotebookEdit has no in-process equivalent");
         assert!(notice.starts_with("llamacpp runs gaviero's in-process tool loop"), "{notice}");
     }
 }

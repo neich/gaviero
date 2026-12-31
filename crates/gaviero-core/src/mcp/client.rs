@@ -1,4 +1,5 @@
-//! In-process MCP **client** for `mcp.extraServers`.
+//! In-process MCP **client** for `mcp.extraServers`, and for gaviero's own
+//! server when another process hosts it ([`RemoteMcpServer::connect_endpoint`]).
 //!
 //! Subprocess providers reach an extra server because gaviero writes it into
 //! their config (Claude/Codex/Cursor) or hands it over on `session/new` (dsh).
@@ -36,7 +37,8 @@ use rmcp::{RoleClient, ServiceExt};
 use serde_json::Value;
 
 use super::client_http::ReqwestHttpClient;
-use super::{ExtraMcpServer, ExtraMcpTransport};
+use super::{ExtraMcpServer, ExtraMcpTransport, McpEndpoint};
+use crate::write_claims::ClaimWriter;
 
 /// Upper bound on `initialize` + `tools/list` for one server.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -56,14 +58,23 @@ pub struct RemoteMcpServer {
 
 impl RemoteMcpServer {
     /// Connect to `server` and list its tools, within [`CONNECT_TIMEOUT`].
-    /// `cwd` is the working directory for a stdio server.
-    pub async fn connect(server: &ExtraMcpServer, cwd: &Path) -> Result<Self> {
-        tokio::time::timeout(CONNECT_TIMEOUT, Self::connect_inner(server, cwd))
+    /// `cwd` is the working directory for a stdio server, and `claims` traces
+    /// what that server writes.
+    pub async fn connect(
+        server: &ExtraMcpServer,
+        cwd: &Path,
+        claims: Option<&ClaimWriter>,
+    ) -> Result<Self> {
+        tokio::time::timeout(CONNECT_TIMEOUT, Self::connect_inner(server, cwd, claims))
             .await
             .map_err(|_| anyhow!("timed out after {}s", CONNECT_TIMEOUT.as_secs()))?
     }
 
-    async fn connect_inner(server: &ExtraMcpServer, cwd: &Path) -> Result<Self> {
+    async fn connect_inner(
+        server: &ExtraMcpServer,
+        cwd: &Path,
+        claims: Option<&ClaimWriter>,
+    ) -> Result<Self> {
         let (service, child) = match &server.transport {
             ExtraMcpTransport::Stdio { command, args } => {
                 let mut cmd = crate::util::spawn::agent_command(command);
@@ -73,6 +84,9 @@ impl RemoteMcpServer {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
                     .kill_on_drop(true);
+                if let Some(writer) = claims {
+                    writer.trace_command(&mut cmd);
+                }
                 let mut child = cmd
                     .spawn()
                     .with_context(|| format!("spawning `{command}`"))?;
@@ -94,6 +108,25 @@ impl RemoteMcpServer {
             }
         };
         Self::from_service(&server.name, service, child).await
+    }
+
+    /// Connect to gaviero's own server behind `endpoint`, as the shim does for
+    /// a subprocess agent, and list its tools, within [`CONNECT_TIMEOUT`]. For
+    /// a loop that runs in a process which does not host that server, such as
+    /// a swarm run started while the TUI is open.
+    pub async fn connect_endpoint(name: &str, endpoint: &McpEndpoint) -> Result<Self> {
+        let connect = async {
+            let stream = open_endpoint(endpoint).await?;
+            let (read, write) = tokio::io::split(stream);
+            let service = ()
+                .serve(AsyncRwTransport::new_client(read, write))
+                .await
+                .context("MCP initialize")?;
+            Self::from_service(name, service, None).await
+        };
+        tokio::time::timeout(CONNECT_TIMEOUT, connect)
+            .await
+            .map_err(|_| anyhow!("timed out after {}s", CONNECT_TIMEOUT.as_secs()))?
     }
 
     /// Finish a connection over an already-initialized client: list tools.
@@ -153,6 +186,35 @@ impl RemoteMcpServer {
     pub async fn close(self) {
         if let Err(e) = self.service.cancel().await {
             tracing::debug!(server = %self.name, "MCP client shutdown: {e}");
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn open_endpoint(endpoint: &McpEndpoint) -> Result<tokio::net::UnixStream> {
+    let McpEndpoint::Unix(path) = endpoint else {
+        bail!("{endpoint} is a Windows pipe");
+    };
+    tokio::net::UnixStream::connect(path)
+        .await
+        .with_context(|| format!("connecting to {endpoint}"))
+}
+
+#[cfg(windows)]
+async fn open_endpoint(
+    endpoint: &McpEndpoint,
+) -> Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    /// Every instance of the pipe is taken: the server opens a new one.
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let McpEndpoint::Pipe(name) = endpoint else {
+        bail!("{endpoint} is a Unix socket");
+    };
+    loop {
+        match tokio::net::windows::named_pipe::ClientOptions::new().open(name) {
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            opened => return opened.with_context(|| format!("connecting to {endpoint}")),
         }
     }
 }
@@ -307,7 +369,7 @@ pub(crate) mod tests {
             },
         };
         let dir = tempfile::tempdir().unwrap();
-        let remote = RemoteMcpServer::connect(&server, dir.path())
+        let remote = RemoteMcpServer::connect(&server, dir.path(), None)
             .await
             .expect("connect over streamable HTTP");
         assert_eq!(remote.tools().len(), 1);
@@ -320,6 +382,34 @@ pub(crate) mod tests {
         cancel.cancel();
     }
 
+    /// The way a swarm agent reaches gaviero's own server: over the endpoint
+    /// it listens on for the shims.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gavieros_own_server_is_reached_over_its_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = McpEndpoint::Unix(dir.path().join("mcp.sock"));
+        let embedder = std::sync::Arc::new(crate::memory::NullEmbedder::new(16));
+        let server = crate::mcp::GavieroMcpServer::with_defaults(
+            crate::memory::MemoryStores::for_tests_in_memory(embedder).unwrap(),
+            dir.path().to_path_buf(),
+        );
+        let handle = crate::mcp::spawn_mcp_server(server, &endpoint).unwrap();
+
+        let remote = RemoteMcpServer::connect_endpoint("gaviero", &endpoint).await.unwrap();
+        assert!(remote.tools().iter().any(|t| t.name == "memory_ping"));
+        let args = serde_json::json!({ "nonce": "n-1", "depth": 0 });
+        let result = remote.call("memory_ping", args, Duration::from_secs(5)).await.unwrap();
+        assert_ne!(result.is_error, Some(true));
+        assert!(render_call_result(&result).contains("\"receipt\""), "{result:?}");
+        remote.close().await;
+        handle.shutdown().await;
+
+        assert!(RemoteMcpServer::connect_endpoint("gaviero", &endpoint).await.is_err());
+        let foreign = McpEndpoint::Pipe(r"\\.\pipe\gaviero-x".into());
+        assert!(RemoteMcpServer::connect_endpoint("gaviero", &foreign).await.is_err());
+    }
+
     #[tokio::test]
     async fn a_missing_stdio_command_fails_to_connect() {
         let server = ExtraMcpServer {
@@ -330,6 +420,6 @@ pub(crate) mod tests {
             },
         };
         let dir = tempfile::tempdir().unwrap();
-        assert!(RemoteMcpServer::connect(&server, dir.path()).await.is_err());
+        assert!(RemoteMcpServer::connect(&server, dir.path(), None).await.is_err());
     }
 }

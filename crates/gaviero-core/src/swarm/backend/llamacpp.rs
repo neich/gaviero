@@ -53,6 +53,9 @@ pub struct ServerFacts {
     pub effort_levels: Option<Vec<String>>,
     /// The slot context size (`default_generation_settings.n_ctx`).
     pub context_window: Option<usize>,
+    /// Whether the model takes images (`modalities.vision`, true with
+    /// `--mmproj`). `None` when the server did not say.
+    pub vision: Option<bool>,
 }
 
 /// Read [`ServerFacts`] out of a `GET /props` body. Level names gaviero does
@@ -93,6 +96,7 @@ pub fn parse_props(props: &Value) -> ServerFacts {
     ServerFacts {
         effort_levels,
         context_window,
+        vision: props.pointer("/modalities/vision").and_then(Value::as_bool),
     }
 }
 
@@ -192,6 +196,19 @@ mod tests {
         assert_eq!(facts.effort_levels, Some(vec![]));
     }
 
+    #[test]
+    fn props_say_whether_the_model_views_images() {
+        for (props, vision) in [
+            (json!({ "modalities": { "vision": true, "audio": false } }), Some(true)),
+            (json!({ "modalities": { "vision": false } }), Some(false)),
+            (json!({ "modalities": {} }), None),
+            (json!({ "modalities": { "vision": "yes" } }), None),
+            (json!({}), None),
+        ] {
+            assert_eq!(parse_props(&props).vision, vision, "{props}");
+        }
+    }
+
     /// Before a probe the map stays on the levels every known template takes;
     /// after one it follows the server — `medium` lands on `low`, `max` on
     /// Qwen4's `xhigh`, and nothing outside its list is ever sent.
@@ -232,6 +249,7 @@ mod tests {
             ServerFacts {
                 effort_levels: Some(vec![]),
                 context_window: None,
+                vision: None,
             },
         );
         assert!(effort_levels(model).is_empty());

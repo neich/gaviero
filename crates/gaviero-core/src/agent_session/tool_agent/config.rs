@@ -172,7 +172,8 @@ impl ApiDialect {
         }
     }
 
-    /// Context window the session sizes replay compaction against.
+    /// Context window the conversation is fitted into when the server has not
+    /// said how large it is.
     pub fn context_window(self) -> usize {
         match self {
             Self::Deepseek => crate::swarm::backend::deepseek::DEEPSEEK_CONTEXT_WINDOW,
@@ -180,12 +181,13 @@ impl ApiDialect {
         }
     }
 
-    /// Whether `model` takes image input. A llama-server is text-only unless it
-    /// was started with `--mmproj`, which gaviero cannot see, so it says no.
+    /// Whether `model` takes image input. A llama-server says so itself, once
+    /// it has been asked; until then the answer is no.
     pub fn supports_vision(self, model: &str) -> bool {
         match self {
             Self::Deepseek => crate::swarm::backend::deepseek::deepseek_supports_vision(model),
-            Self::LlamaCpp => false,
+            Self::LlamaCpp => crate::swarm::backend::llamacpp::server_facts(model)
+                .is_some_and(|facts| facts.vision == Some(true)),
         }
     }
 

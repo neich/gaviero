@@ -10,11 +10,14 @@ use anyhow::Result;
 use futures::StreamExt;
 use tokio::sync::Mutex;
 
+use crate::agent_session::tool_agent::config::ApiDialect;
+use crate::agent_session::tool_agent::mcp_servers::gaviero_is_reachable;
 use crate::agent_session::tool_agent::policy::ToolPolicy;
 use crate::context_planner::{
     ContextPlanner, ModelSpec, PlannerFingerprint, PlannerInput, RuntimeConfig, SessionLedger,
     build_provider_profile,
 };
+use crate::mcp::{ALL_MCP_TOOLS, McpConfigSynth, TOOL_SYMBOL_DOC, TOOL_SYMBOL_SEARCH};
 use crate::memory::MemoryStores;
 use crate::observer::AcpObserver;
 use crate::repo_map::{RepoMap, TopologyConfig, build_folder_topology};
@@ -25,7 +28,7 @@ use crate::write_gate::{AutoAcceptAction, WriteGatePipeline};
 
 use super::super::models::{AgentManifest, AgentStatus, WorkUnit};
 use super::shared::{default_editor_system_prompt, render_swarm_prompt};
-use super::{AgentBackend, CompletionRequest, UnifiedStreamEvent};
+use super::{AgentBackend, CompletionRequest, RetrievalToolset, UnifiedStreamEvent};
 
 /// Hardcoded base tool surface granted to every swarm work unit whose
 /// backend supports tool use. Anything beyond this set must be opted
@@ -107,6 +110,25 @@ pub(super) fn swarm_graph_budget(
     }
 }
 
+/// The gaviero tools that an agent running in this process gets, for its
+/// prompt. The symbol tools count only when `exposed_tools` names them: they
+/// need the enrichment sidecar, and nothing here says whether there is one.
+fn gaviero_tool_names(mcp: &McpConfigSynth, exposed_tools: Option<&[String]>) -> Vec<String> {
+    if !gaviero_is_reachable(mcp) {
+        return Vec::new();
+    }
+    let mut names = match exposed_tools {
+        Some(tools) => tools.to_vec(),
+        None => ALL_MCP_TOOLS
+            .iter()
+            .filter(|name| ![TOOL_SYMBOL_SEARCH, TOOL_SYMBOL_DOC].contains(name))
+            .map(|name| name.to_string())
+            .collect(),
+    };
+    names.retain(|name| mcp.permissions.tool_allowed("gaviero", name));
+    names
+}
+
 /// Run a work unit through any `AgentBackend`, producing an `AgentManifest`.
 ///
 /// When `validation` is provided, runs the validation pipeline after each agent
@@ -143,6 +165,7 @@ pub async fn run_backend(
     skip_repo_context: bool,
     skill_catalog: Option<&crate::skills::SkillCatalog>,
     claims: Option<&crate::write_claims::RunClaims>,
+    mcp: Option<&Arc<McpConfigSynth>>,
 ) -> Result<AgentManifest> {
     let inner = run_backend_inner(
         backend,
@@ -163,6 +186,7 @@ pub async fn run_backend(
         skip_repo_context,
         skill_catalog,
         claims,
+        mcp,
     );
     if work_unit.timeout_secs == 0 {
         return inner.await;
@@ -191,7 +215,7 @@ pub async fn run_backend(
 }
 
 #[tracing::instrument(
-    skip(backend, write_gate, memory, observer, validation, board, repo_map, impact_text, pre_fetched_memory, tool_policy, exposed_tools, claims),
+    skip(backend, write_gate, memory, observer, validation, board, repo_map, impact_text, pre_fetched_memory, tool_policy, exposed_tools, claims, mcp),
     fields(
         agent_id = %work_unit.id,
         tier = ?work_unit.tier,
@@ -228,6 +252,7 @@ async fn run_backend_inner(
     skip_repo_context: bool,
     skill_catalog: Option<&crate::skills::SkillCatalog>,
     claims: Option<&crate::write_claims::RunClaims>,
+    mcp: Option<&Arc<McpConfigSynth>>,
 ) -> Result<AgentManifest> {
     let agent_id = format!("agent-{}", work_unit.id);
 
@@ -384,6 +409,14 @@ async fn run_backend_inner(
     let mut turn_cost_usd = 0.0_f64;
     // This agent invocation's write-claim writer (finished when dropped).
     let agent_claims = claims.and_then(|c| c.register_agent(&work_unit.id, workspace_root));
+    if let Some(h) = agent_claims.as_ref().filter(|_| claims.is_some_and(|c| c.trace)) {
+        let writer = h.writer.clone();
+        let scope = crate::turn_capture::walk::CaptureScope {
+            roots: vec![workspace_root.to_path_buf()],
+            ..Default::default()
+        };
+        let _ = tokio::task::spawn_blocking(move || writer.start_tracing(&scope)).await;
+    }
 
     for attempt in 0..max_attempts {
         let prompt = match &corrective {
@@ -391,7 +424,13 @@ async fn run_backend_inner(
             Some(fix) => format!("{}\n\n{}", base_prompt, fix),
         };
 
-        let capabilities = backend.capabilities().with_exposed_tools(exposed_tools);
+        let mut capabilities = backend.capabilities().with_exposed_tools(exposed_tools);
+        if ApiDialect::from_provider(&provider_profile.provider).is_some()
+            && let Some(mcp) = mcp
+        {
+            let names = gaviero_tool_names(mcp, exposed_tools);
+            capabilities.retrieval = RetrievalToolset::from_exposed(&names);
+        }
         let allowed_tools = if capabilities.tool_use {
             resolve_swarm_tools(&work_unit.extra_allowed_tools, workspace_extra_tools)
         } else {
@@ -421,6 +460,7 @@ async fn run_backend_inner(
             exposed_tools: exposed_tools.map(|s| s.to_vec()),
             write_gate: Some(super::WriteGateHandle(write_gate.clone())),
             claims: agent_claims.clone(),
+            mcp: mcp.cloned(),
         };
 
         // M0 instrumentation: per-attempt dispatch metrics for swarm baselines.
@@ -947,6 +987,9 @@ pub(crate) async fn propose_write(
     if let Some(action) = auto_accept_result {
         match action {
             AutoAcceptAction::Write { path, content } => {
+                if let Some(w) = claims {
+                    w.record_before(&path);
+                }
                 let claim = crate::write_claims::FileWrite::before_now(&path);
                 // Agents legitimately create the first file in a new artefact
                 // directory ({{OUT_DIR}} on the init pass, for instance), so a
@@ -971,6 +1014,9 @@ pub(crate) async fn propose_write(
                 }
             }
             AutoAcceptAction::Delete { path } => {
+                if let Some(w) = claims {
+                    w.record_before(&path);
+                }
                 let claim = crate::write_claims::FileWrite::before_now(&path);
                 match tokio::fs::remove_file(&path).await {
                     Ok(()) => {}
@@ -1140,6 +1186,118 @@ mod tests {
         assert_eq!(swarm_graph_budget(&unit, &strong, false), 0);
     }
 
+    // ── gaviero's tools in the prompt of an in-process agent ────────────
+
+    /// Answers at once and keeps the system prompt it was given.
+    struct PromptRecorder(&'static str, std::sync::Mutex<String>);
+
+    #[async_trait::async_trait]
+    impl AgentBackend for PromptRecorder {
+        async fn stream_completion(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<UnifiedStreamEvent>> + Send>>>
+        {
+            assert!(request.mcp.is_some());
+            *self.1.lock().unwrap() = request.system_prompt.unwrap();
+            let done = UnifiedStreamEvent::Done(StopReason::EndTurn);
+            Ok(Box::pin(futures::stream::iter([Ok(done)])))
+        }
+
+        fn capabilities(&self) -> crate::swarm::backend::Capabilities {
+            crate::swarm::backend::Capabilities { tool_use: true, ..Default::default() }
+        }
+
+        fn name(&self) -> &str {
+            self.0
+        }
+
+        async fn health_check(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn system_prompt(
+        backend: &'static str,
+        mcp: &McpConfigSynth,
+        exposed: Option<&[String]>,
+    ) -> String {
+        let backend = PromptRecorder(backend, Default::default());
+        let write_gate = Arc::new(Mutex::new(WriteGatePipeline::new(
+            WriteMode::AutoAccept,
+            Box::new(NoopWriteGateObserver),
+        )));
+        let dir = tempfile::tempdir().unwrap();
+        run_backend(
+            &backend,
+            &test_work_unit(),
+            write_gate,
+            dir.path(),
+            None,
+            &["default".to_string()],
+            &TestObserver::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            None,
+            exposed,
+            true,
+            None,
+            None,
+            Some(&Arc::new(mcp.clone())),
+        )
+        .await
+        .unwrap();
+        backend.1.into_inner().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_prompt_names_gavieros_tools_only_when_the_agent_gets_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = crate::mcp::McpEndpoint::Unix(dir.path().join("mcp.sock"));
+        let embedder = Arc::new(crate::memory::NullEmbedder::new(16));
+        let server = crate::mcp::GavieroMcpServer::with_defaults(
+            MemoryStores::for_tests_in_memory(embedder).unwrap(),
+            dir.path().to_path_buf(),
+        );
+        let handle = crate::mcp::spawn_mcp_server(server, &endpoint).unwrap();
+        let mcp = McpConfigSynth { endpoint, ..Default::default() };
+        let deny = |pattern: &str| McpConfigSynth {
+            permissions: crate::mcp::McpPermissions { allow: vec![], deny: vec![pattern.into()] },
+            ..mcp.clone()
+        };
+
+        for backend in ["llamacpp:qwen", "deepseek:deepseek-flash"] {
+            let prompt = system_prompt(backend, &mcp, None).await;
+            assert!(prompt.contains("memory_search for prior decisions"), "{prompt}");
+            assert!(prompt.contains("node_doc(path)"), "{prompt}");
+            assert!(!prompt.contains("symbol_search"), "{prompt}");
+        }
+        let exposed = ["memory_search".to_string(), "symbol_search".to_string()];
+        let prompt = system_prompt("llamacpp:qwen", &mcp, Some(&exposed)).await;
+        assert!(prompt.contains("memory_search for prior decisions"), "{prompt}");
+        assert!(prompt.contains("symbol_search(query)"), "{prompt}");
+        assert!(!prompt.contains("node_doc"), "{prompt}");
+
+        let prompt = system_prompt("llamacpp:qwen", &deny("gaviero:memory_*"), None).await;
+        assert!(!prompt.contains("memory_search for prior decisions"), "{prompt}");
+        assert!(prompt.contains("node_doc(path)"), "{prompt}");
+        let prompt = system_prompt("llamacpp:qwen", &deny("gaviero:*"), None).await;
+        assert!(!prompt.contains("read-only repository tools"), "{prompt}");
+
+        // Every other backend says itself what it has.
+        let prompt = system_prompt("ollama:llama3", &mcp, None).await;
+        assert!(!prompt.contains("read-only repository tools"), "{prompt}");
+
+        handle.shutdown().await;
+        let prompt = system_prompt("llamacpp:qwen", &mcp, Some(&exposed)).await;
+        assert!(!prompt.contains("read-only repository tools"), "{prompt}");
+    }
+
     // Test 17: Trait runner success path
     #[tokio::test]
     async fn test_run_backend_success() {
@@ -1173,6 +1331,7 @@ mod tests {
             None,
             None,
             false,
+            None,
             None,
             None,
         )
@@ -1218,6 +1377,7 @@ mod tests {
             None,
             None,
             false,
+            None,
             None,
             None,
         )
@@ -1272,6 +1432,7 @@ mod tests {
             None,
             None,
             false,
+            None,
             None,
             None,
         )
@@ -1332,6 +1493,7 @@ mod tests {
             false,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1379,6 +1541,7 @@ mod tests {
                 journal: journal.clone(),
                 label: "t".into(),
                 consume: true,
+                trace: false,
             },
             "r1",
             &workspace,
@@ -1404,6 +1567,7 @@ mod tests {
             false,
             None,
             Some(&run),
+            None,
         )
         .await
         .unwrap();
@@ -1472,6 +1636,7 @@ mod tests {
             false,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1528,6 +1693,7 @@ mod tests {
             false,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1582,6 +1748,7 @@ mod tests {
             None,
             None,
             false,
+            None,
             None,
             None,
         )
@@ -1644,6 +1811,7 @@ mod tests {
             false,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1701,6 +1869,7 @@ mod tests {
             false,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1753,6 +1922,7 @@ mod tests {
             None,
             None,
             false,
+            None,
             None,
             None,
         )
@@ -1808,6 +1978,7 @@ mod tests {
                 false,
                 None,
                 None,
+                None,
             ),
         )
         .await
@@ -1859,6 +2030,7 @@ mod tests {
             false,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1895,6 +2067,7 @@ mod tests {
             None,
             None,
             false,
+            None,
             None,
             None,
         )

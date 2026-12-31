@@ -387,6 +387,7 @@ mod tests {
             llamacpp::ServerFacts {
                 effort_levels: Some(owned(&["low", "high", "xhigh"])),
                 context_window: Some(131_072),
+                vision: None,
             },
         );
         assert_eq!(levels(&spec), ["low", "high", "xhigh"]);
@@ -402,6 +403,7 @@ mod tests {
             llamacpp::ServerFacts {
                 effort_levels: Some(vec![]),
                 context_window: None,
+                vision: None,
             },
         );
         let spec = format!("llamacpp:{none}");
