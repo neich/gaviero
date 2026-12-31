@@ -119,14 +119,11 @@ pub(crate) async fn complete_when_loaded(
 }
 
 /// [`DeepseekClient::list_models`], asked again while the server is loading.
-/// `on_loading` is called once, when the first answer says so.
 pub(crate) async fn models_when_loaded(
     client: &DeepseekClient,
     wait: &LoadWait,
-    on_loading: impl FnOnce(),
 ) -> Result<Vec<String>> {
     let since = Instant::now();
-    let mut on_loading = Some(on_loading);
     loop {
         let failure = match client.list_models().await {
             Ok(models) => return Ok(models),
@@ -137,9 +134,6 @@ pub(crate) async fn models_when_loaded(
         }
         if since.elapsed() >= wait.limit {
             return Err(anyhow!(still_loading(wait.limit)));
-        }
-        if let Some(on_loading) = on_loading.take() {
-            on_loading();
         }
         tokio::time::sleep(wait.poll).await;
     }
@@ -283,10 +277,24 @@ mod tests {
             .await;
 
         let client = models_client(format!("{}/v1", server.uri()));
-        let mut told = 0;
-        let listed = models_when_loaded(&client, &wait(2, 60_000), || told += 1).await;
+        let listed = models_when_loaded(&client, &wait(2, 60_000)).await;
         assert_eq!(listed.unwrap(), ["b", "a"]);
-        assert_eq!(told, 1, "the wait is told once");
+    }
+
+    /// A server that switches between models says which one it has loaded.
+    #[tokio::test]
+    async fn the_loaded_model_is_listed_first() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+        let server = MockServer::start().await;
+        let model = |id: &str, status: &str| serde_json::json!({ "id": id, "status": { "value": status } });
+        let list = serde_json::json!({ "data": [
+            model("b", "unloaded"), model("c", "sleeping"), model("d", "loaded"), model("a", "unloaded"),
+        ] });
+        let answer = ResponseTemplate::new(200).set_body_json(list);
+        Mock::given(any()).respond_with(answer).mount(&server).await;
+        let client = models_client(server.uri());
+        let listed = models_when_loaded(&client, &wait(2, 20)).await;
+        assert_eq!(listed.unwrap(), ["d", "b", "c", "a"]);
     }
 
     #[tokio::test]
@@ -297,7 +305,7 @@ mod tests {
             let answer = ResponseTemplate::new(status).set_body_string(body);
             Mock::given(any()).respond_with(answer).mount(&server).await;
             let client = models_client(server.uri());
-            let listed = models_when_loaded(&client, &wait(2, 20), || ()).await;
+            let listed = models_when_loaded(&client, &wait(2, 20)).await;
             listed.unwrap_err().to_string()
         };
         assert!(failure(404, "").await.ends_with("/models answered HTTP 404 Not Found"));
@@ -309,9 +317,10 @@ mod tests {
 
         // No wait for a server that is not there.
         let client = models_client("http://127.0.0.1:9/v1".to_string());
-        let long = wait(60_000, 60_000);
-        let listed = models_when_loaded(&client, &long, || panic!("no wait")).await;
+        let started = Instant::now();
+        let listed = models_when_loaded(&client, &wait(60_000, 60_000)).await;
         let failure = listed.unwrap_err().to_string();
+        assert!(started.elapsed() < Duration::from_secs(30), "it waited");
         assert!(failure.starts_with("http://127.0.0.1:9/v1/models cannot be reached"), "{failure}");
     }
 

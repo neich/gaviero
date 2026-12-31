@@ -575,17 +575,22 @@ fn is_preferred_claude_model(model: &str) -> bool {
 /// order, newest family first: agy's ACP `models.availableModels`
 /// (`gemini-4-*` before `gemini-3.8-*` … before the proxied Claude ids). Their
 /// completions keep that order — the alphabet would put `claude-*` and
-/// `gemini-3.1-*` above every `gemini-4-*`.
+/// `gemini-3.1-*` above every `gemini-4-*`. A llama.cpp server's list starts
+/// with the model it runs.
 fn keeps_catalog_order(provider: &str) -> bool {
-    provider == "agy"
+    matches!(provider, "agy" | "llamacpp")
 }
+
+/// What `/model` offers for `llamacpp:` until the server has been asked. A
+/// server with one model ignores the id, so this one reaches whatever it runs.
+pub const LLAMACPP_ANY_MODEL: &str = "llamacpp:default";
 
 /// Completion ordering: providers alphabetical, models alphabetical within a
 /// provider — except `cursor:`, whose own models
 /// ([`is_preferred_cursor_model`]) form a band ahead of the proxied rest,
 /// `claude:`, whose aliases ([`is_preferred_claude_model`]) rank ahead of the
-/// concrete catalog ids, and `agy:`, whose models keep their position in
-/// `discovered` ([`keeps_catalog_order`]).
+/// concrete catalog ids, and `agy:` and `llamacpp:`, whose models keep their
+/// position in `discovered` ([`keeps_catalog_order`]).
 fn spec_sort_key(spec: &str, discovered: &[String]) -> (String, u8, usize, String) {
     match spec.split_once(':') {
         Some((provider, model)) => {
@@ -622,7 +627,8 @@ fn spec_sort_key(spec: &str, discovered: &[String]) -> (String, u8, usize, Strin
 ///   specs (the provider prefix is filled in). An empty fragment lists
 ///   prefixes only, so providers stay on top. A fragment whose own colon
 ///   head is not a provider (e.g. the Ollama id `qwen2.5-coder:7b`) is
-///   matched as a model id too.
+///   matched as a model id too. A fragment of `llamacpp` puts the model that
+///   server runs, once `discovered` has it, on top.
 ///
 /// Every match is returned — the popup scrolls. (A cap here once hid agy's
 /// `gemini-4-*` ids: 33 catalog ids, alphabetical, first ten kept.)
@@ -709,6 +715,16 @@ pub fn model_spec_completions(partial: &str, discovered: &[String]) -> Vec<Strin
         model_matches.sort_by_cached_key(|s| spec_sort_key(s, discovered));
         model_matches.dedup();
         out.extend(model_matches);
+    }
+
+    if !partial.is_empty()
+        && "llamacpp".starts_with(&partial_lower)
+        && let Some(running) = discovered
+            .iter()
+            .find(|spec| is_llamacpp_model(spec) && *spec != LLAMACPP_ANY_MODEL)
+    {
+        out.retain(|spec| spec != running);
+        out.insert(0, running.clone());
     }
 
     out
@@ -1787,6 +1803,26 @@ mod tests {
             }
         );
         assert!(model_spec_completions("llam", &[]).contains(&"llamacpp:".to_string()));
+    }
+
+    /// The server lists what it runs first; that model is what `/model` offers
+    /// first, already while the provider is typed.
+    #[test]
+    fn the_model_a_llama_server_runs_is_offered_first() {
+        let listed = ["claude:opus", "llamacpp:zeta", "llamacpp:llama-4", "llamacpp:alpha"];
+        let listed = listed.map(str::to_string);
+        assert_eq!(model_spec_completions("llamacpp:", &listed), listed[1..]);
+        let all = model_spec_completions("l", &listed);
+        assert_eq!(all, ["llamacpp:zeta", "llamacpp:", "local:", "llamacpp:llama-4"]);
+        // Named once, also when its own name matches the text.
+        let its_name = [listed[2].clone()];
+        assert_eq!(model_spec_completions("llama", &its_name), ["llamacpp:llama-4", "llamacpp:"]);
+
+        // Nothing is known of a server that was not asked.
+        let not_asked = [LLAMACPP_ANY_MODEL.to_string()];
+        assert_eq!(model_spec_completions("llama", &not_asked), ["llamacpp:"]);
+        assert_eq!(model_spec_completions("llamacpp:", &not_asked), not_asked);
+        assert!(!model_spec_completions("", &listed).contains(&listed[1]));
     }
 
     // ── Tagged-prompt format tests ────────────────────────────────

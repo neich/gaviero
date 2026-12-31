@@ -1,12 +1,14 @@
-//! The models of the user's llama.cpp server in the `/model` list.
+//! The models of the user's llama.cpp server in the `/model` list, the one it
+//! runs now first.
 //!
-//! Only the server knows them. It is asked once the user names `llamacpp:`,
-//! never before: asking starts a server that is started on demand, which loads
-//! its model. The answer comes back as [`Event::LlamacppModels`]; until then
-//! the list has the built-in `llamacpp:default`.
+//! Only the server knows them, and it can run another one at any time. It is
+//! asked while the user types the provider's name, never before: asking starts
+//! a server that is started on demand, which loads its model. The answer comes
+//! back as [`Event::LlamacppModels`]; until then the list has the built-in
+//! `llamacpp:default`.
 
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::App;
 use crate::event::Event;
@@ -14,8 +16,9 @@ use crate::event::Event;
 /// What came of asking the server.
 #[derive(Debug, PartialEq)]
 pub enum LlamacppModels {
-    /// It is still loading its model; another event follows.
-    Loading,
+    /// It takes its time, so it is probably loading its model; another event
+    /// follows.
+    Waiting,
     /// The `llamacpp:<id>` specs it offers.
     Listed(Vec<String>),
     /// Why there is no list.
@@ -32,14 +35,18 @@ pub(super) enum Lookup {
 
 const PROVIDER: &str = "llamacpp:";
 
-/// Ask the server for its models when `query`, the text after `/model `, names
-/// it. It is asked again whenever the bare provider is typed or picked anew,
-/// since the user can start it with another model at any time.
+/// A server that is running answers well within this time.
+const PROMPT_ANSWER: Duration = Duration::from_secs(1);
+
+/// Ask the server for its models when `query`, the text after `/model `, can
+/// only mean it: from `ll` on, and with every further letter of its name.
+/// Letters of a model's name ask only a server that was never asked.
 pub(super) fn ask_when_named(app: &mut App, query: &str) {
     let query = query.trim().to_ascii_lowercase();
+    let naming = query.len() >= 2 && PROVIDER.starts_with(&query);
     let due = match app.llamacpp_lookup {
-        Lookup::NotAsked => query.starts_with(PROVIDER),
-        Lookup::Answered => query == PROVIDER,
+        Lookup::NotAsked => naming || query.starts_with(PROVIDER),
+        Lookup::Answered => naming,
         Lookup::Asking => false,
     };
     if !due {
@@ -51,12 +58,16 @@ pub(super) fn ask_when_named(app: &mut App, query: &str) {
     let root = root.unwrap_or_else(|| PathBuf::from("."));
     let tx = app.event_tx.clone();
     tokio::spawn(async move {
-        let loading = tx.clone();
-        let models = gaviero_core::agent_session::tool_agent::discover_llamacpp_models(
-            &root,
-            move || drop(loading.send(Event::LlamacppModels(LlamacppModels::Loading))),
-        );
-        let answer = match models.await {
+        let models = gaviero_core::agent_session::tool_agent::discover_llamacpp_models(&root);
+        tokio::pin!(models);
+        let models = tokio::select! {
+            models = &mut models => models,
+            _ = tokio::time::sleep(PROMPT_ANSWER) => {
+                let _ = tx.send(Event::LlamacppModels(LlamacppModels::Waiting));
+                models.await
+            }
+        };
+        let answer = match models {
             Ok(specs) => LlamacppModels::Listed(specs),
             Err(e) => LlamacppModels::Failed(format!("{e:#}")),
         };
@@ -65,21 +76,30 @@ pub(super) fn ask_when_named(app: &mut App, query: &str) {
 }
 
 pub(super) fn on_answer(app: &mut App, answer: LlamacppModels) {
-    let note = match answer {
-        LlamacppModels::Loading => {
-            "llama.cpp: waiting for the server to load its model...".to_string()
+    let (specs, note) = match answer {
+        LlamacppModels::Waiting => {
+            let note = "llama.cpp: waiting for the server to say which model it runs...";
+            // What it ran before may not be what it is loading now.
+            (Vec::new(), Some(note.to_string()))
         }
         LlamacppModels::Listed(specs) => {
             app.llamacpp_lookup = Lookup::Answered;
-            app.chat_state.set_llamacpp_models(specs);
-            return;
+            (specs, None)
         }
         LlamacppModels::Failed(why) => {
             app.llamacpp_lookup = Lookup::Answered;
-            format!("llama.cpp: no model list: {why} (setting providers.llamacpp.baseUrl)")
+            // Who types `llama…` may mean a model of another provider.
+            let text = app.chat_state.text_input.text.to_ascii_lowercase();
+            let meant = text.strip_prefix("/model ").is_some_and(|spec| spec.starts_with(PROVIDER));
+            let note =
+                format!("llama.cpp: no model list: {why} (setting providers.llamacpp.baseUrl)");
+            (Vec::new(), meant.then_some(note))
         }
     };
-    app.status_message = Some((note, Instant::now()));
+    app.chat_state.set_llamacpp_models(specs);
+    if let Some(note) = note {
+        app.status_message = Some((note, Instant::now()));
+    }
 }
 
 #[cfg(test)]
@@ -87,17 +107,18 @@ mod tests {
     use super::*;
     use crate::keymap::Action;
     use std::io::{BufRead, Write};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use tokio::sync::mpsc::UnboundedReceiver;
 
-    /// A server that offers one model, another one for each time it is asked:
-    /// `model-1`, `model-2`, ... Returns its base URL and how often it was asked.
-    fn server() -> (String, Arc<AtomicUsize>) {
+    /// What a server answers: how long it takes, and the model it runs.
+    type Running = Arc<Mutex<(Duration, &'static str)>>;
+
+    /// A server with one model. Returns its base URL and what it runs.
+    fn server(model: &'static str) -> (String, Running) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
-        let asked = Arc::new(AtomicUsize::new(0));
-        let count = asked.clone();
+        let running: Running = Arc::new(Mutex::new((Duration::ZERO, model)));
+        let now = running.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -105,14 +126,15 @@ mod tests {
                 let request = lines.next().unwrap().unwrap();
                 assert!(request.starts_with("GET /v1/models "), "{request}");
                 while lines.next().is_some_and(|line| !line.unwrap().is_empty()) {}
-                let n = count.fetch_add(1, Ordering::SeqCst) + 1;
-                let body = format!("{{\"data\":[{{\"id\":\"model-{n}\"}}]}}");
+                let (delay, model) = *now.lock().unwrap();
+                std::thread::sleep(delay);
+                let body = format!("{{\"data\":[{{\"id\":\"{model}\"}}]}}");
                 let length = body.len();
                 let head = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length:";
                 write!(stream, "{head} {length}\r\n\r\n{body}").unwrap();
             }
         });
-        (url, asked)
+        (url, running)
     }
 
     /// The lookups of the other providers start their programs; the list they
@@ -137,71 +159,107 @@ mod tests {
     }
 
     async fn next_answer(app: &mut App, rx: &mut UnboundedReceiver<Event>) {
+        // On a busy machine any answer can take its time.
+        while next_event(app, rx).await {}
+    }
+
+    /// Handles the next event about the server; true: it is still waited for.
+    async fn next_event(app: &mut App, rx: &mut UnboundedReceiver<Event>) -> bool {
         let answer = async {
             loop {
                 let event = rx.recv().await.unwrap();
-                let found = matches!(event, Event::LlamacppModels(_));
+                let waiting = match &event {
+                    Event::LlamacppModels(answer) => Some(*answer == LlamacppModels::Waiting),
+                    _ => None,
+                };
                 app.handle_event(event);
-                if found {
-                    return;
+                if let Some(waiting) = waiting {
+                    return waiting;
                 }
             }
         };
-        let limit = std::time::Duration::from_secs(30);
-        tokio::time::timeout(limit, answer).await.expect("no answer for 30 s");
+        let limit = Duration::from_secs(30);
+        tokio::time::timeout(limit, answer).await.expect("no answer for 30 s")
     }
 
     fn matches(app: &App) -> &[String] {
         &app.chat_state.autocomplete.matches
     }
 
-    /// Picking the provider goes on to the models that its server has.
+    /// The model the server runs is on top once the name can only mean this
+    /// provider, and one Enter picks it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn picking_llamacpp_lists_the_models_of_the_server() {
-        let (url, asked) = server();
+    async fn the_running_model_is_the_first_choice() {
+        let (url, running) = server("qwen");
         let (mut app, mut rx, _dir) = app(&url);
-        type_text(&mut app, "/model llama");
-        assert_eq!(matches(&app), ["llamacpp:"]);
-        assert_eq!(asked.load(Ordering::SeqCst), 0, "typing towards it starts no server");
+        type_text(&mut app, "/model l");
+        assert!(app.llamacpp_lookup == Lookup::NotAsked, "`local:` starts like this too");
+        type_text(&mut app, "la");
+        assert_eq!(matches(&app), ["llamacpp:"], "until the server has answered");
+        next_answer(&mut app, &mut rx).await;
+        assert_eq!(matches(&app), ["llamacpp:qwen", "llamacpp:"]);
+        app.handle_chat_action(Action::Enter);
+        assert_eq!(app.chat_state.text_input.text, "/model llamacpp:qwen");
+        assert!(!app.chat_state.autocomplete.is_open());
+        app.handle_chat_action(Action::Enter);
+        assert_eq!(app.chat_state.effective_model(), "llamacpp:qwen");
 
+        // Restarted with another model.
+        running.lock().unwrap().1 = "muse";
+        type_text(&mut app, "/model ll");
+        next_answer(&mut app, &mut rx).await;
+        assert_eq!(matches(&app), ["llamacpp:muse", "llamacpp:"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn picking_the_provider_goes_on_to_its_models() {
+        let (url, _running) = server("qwen");
+        let (mut app, mut rx, _dir) = app(&url);
+        type_text(&mut app, "/model ll");
         app.handle_chat_action(Action::Enter);
         assert_eq!(app.chat_state.text_input.text, "/model llamacpp:");
         assert_eq!(matches(&app), ["llamacpp:default"], "until the server has answered");
         next_answer(&mut app, &mut rx).await;
-        assert_eq!(matches(&app), ["llamacpp:model-1"]);
-
-        app.handle_chat_action(Action::Enter);
-        assert_eq!(app.chat_state.text_input.text, "/model llamacpp:model-1");
-        assert!(!app.chat_state.autocomplete.is_open());
-        app.handle_chat_action(Action::Enter);
-        assert_eq!(app.chat_state.effective_model(), "llamacpp:model-1");
-
-        // The rest of a name asks nobody; the provider typed anew asks again.
-        type_text(&mut app, "/model llamacpp:");
-        next_answer(&mut app, &mut rx).await;
-        type_text(&mut app, "mod");
-        assert_eq!(matches(&app), ["llamacpp:model-2"]);
-        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert_eq!(matches(&app), ["llamacpp:qwen"]);
+        type_text(&mut app, "q");
+        assert_eq!(matches(&app), ["llamacpp:qwen"]);
+        assert!(app.llamacpp_lookup == Lookup::Answered, "a model's name asks nobody");
     }
 
+    /// While a server that was asleep starts, what it ran before is not
+    /// offered: it may be loading another model.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_server_that_starts_is_waited_for() {
+        let (url, running) = server("qwen");
+        let (mut app, mut rx, _dir) = app(&url);
+        type_text(&mut app, "/model llamacpp:");
+        next_answer(&mut app, &mut rx).await;
+        *running.lock().unwrap() = (PROMPT_ANSWER * 2, "muse");
+        app.handle_chat_action(Action::Backspace);
+        assert_eq!(matches(&app), ["llamacpp:qwen", "llamacpp:"]);
+        assert!(next_event(&mut app, &mut rx).await);
+        assert_eq!(matches(&app), ["llamacpp:"]);
+        let (note, _) = app.status_message.clone().unwrap();
+        assert!(note.contains("waiting for the server"), "{note}");
+        next_answer(&mut app, &mut rx).await;
+        assert_eq!(matches(&app), ["llamacpp:muse", "llamacpp:"]);
+    }
+
+    /// Only who names the provider is told that its server is not there.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_server_that_is_not_there_is_named() {
         let (mut app, mut rx, _dir) = app("http://127.0.0.1:9/v1");
-        type_text(&mut app, "/model llamacpp:");
+        type_text(&mut app, "/model ll");
+        next_answer(&mut app, &mut rx).await;
+        assert!(app.status_message.is_none(), "{:?}", app.status_message);
+        app.chat_state.text_input.text.clear();
+        app.chat_state.text_input.cursor = 0;
+        app.chat_state.insert_str("/model llamacpp:");
+        app.refresh_chat_autocomplete();
         next_answer(&mut app, &mut rx).await;
         assert_eq!(matches(&app), ["llamacpp:default"]);
         let (note, _) = app.status_message.clone().unwrap();
         assert!(note.contains("http://127.0.0.1:9/v1/models cannot be reached"), "{note}");
-    }
-
-    /// A server without a list leaves what was there; a wait is told.
-    #[test]
-    fn an_empty_list_changes_nothing() {
-        let (mut app, _rx, _dir) = app("http://127.0.0.1:9/v1");
-        on_answer(&mut app, LlamacppModels::Loading);
-        assert!(app.status_message.as_ref().unwrap().0.contains("to load its model"));
-        on_answer(&mut app, LlamacppModels::Listed(Vec::new()));
-        assert!(app.chat_state.model_options().contains(&"llamacpp:default".to_string()));
     }
 
     /// The same for every other provider, and without a question to anyone.
