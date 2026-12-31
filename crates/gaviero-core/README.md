@@ -53,7 +53,7 @@ println!("{}", plan.to_gaviero_script()?);
 | Cursor | `cursor:composer-2.5`, `cursor:grok-4.7-high` | Subprocess (Cursor CLI); ids embed effort — list them with `agent --list-models` |
 | Ollama / local | `ollama:qwen2.5-coder:7b`, `local:model-name` | Local server |
 | DeepSeek | `deepseek:deepseek-flash`, `deepseek:deepseek-v4-pro` | In-process HTTP (`tool_agent`) |
-| llama.cpp | `llamacpp:default`, `llamacpp:qwen3.8-27b` (any id; a single-model `llama-server` ignores it) | In-process HTTP (`tool_agent`) against a local `llama-server`; the `/model` picker lists what the server offers (`GET /v1/models`) once `llamacpp:` is typed or picked, which starts a server that is started on demand |
+| llama.cpp | `llamacpp:default`, `llamacpp:qwen3.8-27b` (any id; a single-model `llama-server` ignores it) | In-process HTTP (`tool_agent`) against a local `llama-server`; the `/model` picker asks the server what it runs (`GET /v1/models`) from the letters `ll` on and offers that model first, which starts a server that is started on demand |
 | DeepSeek (ACP) | `dsh:deepseek-flash`, `dsh:deepseek-v4-pro` | Subprocess `dsh --profile acp` (Agent Client Protocol) |
 | Antigravity (ACP) | `agy:gemini-4-neon-high`, `agy:gemini-3.8-flash-low`, … (effort is part of the id; list from the CLI) | Subprocess `agy acp --disable-telemetry` (Agent Client Protocol, native resume) |
 
