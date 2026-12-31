@@ -22,6 +22,56 @@ How to keep it:
 
 ## Entries
 
+### 2026-12-30 — `deepseek:` / `llamacpp:` agents get web tools, sub-agents, background commands and the run's MCP servers
+
+- Area: tools of the in-process agent loop (`crates/gaviero-core/src/agent_session/tool_agent/tools/`, `mcp_servers.rs`), chat and SWARM
+- Problem: the user's `agent.availableTools` named `WebFetch`, `WebSearch` and `Agent`, and the loop had none of them (a probe). SWARM agents got no MCP server, though Claude's get all; `Bash` had one timeout for every command and no background mode (both read in the code).
+- Change: `WebFetch` (a page as Markdown, in parts), `WebSearch` (the user's own SearXNG, only with `agent.toolAgent.searxngUrl`), `Agent` (one level deep, same rules as its parent), a timeout per `Bash` call, `run_in_background` with `BashOutput` and `KillShell`. SWARM agents reach gaviero's tools, context7 and `mcp.extraServers`. What a command started ends with its timeout, background commands with the turn.
+- Expected: no notice in chat about `WebFetch` or `Agent`; long builds run without stopping at 120 s. It is wrong if small models lose themselves in the longer tool list: compare failed tool calls with `gaviero-cli --history-stats`.
+- Observed: unit tests beside each tool, `tests/tool_agent_swarm.rs` for both providers; live with qwen4-35b-a3b: `the_model_searches_the_web`, `a_sub_agent_finds_a_word`. A long background build, a SWARM run with MCP and a DeepSeek run: not measured yet.
+- Model: any on these two providers
+- Status: open
+
+### 2026-12-30 — `deepseek:` / `llamacpp:` turns stay inside the context window and remember earlier tool results
+
+- Area: context of the in-process agent loop (`tool_agent/conversation.rs`, `transcript.rs`), chat replay
+- Problem: a turn that filled the window failed with HTTP 400 (a probe); only the replay between turns was ever shortened. The next turn knew the text of earlier ones, not which tools had run or what they returned (read in the code).
+- Change: at 80 % of the window the results of old tools are emptied; if that is not enough, the model writes a summary that takes the place of all but the last rounds. A request refused as too long is shortened and sent once more. `Read` returns at most 64 KB. A chat's tool calls and results are saved beside it, secrets redacted, and replayed.
+- Expected: no turn ends with `exceed_context_size_error`, and "what did that file say?" is answered without reading it again. It is wrong if agents repeat work after the status line "Context nearly full: shortened it...".
+- Observed: live with qwen4-35b-a3b (window 131,072): one shortening from 115,291 to 3,109 tokens, after which the answer still named what was agreed at the start; the next turn quoted a tool result. How good summaries of real, long work are, and DeepSeek: not measured yet.
+- Model: any on these two providers
+- Status: open
+
+### 2026-12-30 — `deepseek:` / `llamacpp:` turns survive a broken tool call and a loading server
+
+- Area: the in-process agent loop (`tool_agent/agent_loop.rs`, `client.rs`, `loading.rs`), chat and SWARM
+- Problem: a tool call whose arguments were not valid JSON ended the turn, and a server that was still loading its model ended it after about 8 s (two probes). The user's server stops when idle and loads again on demand.
+- Change: a call that cannot be read gets an error as its result, with the text that was sent, so the model can send it again; other calls of the same reply still run. While the server loads, the turn waits up to 5 minutes, says so, and can be cancelled.
+- Expected: no turn ends with a JSON error or "Loading model". It is wrong if a model sends the same broken call again and again until the repeat guard stops it.
+- Observed: tests in the three files, with scripted replies and a mock server; the probe that ended with a JSON error now prints `recovered`. How often a real model corrects its call, and a real cold start: not measured yet.
+- Model: any on these two providers
+- Status: open
+
+### 2026-12-30 — Swarm agents on `deepseek:` / `llamacpp:` answer in order, run commands and stop when told
+
+- Area: the in-process agent loop in SWARM, `gaviero-cli` and one-shot calls (`crates/gaviero-core/src/swarm/backend/deepseek.rs`, `agent_session/tool_agent/`)
+- Problem: with a mock server 20 of 20 long answers came back scrambled or cut, reasoning stood in the answer that merge, judge and planner parse, `Bash` always failed ("missing observer"), a call that allows no tools was offered Write and Edit, and a cancelled agent wrote 29 more files in 3 s.
+- Change: events keep their order, reasoning travels apart from the answer, no tools allowed means none, and `Bash` runs under the usual policy; what would need a question is refused. When its stream is dropped the agent stops, closes its request, ends a running command and takes back what its edit tools wrote.
+- Expected: judges and merges on these providers parse as often as on Claude, and `Bash` calls stop failing with "missing observer". It is wrong if work is missing after a timeout that Claude would have left in place.
+- Observed: `tests/tool_agent_swarm.rs` for both providers; `tests/llamacpp_live.rs` with qwen4-35b-a3b on a local llama-server. A whole SWARM run: not measured yet.
+- Model: any on these two providers
+- Status: open
+
+### 2026-12-26 — The Write Gate writes exactly what was decided
+
+- Area: Write Gate (`crates/gaviero-core/src/diff_engine.rs`, `write_gate.rs`), review of `dsh:` / `agy:` writes in SWARM and `gaviero-cli`
+- Problem: with every hunk accepted the file was not the proposed one in 19 % of 20,000 random texts with many equal lines, and in 94 % of those with Windows line ends. Files with uncommitted edits skipped the review of `dsh:` / `agy:` writes altogether (reproduced by a test).
+- Change: hunk positions are counted, the gate works on the same lines as the diff and no longer repairs the last newline. A file that was changed before the turn is compared with what it held then.
+- Expected: accepting everything gives the agent's file byte for byte, also when it adds or drops the last newline. In SWARM runs without worktrees more files are named as changed: those that had uncommitted edits before.
+- Observed: random tests over all line ends pass (`what_is_decided_is_what_is_written`, `splice_and_the_write_gate_agree`). Real runs: not measured yet.
+- Model: any
+- Status: open
+
 ### 2026-12-26 — The newest memory wins
 
 - Area: memory writes and retrieval (`crates/gaviero-core/src/memory/store/write.rs`, `near_duplicates.rs`)
